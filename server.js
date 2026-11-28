@@ -1398,7 +1398,7 @@ async function startDiscordAccountRotation(client, message, account, rawIds) {
     guildName: guild.name || guildId, channels: rooms, intervalMs: 15 * 60 * 1000,
     randomOrder: false, currentIdx: 0, startedAt: now, nextAt: now + 15 * 60 * 1000,
     accountNextAt: { [account]: now + 15 * 60 * 1000 }, pausedRemainingMs: {},
-    accountStatus: {}, accountTargets: {}, pausedAccounts: [], accountPauseState: {}, running: true,
+    accountStatus: {}, accountTargets: {}, pausedAccounts: [], accountPauseState: {}, runToken: 0, running: true,
     active: true, initializing: true, lastResults: [],
   };
   const states = [
@@ -1423,10 +1423,8 @@ async function startDiscordAccountRotation(client, message, account, rawIds) {
     return true;
   };
   rotations.set(rotation.id, rotation);
-  stateCycles.set(cycle.id, cycle);
   persistAutomationTasks();
   emitLive('task.started', { id: rotation.id, taskType: 'rotation', accounts: [account], guildId, channels: rooms });
-  emitLive('task.started', { id: cycle.id, taskType: 'cycle', accounts: [account], guildId });
   try {
     const current = voiceSessions.get(sessionKey(account, guildId));
     const preferred = rotationPreferredChannel(account, rotation, 0);
@@ -1441,8 +1439,27 @@ async function startDiscordAccountRotation(client, message, account, rawIds) {
       if (abandonIfSuperseded()) return { ok: false, error: 'تم استبدال هذه المهمة بأمر rot أحدث' };
     }
     const roomPaused = rotationAccountPaused(rotation, account);
-    if (!roomResult.ok && !roomPaused) throw new Error(roomResult.error || 'تعذر دخول أول روم في التدوير');
+    if ((!roomResult.ok || roomResult.skipped) && !roomPaused) throw new Error(roomResult.error || 'تعذر دخول أول روم في التدوير');
+    if (!roomPaused) {
+      const confirmedChannelId = voiceSessions.get(sessionKey(account, guildId))?.channelId;
+      if (!roomResult.channelId || String(confirmedChannelId || '') !== String(roomResult.channelId)) {
+        throw new Error('لم يتم تأكيد دخول الحساب إلى أول روم؛ لم تبدأ دورة الحالات');
+      }
+      logMediaEvent('info', 'automation.discord_rot_room_confirmed', { account, guildId, channelId: roomResult.channelId });
+    }
     if (roomPaused) roomResult = { name: account, ok: true, skipped: true, paused: true, channelId: rotation.accountTargets?.[account] || null };
+    if (!isCycleCurrent()) {
+      const competingCycle = [...stateCycles.values()].some((task) => task.active !== false && (task.accounts || []).includes(account));
+      if (!competingCycle) {
+        if (roomPaused) {
+          cycle.pausedAccounts = [account];
+          cycle.accountPauseState = { [account]: true };
+        }
+        stateCycles.set(cycle.id, cycle);
+        persistAutomationTasks();
+        emitLive('task.started', { id: cycle.id, taskType: 'cycle', accounts: [account], guildId });
+      }
+    }
     if (isRotationCurrent()) {
       recordTaskResult(rotation, roomResult);
       rotation.lastResults = [roomResult];
@@ -3342,7 +3359,7 @@ function rotationPreferredChannel(name, task, index = 0, randomTarget = null) {
 async function moveRotationAccount(name, task, preferredChannelId, opts = {}) {
   const ids = [...(task.channels || [])];
   const runToken = opts.runToken == null ? Number(task.runToken || 0) : Number(opts.runToken);
-  const isCurrentRotation = () => task.active !== false && task.runToken === runToken && (task.accounts || []).includes(name);
+  const isCurrentRotation = () => task.active !== false && Number(task.runToken || 0) === runToken && (task.accounts || []).includes(name);
   if (!ids.length) return { name, ok: false, error: 'No rotation rooms configured' };
   // Room rotation owns membership only. Media flags are intentionally omitted
   // here because the state cycle owns Stream/Camera and restarting a media
@@ -3806,6 +3823,21 @@ function validateTarget(client, guildId, channelId) {
   const alreadyIn = guild.voiceStates?.cache?.get?.(client.user?.id)?.channelId === channelId;
   if (!alreadyIn && limit > 0 && current >= limit) return { ok: false, error: 'Voice channel is full' };
   return { ok: true, guild, channel };
+}
+function validateRotationTargetsForAccounts(accounts, guildId, channelIds) {
+  const failures = [];
+  for (const name of accounts) {
+    const client = getClient(name);
+    if (!client) {
+      failures.push({ name, ok: false, error: 'Account is not connected' });
+      continue;
+    }
+    for (const channelId of channelIds) {
+      const target = validateTarget(client, String(guildId), String(channelId));
+      if (!target.ok) failures.push({ name, channelId: String(channelId), ok: false, error: target.error });
+    }
+  }
+  return failures;
 }
 function validateMediaTarget(client, guildId, channelId) {
   const target = validateTarget(client, guildId, channelId);
@@ -5163,6 +5195,11 @@ app.post('/api/voice/rotation/start', async (req, res) => {
   const channelIds = cleanChannelIds(req.body?.channelIds);
   const delay = Math.max(1000, Number(intervalMs || 60000));
   if (!accounts.length || !guildId || !Array.isArray(channelIds) || channelIds.length < 2) return fail(res, new Error('At least two channels and one account are required'), 400);
+  const targetFailures = validateRotationTargetsForAccounts(accounts, guildId, channelIds);
+  if (targetFailures.length) {
+    const details = targetFailures.map((item) => `${item.name}${item.channelId ? ` (${item.channelId})` : ''}: ${item.error}`).join(' | ');
+    return fail(res, new Error(`Rotation was not started because selected accounts cannot access every target: ${details}`), 400, { results: targetFailures });
+  }
   // Starting a replacement rotation transfers only these accounts; peers in
   // their existing task remain enrolled. Registration happens synchronously
   // below, before any voice/network work, so concurrent starts cannot overlap.
@@ -5599,3 +5636,4 @@ Object.assign(module.exports, { releasePrimaryVoiceForStreamer });
 Object.assign(module.exports, { isNativeAddonFailure, loadNativeWebRtcAddon, loadNativeStreamerAddon });
 Object.assign(module.exports, { mediaTransportMode: MEDIA_TRANSPORT_MODE });
 Object.assign(module.exports, { mediaResetRequired });
+Object.assign(module.exports, { moveRotationAccount, validateRotationTargetsForAccounts });

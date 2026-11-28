@@ -1952,3 +1952,49 @@ test('scoped automation cleanup cannot remove a newer replacement task', () => {
     rotations.delete(newId);
   }
 });
+
+test('rotation entry does not treat a missing legacy run token as a superseded task', async () => {
+  const { moveRotationAccount, voiceSessions } = require('../server');
+  const account = 'rot-missing-run-token';
+  const guildId = 'guild-rot-run-token';
+  const channelId = '123456789012345678';
+  const userId = 'rot-run-token-user';
+  const channel = { id: channelId, type: 2 };
+  const guild = {
+    id: guildId,
+    channels: { cache: new Map([[channelId, channel]]) },
+    members: { me: {} },
+    voiceStates: { cache: new Map([[userId, { id: userId, guildId, channelId }]]) },
+  };
+  const client = {
+    user: { id: userId },
+    guilds: { cache: new Map([[guildId, guild]]) },
+    voice: { connection: { status: 0, channel: { id: channelId, guild: { id: guildId } } } },
+  };
+  const task = { active: true, accounts: [account], guildId, channels: [channelId], accountTargets: {} };
+  clients.set(account, { client });
+  voiceSessions.set(`${account}__${guildId}`, { name: account, guildId, channelId });
+  try {
+    const result = await moveRotationAccount(account, task, channelId);
+    assert.equal(result.ok, true);
+    assert.equal(result.skipped, undefined);
+    assert.equal(result.alreadyIn, true);
+    assert.equal(task.accountTargets[account], channelId);
+  } finally {
+    clients.delete(account);
+    voiceSessions.delete(`${account}__${guildId}`);
+  }
+});
+
+test('UI rotation preflight reports accounts missing the selected server before task creation', () => {
+  const { validateRotationTargetsForAccounts } = require('../server');
+  const account = 'rot-preflight-missing-guild';
+  clients.set(account, { client: { guilds: { cache: new Map() } } });
+  try {
+    assert.deepEqual(validateRotationTargetsForAccounts([account], 'missing-guild', ['123456789012345678']), [
+      { name: account, channelId: '123456789012345678', ok: false, error: 'Guild not found in this account' },
+    ]);
+  } finally {
+    clients.delete(account);
+  }
+});
