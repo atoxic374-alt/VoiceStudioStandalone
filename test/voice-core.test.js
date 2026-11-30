@@ -1974,7 +1974,7 @@ test('Discord rot is self-authenticated and validates the current server voice r
   }
 });
 
-test('Discord rot removes both tasks when the first state application fails after room entry', async () => {
+test('Discord rot succeeds and keeps room rotation when the first state application fails after room entry', async () => {
   const { voiceSessions } = require('../server');
   const previousChannel = process.env.DISCORD_COMMAND_CHANNEL_ID;
   const previousPrefix = process.env.DISCORD_COMMAND_PREFIX;
@@ -2023,9 +2023,9 @@ test('Discord rot removes both tasks when the first state application fails afte
       react: async (emoji) => reacted.push(emoji),
     }), true);
     assert.equal(client.voice.connection.channel.id, firstRoomId, 'the initial room move succeeded before state application failed');
-    assert.equal([...rotations.values()].some((task) => (task.accounts || []).includes(account)), false);
-    assert.equal([...stateCycles.values()].some((task) => (task.accounts || []).includes(account)), false);
-    assert.deepEqual(reacted, ['⏳', '❌']);
+    assert.ok([...rotations.values()].some((task) => (task.accounts || []).includes(account)), 'room rotation remains active even when optional state setup fails');
+    assert.ok([...stateCycles.values()].some((task) => (task.accounts || []).includes(account)), 'voice-state cycling does not control the rot reaction');
+    assert.deepEqual(reacted, ['⏳', '✅']);
   } finally {
     removeAccountFromAutomationTasks(account);
     voiceSessions.delete(`${account}__${guildId}`);

@@ -1551,32 +1551,36 @@ async function startDiscordAccountRotation(client, message, account, rawIds) {
       syncRotationTaskNextAt(rotation);
     }
 
-    // nextStateIndex randomizes the initial state and each subsequent state,
-    // avoiding repeats until every configured state has been used once.
-    let stateResult = { name: account, ok: true, skipped: true, paused: true };
+    // Room entry and rotation determine the rot command result. Apply the
+    // first voice state in the background so a slow Gateway/WebRTC state
+    // operation cannot turn a successfully joined rotation into a ❌.
+    let initialStateIndex = -1;
+    let initialStatePromise = Promise.resolve({ name: account, ok: true, skipped: true, paused: true });
     if (isCycleCurrent() && !rotationAccountPaused(cycle, account)) {
-      const initialStateIndex = nextStateIndex(states, []);
-      stateResult = await withResultRetry(() => withAccountLock(account, () => executeStateForAccount(account, cycle, states[initialStateIndex], cycle.runToken)));
-      if (abandonIfSuperseded()) return { ok: false, error: 'تم استبدال هذه المهمة بأمر rot أحدث' };
-      if (!stateResult.ok) {
-        if (rotationAccountPaused(cycle, account)) stateResult = { name: account, ok: true, skipped: true, paused: true };
-      } else {
-        recordSuccessfulCycleState(cycle, account, initialStateIndex, true);
-        cycle.currentIdx = initialStateIndex;
-      }
-    }
-    const initialStateOk = stateResult.ok;
-    if (isCycleCurrent() && !initialStateOk && !rotationAccountPaused(cycle, account)) {
-      removeAccountFromAutomationTasks(account, ['rotation', 'cycle'], [rotation.id, cycle.id]);
-      logMediaEvent('warn', 'automation.discord_rot_initial_state_failed', { account, guildId, rotationId: rotation.id, stateCycleId: cycle.id, error: stateResult.error || 'Initial voice state was not confirmed' });
-      return { ok: false, error: stateResult.error || 'تعذر تطبيق أول حالة صوتية؛ تم إلغاء التدوير' };
-    }
-    if (isCycleCurrent()) {
-      recordTaskResult(cycle, stateResult);
-      cycle.lastResults = [stateResult];
-      cycle.running = false;
-      cycle.nextAt = Date.now() + cycle.intervalMs;
-      cycle.initializing = false;
+      initialStateIndex = nextStateIndex(states, []);
+      cycle.running = true;
+      initialStatePromise = withResultRetry(() => withAccountLock(account, () => executeStateForAccount(account, cycle, states[initialStateIndex], cycle.runToken)))
+        .then((stateResult) => {
+          if (abandonIfSuperseded() || !isCycleCurrent()) return stateResult;
+          if (stateResult.ok) {
+            recordSuccessfulCycleState(cycle, account, initialStateIndex, true);
+            cycle.currentIdx = initialStateIndex;
+          } else {
+            logMediaEvent('warn', 'automation.discord_rot_initial_state_failed', { account, guildId, rotationId: rotation.id, stateCycleId: cycle.id, error: stateResult.error || 'Initial voice state was not confirmed' });
+          }
+          recordTaskResult(cycle, stateResult);
+          cycle.lastResults = [stateResult];
+          return stateResult;
+        })
+        .catch((error) => {
+          const stateResult = { name: account, ok: false, error: error?.message || String(error) };
+          if (isCycleCurrent()) {
+            recordTaskResult(cycle, stateResult);
+            cycle.lastResults = [stateResult];
+            logMediaEvent('warn', 'automation.discord_rot_initial_state_failed', { account, guildId, rotationId: rotation.id, stateCycleId: cycle.id, error: stateResult.error });
+          }
+          return stateResult;
+        });
     }
 
     if (isRotationCurrent()) {
@@ -1646,15 +1650,22 @@ async function startDiscordAccountRotation(client, message, account, rawIds) {
         }
       }
     };
-    if (isCycleCurrent()) {
-      cycle.timer = setTimeout(runCycle, cycle.intervalMs);
+    if (isCycleCurrent()) initialStatePromise.then(() => {
+      if (!isCycleCurrent()) return;
+      cycle.running = false;
+      cycle.nextAt = Date.now() + cycle.intervalMs;
+      cycle.initializing = false;
+      cycle.timer = setTimeout(runCycle, Math.max(1000, cycle.nextAt - Date.now()));
       cycle.timer.unref?.();
-    }
+      persistAutomationTasks();
+      emitLive('task.initialized', { id: cycle.id, taskType: 'cycle', nextAt: cycle.nextAt, results: cycle.lastResults });
+    });
     persistAutomationTasks();
     if (isRotationCurrent()) emitLive('task.initialized', { id: rotation.id, taskType: 'rotation', nextAt: rotation.nextAt, results: rotation.lastResults });
-    if (isCycleCurrent()) emitLive('task.initialized', { id: cycle.id, taskType: 'cycle', nextAt: cycle.nextAt, results: cycle.lastResults });
-    const initialSetupOk = initialStateOk && (isRotationCurrent() || isCycleCurrent());
-    return { ok: initialSetupOk, error: initialSetupOk ? undefined : (stateResult.error || 'تعذر إكمال تهيئة التدوير'), rotationId: isRotationCurrent() ? rotation.id : undefined, stateCycleId: isCycleCurrent() ? cycle.id : undefined, channels: rooms };
+    const roomJoinConfirmed = !roomPaused && roomResult.ok && !!roomResult.channelId
+      && String(voiceSessions.get(sessionKey(account, guildId))?.channelId || '') === String(roomResult.channelId);
+    const initialSetupOk = isRotationCurrent() && roomJoinConfirmed;
+    return { ok: initialSetupOk, error: initialSetupOk ? undefined : 'تعذر تأكيد دخول الحساب وبدء تدوير الرومات', rotationId: isRotationCurrent() ? rotation.id : undefined, stateCycleId: isCycleCurrent() ? cycle.id : undefined, channels: rooms };
   } catch (error) {
     removeAccountFromAutomationTasks(account, ['rotation', 'cycle'], [rotation.id, cycle.id]);
     logMediaEvent('error', 'automation.discord_rot_setup_failed', { account, guildId, error: error.message });
