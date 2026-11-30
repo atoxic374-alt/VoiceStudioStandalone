@@ -32,7 +32,7 @@ function isEmptyPersistedJson(file) {
     const value = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trim());
     if (Array.isArray(value)) return value.length === 0;
     if (!value || typeof value !== 'object') return true;
-    if ('rotations' in value || 'stateCycles' in value) return !(value.rotations?.length || value.stateCycles?.length);
+    if ('rotations' in value || 'stateCycles' in value || 'pendingVoiceLeaves' in value) return !(value.rotations?.length || value.stateCycles?.length || value.pendingVoiceLeaves?.length);
     return Object.keys(value).length === 0;
   } catch {
     return false;
@@ -622,7 +622,9 @@ function clearPendingVoiceLeave(name, guildId) {
   const key = sessionKey(name, guildId);
   const pending = pendingVoiceLeaves.get(key);
   if (pending?.timer) clearTimeout(pending.timer);
-  return pendingVoiceLeaves.delete(key);
+  const removed = pendingVoiceLeaves.delete(key);
+  if (removed) persistAutomationTasks();
+  return removed;
 }
 function schedulePendingVoiceLeaveRetry(pending) {
   if (!pending || pending.timer || pending.running) return;
@@ -633,13 +635,39 @@ function schedulePendingVoiceLeaveRetry(pending) {
     flushPendingVoiceLeavesForAccount(pending.name).catch((error) => logMediaEvent('warn', 'voice.leave_retry_failed', { account: pending.name, guildId: pending.guildId, error: error?.message || String(error) }));
   }, delayMs);
   pending.timer.unref?.();
+  persistAutomationTasks();
 }
 function queuePendingVoiceLeave(name, guildId, channelId, voiceState = {}) {
   clearPendingVoiceLeave(name, guildId);
   const pending = { name: String(name), guildId: String(guildId), channelId: String(channelId), voiceState: normalizeVoiceState(voiceState), retryCount: 0, running: false, timer: null, queuedAt: Date.now() };
   pendingVoiceLeaves.set(sessionKey(name, guildId), pending);
   schedulePendingVoiceLeaveRetry(pending);
+  persistAutomationTasks();
   return pending;
+}
+function restorePendingVoiceLeaves(records = []) {
+  if (!Array.isArray(records)) return 0;
+  let restored = 0;
+  for (const item of records) {
+    const name = String(item?.name || '').trim();
+    const guildId = String(item?.guildId || '').trim();
+    const channelId = String(item?.channelId || '').trim();
+    if (!name || !guildId || !channelId) continue;
+    const pending = {
+      name, guildId, channelId, voiceState: normalizeVoiceState(item.voiceState || {}),
+      retryCount: Math.max(0, Number(item.retryCount) || 0), running: false, timer: null,
+      queuedAt: Number(item.queuedAt) || Date.now(),
+    };
+    const key = sessionKey(name, guildId);
+    const previous = pendingVoiceLeaves.get(key);
+    if (!previous || pending.queuedAt >= previous.queuedAt) {
+      if (previous?.timer) clearTimeout(previous.timer);
+      pendingVoiceLeaves.set(key, pending);
+      schedulePendingVoiceLeaveRetry(pending);
+      restored += 1;
+    }
+  }
+  return restored;
 }
 function disconnectPrimaryVoiceLocally(client) {
   const connection = client?.voice?.connection;
@@ -914,16 +942,39 @@ async function restoreStateCycleAccount(name, task, expectedRunToken = task?.run
   if (!desiredState) return { name, ok: false, error: 'State cycle has no saved state to resume' };
   return withAccountLock(name, () => executeStateForAccount(name, task, desiredState, expectedRunToken));
 }
+let automationTaskPersistenceSuppressed = false;
+async function withAutomationTaskPersistenceSuppressed(operation) {
+  const wasSuppressed = automationTaskPersistenceSuppressed;
+  automationTaskPersistenceSuppressed = true;
+  let completed = false;
+  try {
+    const result = await operation();
+    completed = true;
+    return result;
+  } finally {
+    automationTaskPersistenceSuppressed = wasSuppressed;
+    if (!wasSuppressed && completed) persistAutomationTasks();
+  }
+}
 function persistAutomationTasks() {
-  const payload = { version: 1, rotations: [...rotations.values()].map(({ timer, running, addingAccounts, ...task }) => task), stateCycles: [...stateCycles.values()].map(({ timer, running, addingAccounts, ...task }) => task), savedAt: Date.now() };
+  if (automationTaskPersistenceSuppressed) return;
+  const payload = {
+    version: 1,
+    rotations: [...rotations.values()].map(({ timer, running, addingAccounts, ...task }) => task),
+    stateCycles: [...stateCycles.values()].map(({ timer, running, addingAccounts, ...task }) => task),
+    pendingVoiceLeaves: [...pendingVoiceLeaves.values()].map(({ timer, running, ...item }) => item),
+    savedAt: Date.now(),
+  };
   const temp = `${AUTOMATION_TASKS_FILE}.tmp`;
   try { fs.writeFileSync(temp, JSON.stringify(payload, null, 2), { mode: 0o600 }); fs.renameSync(temp, AUTOMATION_TASKS_FILE); } catch (error) { try { fs.rmSync(temp, { force: true }); } catch {} console.warn('[automation] unable to persist tasks:', error.message); }
 }
 function loadAutomationTasks() {
-  const merged = { rotations: [], stateCycles: [] };
+  const merged = { rotations: [], stateCycles: [], pendingVoiceLeaves: [] };
+  let pendingLeavesSnapshotAt = -Infinity;
   const mergeById = (current, incoming) => {
-    const items = new Map(current.map((item, index) => [String(item?.id || `legacy-${index}`), item]));
-    for (const [index, item] of incoming.entries()) if (item && typeof item === 'object') items.set(String(item.id || `legacy-${index}`), item);
+    const keyFor = (item, index) => String(item?.id || (item?.name && item?.guildId ? `${item.name}__${item.guildId}` : `legacy-${index}`));
+    const items = new Map(current.map((item, index) => [keyFor(item, index), item]));
+    for (const [index, item] of incoming.entries()) if (item && typeof item === 'object') items.set(keyFor(item, index), item);
     return [...items.values()];
   };
   for (const file of listDataFiles('automation-tasks.json')) {
@@ -932,6 +983,11 @@ function loadAutomationTasks() {
       if (!value || typeof value !== 'object') continue;
       merged.rotations = mergeById(merged.rotations, Array.isArray(value.rotations) ? value.rotations : []);
       merged.stateCycles = mergeById(merged.stateCycles, Array.isArray(value.stateCycles) ? value.stateCycles : []);
+      const snapshotAt = Number(value.savedAt) || file.mtimeMs;
+      if (Array.isArray(value.pendingVoiceLeaves) && snapshotAt >= pendingLeavesSnapshotAt) {
+        merged.pendingVoiceLeaves = value.pendingVoiceLeaves;
+        pendingLeavesSnapshotAt = snapshotAt;
+      }
     } catch (error) { console.warn(`[automation] saved tasks could not be restored from ${file.name}:`, error.message); }
   }
   return merged;
@@ -1261,6 +1317,24 @@ async function reactToPlayingCommand(message, emoji, command, messageKey) {
 const handledPlayingCommands = new Set();
 const channelMismatchLogs = new Map();
 const ownerMismatchLogs = new Map();
+const automationCommandLocks = new Map();
+async function acquireAutomationCommandLock(name) {
+  const key = String(name);
+  const previous = automationCommandLocks.get(key);
+  let release;
+  const current = new Promise((resolve) => { release = resolve; });
+  automationCommandLocks.set(key, current);
+  await previous?.catch(() => {});
+  return () => {
+    release();
+    if (automationCommandLocks.get(key) === current) automationCommandLocks.delete(key);
+  };
+}
+async function acquireAutomationCommandLocks(names) {
+  const releases = [];
+  for (const name of [...new Set(names.map(String))].sort()) releases.push(await acquireAutomationCommandLock(name));
+  return () => { for (const release of releases.reverse()) release(); };
+}
 function rotationTasksForAccount(name) {
   return [...rotations.values()].filter((task) => task.active !== false && (task.accounts || []).includes(name));
 }
@@ -1355,7 +1429,7 @@ async function resumeRotationAccount(task, name) {
   task.running = true;
   try {
     const current = voiceSessions.get(sessionKey(name, task.guildId));
-    const preferred = rotationPreferredChannel(name, task, 0);
+    const preferred = rotationResumeChannel(name, task);
     const moved = recordTaskResult(task, await moveRotationAccount(name, task, preferred, normalizeVoiceState(current || {})));
     task.lastResults = [...(task.lastResults || []).filter((item) => item.name !== name), moved];
     if (!rotationAccountPaused(task, name)) task.accountNextAt[name] = Date.now() + task.intervalMs;
@@ -1367,6 +1441,14 @@ async function resumeRotationAccount(task, name) {
     persistAutomationTasks();
   }
   return result;
+}
+async function waitForRotationIdle(task, timeoutMs = 30_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (task && task.active !== false && (task.running || task.initializing)) {
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return !!task && task.active !== false && !task.running && !task.initializing;
 }
 function parseRotationChannelIds(value) {
   const normalized = String(value || '').trim().replace(/<#(\d{15,25})>/g, '$1');
@@ -1484,6 +1566,11 @@ async function startDiscordAccountRotation(client, message, account, rawIds) {
       }
     }
     const initialStateOk = stateResult.ok;
+    if (isCycleCurrent() && !initialStateOk && !rotationAccountPaused(cycle, account)) {
+      removeAccountFromAutomationTasks(account, ['rotation', 'cycle'], [rotation.id, cycle.id]);
+      logMediaEvent('warn', 'automation.discord_rot_initial_state_failed', { account, guildId, rotationId: rotation.id, stateCycleId: cycle.id, error: stateResult.error || 'Initial voice state was not confirmed' });
+      return { ok: false, error: stateResult.error || 'تعذر تطبيق أول حالة صوتية؛ تم إلغاء التدوير' };
+    }
     if (isCycleCurrent()) {
       recordTaskResult(cycle, stateResult);
       cycle.lastResults = [stateResult];
@@ -1630,9 +1717,11 @@ async function handlePlayingDiscordCommand(client, message) {
     handledPlayingCommands.add(messageKey);
     if (handledPlayingCommands.size > 1000) handledPlayingCommands.delete(handledPlayingCommands.values().next().value);
   }
-  console.log(`[playing-command] accepted command=${command} author=${authorId} listener=${String(client?.user?.id || 'unknown')} sessions=${playingSessions.size}`);
-  // Show receipt before slow room moves or cycle initialization finish.
+  // Acknowledge before waiting behind another command or UI automation start.
   const processingReaction = await reactToPlayingCommand(message, '⏳', command, messageKey);
+  const releaseCommandLock = isSelfAutomationCommand ? await acquireAutomationCommandLock(rotationAccount) : () => {};
+  try {
+  console.log(`[playing-command] accepted command=${command} author=${authorId} listener=${String(client?.user?.id || 'unknown')} sessions=${playingSessions.size}`);
   let accepted = true;
   try {
     if (isRotationSetupCommand) {
@@ -1643,17 +1732,20 @@ async function handlePlayingDiscordCommand(client, message) {
       const rotationTasks = rotationTasksForAccount(rotationAccount);
       const cycleTasks = [...stateCycles.values()].filter((task) => task.active !== false && (task.accounts || []).includes(rotationAccount));
       const automationTasks = [...rotationTasks, ...cycleTasks];
-      if (!rotationTasks.length && !cycleTasks.length) {
-        accepted = false;
-        console.log(`[playing-command] ${command} rejected account=${rotationAccount} rotations=${rotationTasks.length} stateCycles=${cycleTasks.length}`);
-      } else if (command === 'off') {
+      if (command === 'off') {
         const pauseResults = automationTasks.map((task) => setRotationAccountPaused(task, rotationAccount, true));
         accepted = pauseResults.every((result) => result.ok);
         if (accepted) {
           const guildIds = new Set(automationTasks.map((task) => String(task.guildId || '')).filter(Boolean));
+          for (const session of voiceSessions.values()) {
+            if (session.name === rotationAccount && session.guildId) guildIds.add(String(session.guildId));
+          }
           for (const guild of client?.guilds?.cache?.values?.() || []) {
             const guildId = String(guild?.id || '');
             if (guildId && readGatewayVoiceState(client, guildId)?.channelId) guildIds.add(guildId);
+          }
+          for (const pending of pendingVoiceLeaves.values()) {
+            if (pending.name === rotationAccount) guildIds.add(String(pending.guildId));
           }
           const leaveResults = await Promise.all([...guildIds].map(async (guildId) => ({
             guildId,
@@ -1672,9 +1764,19 @@ async function handlePlayingDiscordCommand(client, message) {
             }
           }
           persistAutomationTasks();
-          accepted = leaveResults.every(({ result }) => result.ok && !result.deferred);
-          if (!accepted) console.log(`[playing-command] off paused automation but voice leave was not confirmed account=${rotationAccount}`);
+          accepted = leaveResults.every(({ result }) => result.ok);
+          const deferred = leaveResults.filter(({ result }) => result.ok && result.deferred);
+          const failed = leaveResults.filter(({ result }) => !result.ok);
+          if (deferred.length) console.log(`[playing-command] off accepted with queued gateway leave account=${rotationAccount} guilds=${deferred.map(({ guildId }) => guildId).join(',')}`);
+          if (failed.length) console.warn(`[playing-command] off paused automation but leave failed account=${rotationAccount} errors=${failed.map(({ guildId, result }) => `${guildId}:${result.error || 'leave not confirmed'}`).join(' | ')}`);
+          if (!automationTasks.length && !leaveResults.length) console.log(`[playing-command] off already complete account=${rotationAccount}; no automation or voice session`);
         }
+      } else if (!automationTasks.length) {
+        accepted = false;
+        console.log(`[playing-command] on rejected account=${rotationAccount}; no active automation tasks to resume`);
+      } else if (automationTasks.every((task) => !rotationAccountPaused(task, rotationAccount))) {
+        accepted = true;
+        console.log(`[playing-command] on already active account=${rotationAccount} rotations=${rotationTasks.length} stateCycles=${cycleTasks.length}`);
       } else if (rotationTasks.length > 1) {
         accepted = false;
         console.log(`[playing-command] on rejected account=${rotationAccount} ambiguous rotations=${rotationTasks.length} stateCycles=${cycleTasks.length}`);
@@ -1718,10 +1820,17 @@ async function handlePlayingDiscordCommand(client, message) {
         let result = { ok: true };
         const rotationTask = rotationTasks[0];
         const wasRotationPaused = rotationTask && rotationAccountPaused(rotationTask, rotationAccount);
-        if (wasRotationPaused) result = await resumeRotationAccount(rotationTask, rotationAccount);
+        if (wasRotationPaused && (rotationTask.running || rotationTask.initializing)) {
+          const idle = await waitForRotationIdle(rotationTask);
+          if (!idle || rotations.get(rotationTask.id) !== rotationTask) {
+            result = { ok: false, error: 'Rotation did not finish its current move before the resume timeout' };
+          }
+        }
+        if (wasRotationPaused && result.ok) result = await resumeRotationAccount(rotationTask, rotationAccount);
         const rotationStillCurrent = !rotationTask || rotations.get(rotationTask.id) === rotationTask;
         const rotationRemainsResumed = !rotationTask || !rotationAccountPaused(rotationTask, rotationAccount);
         accepted = rotationStillCurrent && rotationRemainsResumed && result.ok && (!result.move || result.move.ok === true);
+        if (!accepted) console.warn(`[playing-command] on resume failed account=${rotationAccount} error=${result.error || result.move?.error || 'rotation is no longer active or remains paused'}`);
         if (!accepted && wasRotationPaused && rotationStillCurrent && !rotationAccountPaused(rotationTask, rotationAccount)) {
           // Do not leave the room task half-resumed when its immediate move fails.
           setRotationAccountPaused(rotationTask, rotationAccount, true);
@@ -1748,6 +1857,9 @@ async function handlePlayingDiscordCommand(client, message) {
   }
   await reactToPlayingCommand(message, accepted ? '✅' : '❌', command, messageKey);
   return true;
+  } finally {
+    releaseCommandLock();
+  }
 }
 function cleanChannelIds(channelIds) {
   if (!Array.isArray(channelIds)) return [];
@@ -3356,6 +3468,14 @@ function rotationPreferredChannel(name, task, index = 0, randomTarget = null) {
   const currentIndex = ids.indexOf(current?.channelId);
   return ids[currentIndex >= 0 ? (currentIndex + 1) % ids.length : (task.currentIdx + index) % ids.length];
 }
+function rotationResumeChannel(name, task) {
+  const ids = task.channels || [];
+  if (!ids.length) return null;
+  const current = voiceSessions.get(sessionKey(name, task.guildId))?.channelId || task.accountTargets?.[name] || null;
+  if (task.randomOrder) return randomRotationTargets([name], ids, () => current).get(name) || ids[0];
+  const currentIndex = ids.indexOf(current);
+  return ids[currentIndex >= 0 ? (currentIndex + 1) % ids.length : 0];
+}
 async function moveRotationAccount(name, task, preferredChannelId, opts = {}) {
   const ids = [...(task.channels || [])];
   const runToken = opts.runToken == null ? Number(task.runToken || 0) : Number(opts.runToken);
@@ -4243,10 +4363,11 @@ async function moveAccountLocked(name, guildId, channelId, opts = {}) {
     const target = validateTarget(client, guildId, channelId);
     if (!target.ok) { endAccountOperation(operation); return { name, ok: false, error: target.error }; }
     const queuedLeave = pendingVoiceLeaves.get(sessionKey(name, guildId));
-    if (queuedLeave) {
-      clearPendingVoiceLeave(name, guildId);
+    const cancelQueuedLeaveAfterConfirmedMove = () => {
+      const key = sessionKey(name, guildId);
+      if (!queuedLeave || pendingVoiceLeaves.get(key) !== queuedLeave || !clearPendingVoiceLeave(name, guildId)) return;
       logMediaEvent('info', 'voice.leave_cancelled_by_room_move', { account: name, guildId, queuedChannelId: queuedLeave.channelId, targetChannelId: String(channelId) });
-    }
+    };
     const saved = voiceSessions.get(sessionKey(name, guildId));
     const observed = readGatewayVoiceState(client, guildId);
     const current = { ...(saved || {}), ...(observed || {}) };
@@ -4260,6 +4381,7 @@ async function moveAccountLocked(name, guildId, channelId, opts = {}) {
       && String(activeStreamer.channelId) === String(channelId)
       && mediaTransportReadyForTarget(name, guildId, channelId, activeStreamer.mediaKind, activeStreamer, client);
     if (current?.channelId === channelId && (hasCanonicalConnection || hasActiveStreamerConnection)) {
+      cancelQueuedLeaveAfterConfirmedMove();
       endAccountOperation(operation);
       return { name, ok: true, alreadyIn: true, channelId };
     }
@@ -4315,6 +4437,7 @@ async function moveAccountLocked(name, guildId, channelId, opts = {}) {
         endAccountOperation(operation);
         return { name, ok: false, error: confirmation.error, channelId };
       }
+      cancelQueuedLeaveAfterConfirmedMove();
       for (const key of [...voiceSessions.keys()]) if (key.startsWith(`${name}__`) && key !== sessionKey(name, guildId)) voiceSessions.delete(key);
       const actual = confirmed;
       upsertSession(name, guildId, channelId, { ...desired, ...(actual || {}), selfVideo: false, selfStream: false });
@@ -5200,6 +5323,13 @@ app.post('/api/voice/rotation/start', async (req, res) => {
     const details = targetFailures.map((item) => `${item.name}${item.channelId ? ` (${item.channelId})` : ''}: ${item.error}`).join(' | ');
     return fail(res, new Error(`Rotation was not started because selected accounts cannot access every target: ${details}`), 400, { results: targetFailures });
   }
+  const releaseCommandLocks = await acquireAutomationCommandLocks(accounts);
+  return (async () => {
+  const latestTargetFailures = validateRotationTargetsForAccounts(accounts, guildId, channelIds);
+  if (latestTargetFailures.length) {
+    const details = latestTargetFailures.map((item) => `${item.name}${item.channelId ? ` (${item.channelId})` : ''}: ${item.error}`).join(' | ');
+    return fail(res, new Error(`Rotation was not started because selected accounts cannot access every target: ${details}`), 400, { results: latestTargetFailures });
+  }
   // Starting a replacement rotation transfers only these accounts; peers in
   // their existing task remain enrolled. Registration happens synchronously
   // below, before any voice/network work, so concurrent starts cannot overlap.
@@ -5255,7 +5385,7 @@ app.post('/api/voice/rotation/start', async (req, res) => {
   };
   runInitial().catch((error) => logMediaEvent('error', 'automation.rotation_background_failed', { id: task.id, guildId, error: error?.message || String(error) }));
   task.runTick = async () => {
-    if (!task.active || task.running) return;
+    if (!task.active || task.running || task.addingAccounts) return;
     const runToken = Number(task.runToken || 0);
     const dueAccounts = dueRotationAccounts(task);
     if (!dueAccounts.length) { scheduleRotationTask(task); return; }
@@ -5298,6 +5428,7 @@ app.post('/api/voice/rotation/start', async (req, res) => {
   task.scheduleNext();
   persistAutomationTasks();
   return ok(res, { id, started: true, initializing: true, accounts: task.accounts, summary: { total: accounts.length, ok: 0, failed: 0, skipped: 0, pending: accounts.length, retries: 0 } });
+  })().finally(releaseCommandLocks);
 });
 app.post('/api/voice/rotation/stop', (req, res) => {
   const id = String(req.body?.id || '');
@@ -5356,7 +5487,7 @@ app.post('/api/voice/task/add-accounts', async (req, res) => {
   const task = findAutomationTask(type, id);
   if (!task) return fail(res, new Error('Task not found'), 404);
   if (!task.active) return fail(res, new Error('Task is not active'), 409);
-  if (type === 'cycle' && (task.running || task.addingAccounts)) return fail(res, new Error('State cycle is changing states; try adding accounts again after the current transition finishes'), 409);
+  if (task.running || task.addingAccounts) return fail(res, new Error('Task is changing accounts or voice state; try adding accounts again after the current operation finishes'), 409);
   const checks = accounts.map((name) => {
     if ((task.accounts || []).includes(name)) return { name, available: false, reason: 'الحساب موجود أصلًا في الجلسة' };
     if (taskHasAccountElsewhere(name, task.guildId, type, task.id)) return { name, available: false, reason: 'الحساب موجود في جلسة تدوير أخرى' };
@@ -5365,38 +5496,59 @@ app.post('/api/voice/task/add-accounts', async (req, res) => {
   const rejected = checks.filter((item) => !item.available);
   if (rejected.length) return fail(res, new Error(rejected.map((item) => `${item.name}: ${item.reason}`).join('؛ ')), 409, { rejected });
   const added = [];
-  if (type === 'cycle') task.addingAccounts = true;
+  task.addingAccounts = true;
   try {
     for (const name of accounts) {
-      let result;
-      let cycleStateIndex = -1;
-      if (type === 'rotation') {
-        const current = voiceSessions.get(sessionKey(name, task.guildId));
-        const preferred = rotationPreferredChannel(name, task, task.accounts.length, null);
-        result = await moveRotationAccount(name, task, preferred, normalizeVoiceState(current || {}));
-      } else {
-        cycleStateIndex = nextStateIndex(task.states, task.stateHistory?.[name] || []);
-        const state = task.states?.[cycleStateIndex] || {};
-        result = await withResultRetry(() => withAccountLock(name, async () => executeStateForAccount(name, task, state)));
+      const releaseCommandLock = await acquireAutomationCommandLock(name);
+      try {
+        if (!task.active || findAutomationTask(type, id) !== task) return fail(res, new Error('Task stopped before the account could be added'), 409, { added });
+        if ((task.accounts || []).includes(name) || taskHasAccountElsewhere(name, task.guildId, type, task.id)) {
+          return fail(res, new Error(`${name}: account is already enrolled in an automation task`), 409, { added });
+        }
+        const currentCheck = automationAccountCheck(name, task, type);
+        if (!currentCheck.available) return fail(res, new Error(`${name}: ${currentCheck.reason}`), 409, { added, rejected: [currentCheck] });
+
+        // Reserve membership before network work so off/on/rot observes the
+        // enrollment after this command lock is released, never in a blind gap.
+        task.accounts.push(name);
+        task.accountPauseState ||= {};
+        task.accountPauseState[name] = false;
+        let result;
+        let cycleStateIndex = -1;
+        if (type === 'rotation') {
+          const current = voiceSessions.get(sessionKey(name, task.guildId));
+          const preferred = rotationPreferredChannel(name, task, task.accounts.length - 1, null);
+          result = await moveRotationAccount(name, task, preferred, normalizeVoiceState(current || {}));
+        } else {
+          cycleStateIndex = nextStateIndex(task.states, task.stateHistory?.[name] || []);
+          const state = task.states?.[cycleStateIndex] || {};
+          result = await withResultRetry(() => withAccountLock(name, async () => executeStateForAccount(name, task, state)));
+        }
+        if (!result.ok) {
+          task.accounts = task.accounts.filter((account) => account !== name);
+          delete task.accountPauseState[name];
+          if (task.accountNextAt) delete task.accountNextAt[name];
+          return fail(res, new Error(`${name}: ${result.error || 'تعذر تشغيل الحساب'}`), 409, { added, failed: { name, ...result } });
+        }
+        if (type === 'rotation') {
+          task.accountNextAt ||= {};
+          task.accountNextAt[name] = Date.now() + task.intervalMs;
+        }
+        if (type === 'cycle') recordSuccessfulCycleState(task, name, cycleStateIndex, result.ok);
+        added.push(name);
+        recordTaskResult(task, result);
+      } finally {
+        releaseCommandLock();
       }
-      if (!result.ok) return fail(res, new Error(`${name}: ${result.error || 'تعذر تشغيل الحساب'}`), 409, { added, failed: { name, ...result } });
-      task.accounts.push(name);
-      task.accountPauseState ||= {};
-      task.accountPauseState[name] = false;
-      if (type === 'rotation') {
-        task.accountNextAt ||= {};
-        task.accountNextAt[name] = Date.now() + task.intervalMs;
-      }
-      if (type === 'cycle') recordSuccessfulCycleState(task, name, cycleStateIndex, result.ok);
-      added.push(name);
-      recordTaskResult(task, result);
     }
     if (type === 'rotation') { syncRotationTaskNextAt(task); task.scheduleNext?.(); }
     persistAutomationTasks();
     emitLive('task.accounts.added', { id: task.id, taskType: type, accounts: added });
     return ok(res, { id: task.id, type, added, accounts: task.accounts, message: `تمت إضافة ${added.length} حساب`, summary: { total: added.length, ok: added.length, failed: 0, skipped: 0, retries: 0 } });
   } finally {
-    if (type === 'cycle') task.addingAccounts = false;
+    task.addingAccounts = false;
+    if (task.active && type === 'rotation') task.scheduleNext?.();
+    if (added.length) persistAutomationTasks();
   }
 });
 app.post('/api/voice/state-cycle/start', async (req, res) => {
@@ -5408,6 +5560,8 @@ app.post('/api/voice/state-cycle/start', async (req, res) => {
     && ['selfMute', 'selfDeaf', 'selfVideo', 'selfStream'].every((key) => item[key] === undefined || typeof item[key] === 'boolean')
     && !(item.selfDeaf === true && (item.selfVideo === true || item.selfStream === true)));
   if (!validStates) return fail(res, new Error('State cycle contains an invalid voice state'), 400);
+  const releaseCommandLocks = await acquireAutomationCommandLocks(accounts);
+  return (async () => {
   // Same-kind task replacement is consistent with the room UI and `rot`.
   // Keep the previous cycle intact until the new request is structurally valid.
   for (const name of accounts) removeAccountFromAutomationTasks(name, ['cycle']);
@@ -5475,6 +5629,7 @@ app.post('/api/voice/state-cycle/start', async (req, res) => {
     }
   });
   return ok(res, { id, started: true, initializing: true, summary: { total: accounts.length, ok: 0, failed: 0, pending: accounts.length } });
+  })().finally(releaseCommandLocks);
 });
 app.post('/api/voice/state-cycle/stop', (req, res) => {
   const id = String(req.body?.id || '');
@@ -5499,8 +5654,7 @@ async function restoreSavedAccounts() {
   });
   persistAccountSnapshots();
 }
-async function restoreAutomationTasks() {
-  const saved = loadAutomationTasks();
+async function restoreAutomationTasks(saved = loadAutomationTasks()) {
   for (const item of Array.isArray(saved.rotations) ? saved.rotations : []) {
     if (!item.id || !item.guildId || !Array.isArray(item.channels) || item.channels.length < 2) continue;
     const accounts = cleanAccounts(item.accounts).filter((name) => !taskAccountConflicts([name], item.guildId, 'rotation').length);
@@ -5620,9 +5774,17 @@ async function restoreAutomationTasks() {
     });
   }
 }
+async function restoreStartupState() {
+  return withAutomationTaskPersistenceSuppressed(async () => {
+    const savedTasks = loadAutomationTasks();
+    restorePendingVoiceLeaves(savedTasks.pendingVoiceLeaves);
+    await restoreSavedAccounts();
+    await restoreAutomationTasks(savedTasks);
+  });
+}
 app.get('/{*splat}', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 if (require.main === module) {
-  app.listen(PORT, '0.0.0.0', () => { console.log(`Voice Studio listening on http://localhost:${PORT}`); console.log(`[storage] dataDir=${DATA_DIR}; accountFile=${resolveDataFile('accounts.enc')}; activeTokensFile=${ACTIVE_TOKENS_FILE}; failedTokensFile=${FAILED_TOKENS_FILE}`); persistAccountSnapshots(); setInterval(() => { try { reconcileVoiceSessions(); } catch (error) { console.warn('[voice] session reconciliation failed:', error.message); } }, VOICE_RECONCILE_INTERVAL_MS).unref?.(); startVoiceWatchdog(); restoreSavedAccounts().then(() => restoreAutomationTasks()).catch((error) => console.warn('[restore] restore failed:', error.message)); });
+  app.listen(PORT, '0.0.0.0', () => { console.log(`Voice Studio listening on http://localhost:${PORT}`); console.log(`[storage] dataDir=${DATA_DIR}; accountFile=${resolveDataFile('accounts.enc')}; activeTokensFile=${ACTIVE_TOKENS_FILE}; failedTokensFile=${FAILED_TOKENS_FILE}`); persistAccountSnapshots(); setInterval(() => { try { reconcileVoiceSessions(); } catch (error) { console.warn('[voice] session reconciliation failed:', error.message); } }, VOICE_RECONCILE_INTERVAL_MS).unref?.(); startVoiceWatchdog(); restoreStartupState().catch((error) => console.warn('[restore] restore failed:', error.message)); });
   const persistBeforeExit = () => { try { persistConnectedAccounts(); persistAccountSnapshots(); persistSessions(); persistAutomationTasks(); persistPlayingSessions(); } catch (error) { console.warn('[storage] final persistence failed:', error.message); } };
   process.once('SIGTERM', () => { persistBeforeExit(); process.exit(0); });
   process.once('SIGINT', () => { persistBeforeExit(); process.exit(0); });
@@ -5636,4 +5798,4 @@ Object.assign(module.exports, { releasePrimaryVoiceForStreamer });
 Object.assign(module.exports, { isNativeAddonFailure, loadNativeWebRtcAddon, loadNativeStreamerAddon });
 Object.assign(module.exports, { mediaTransportMode: MEDIA_TRANSPORT_MODE });
 Object.assign(module.exports, { mediaResetRequired });
-Object.assign(module.exports, { moveRotationAccount, validateRotationTargetsForAccounts });
+Object.assign(module.exports, { moveRotationAccount, validateRotationTargetsForAccounts, rotationResumeChannel, loadAutomationTasks, restorePendingVoiceLeaves, persistAutomationTasks, withAutomationTaskPersistenceSuppressed, acquireAutomationCommandLock, acquireAutomationCommandLocks });

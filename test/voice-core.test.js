@@ -1113,6 +1113,21 @@ test('parses rot room IDs separated by spaces, commas, Arabic commas, pipes, or 
   assert.equal(parseRotationChannelIds(`${ids[0]} nope ${ids[1]}`).ok, false);
 });
 
+test('rotation resume selects the room after the last confirmed target when off removed the session', () => {
+  const { voiceSessions, rotationResumeChannel } = require('../server');
+  const name = `rotation-resume-${Date.now()}`;
+  const guildId = `rotation-resume-guild-${Date.now()}`;
+  const task = { guildId, channels: ['room-a', 'room-b', 'room-c'], accountTargets: { [name]: 'room-a' } };
+  try {
+    assert.equal(rotationResumeChannel(name, task), 'room-b');
+    voiceSessions.set(`${name}__${guildId}`, { name, guildId, channelId: 'room-c' });
+    assert.equal(rotationResumeChannel(name, task), 'room-a');
+    assert.notEqual(rotationResumeChannel(name, { ...task, randomOrder: true }), 'room-c');
+  } finally {
+    voiceSessions.delete(`${name}__${guildId}`);
+  }
+});
+
 test('automation task conflicts are global by task type, not limited to the selected guild', () => {
   const taskId = 'global-conflict-rotation';
   rotations.set(taskId, { id: taskId, type: 'rotation', active: true, guildId: 'guild-old', accounts: ['rot-global-account'] });
@@ -1463,7 +1478,7 @@ test('Discord command replaces its temporary processing reaction with the final 
         if (emoji === '⏳') return { users: { remove: async (user) => sequence.push(`remove:${user.id}`) } };
       },
     }), true);
-    assert.deepEqual(sequence, ['add:⏳', 'remove:command-ack-user', 'add:❌']);
+    assert.deepEqual(sequence, ['add:⏳', 'remove:command-ack-user', 'add:✅']);
   } finally {
     clients.delete(account);
     for (const [name, entry] of savedClients) clients.set(name, entry);
@@ -1480,7 +1495,30 @@ test('Discord on/off commands control only the rotation of the connected account
   const taskId = 'discord-rotation-pause-resume';
   const accountA = 'rotation account a';
   const accountB = 'rotation account b';
-  const clientA = { user: { id: 'discord-account-a' } };
+  const { voiceSessions } = require('../server');
+  const userId = 'discord-account-a';
+  const guild = {
+    id: 'guild-x',
+    channels: { cache: new Map(['room-1', 'room-2'].map((id) => [id, { id, type: 2, userLimit: 0, members: { size: 0 }, permissionsFor: () => ({ has: () => true }) }])) },
+    voiceStates: { cache: new Map([[userId, { id: userId, guildId: 'guild-x', channelId: 'room-1', selfMute: false, selfDeaf: false }]]) },
+    members: { me: {} },
+  };
+  const ws = new EventEmitter();
+  const clientA = new EventEmitter();
+  clientA.user = { id: userId };
+  clientA.guilds = { cache: new Map([['guild-x', guild]]) };
+  clientA.voice = { connection: { channel: { id: 'room-1', guild }, status: 0 } };
+  const shard = {
+    status: 0,
+    send(payload) {
+      const state = { id: userId, guildId: 'guild-x', channelId: payload.d.channel_id, selfMute: payload.d.self_mute, selfDeaf: payload.d.self_deaf, selfVideo: payload.d.self_video, selfStream: payload.d.self_stream };
+      guild.voiceStates.cache.set(userId, state);
+      clientA.voice.connection = state.channelId ? { channel: { id: state.channelId, guild }, status: 0 } : null;
+      ws.emit('VOICE_STATE_UPDATE', { d: { user_id: userId, guild_id: 'guild-x', channel_id: state.channelId, self_mute: state.selfMute, self_deaf: state.selfDeaf, self_video: state.selfVideo, self_stream: state.selfStream } });
+    },
+  };
+  ws.shards = { first: () => shard };
+  clientA.ws = ws;
   const clientB = { user: { id: 'discord-account-b' } };
   const task = { id: taskId, type: 'rotation', active: true, running: true, guildId: 'guild-x', channels: ['room-1', 'room-2'], accounts: [accountA, accountB], pausedAccounts: [], accountTargets: { [accountA]: 'room-1', [accountB]: 'room-2' }, accountStatus: {}, lastResults: [] };
   const cycleId = 'discord-state-cycle-pause-resume';
@@ -1508,6 +1546,7 @@ test('Discord on/off commands control only the rotation of the connected account
     assert.equal(isAccountManagedByActiveStateCycle(accountA, 'guild-x'), false);
     assert.deepEqual(task.accounts, [accountA, accountB]);
     assert.equal(task.accountTargets[accountA], 'room-1');
+    task.running = false;
     assert.equal(await invoke(clientA, 'rotation-on', '!on', 'discord-account-a'), true);
     assert.deepEqual(task.pausedAccounts, []);
     assert.deepEqual(cycle.pausedAccounts, []);
@@ -1522,6 +1561,7 @@ test('Discord on/off commands control only the rotation of the connected account
   } finally {
     rotations.delete(taskId);
     stateCycles.delete(cycleId);
+    voiceSessions.delete(`${accountA}__guild-x`);
     clients.delete(accountA); clients.delete(accountB);
     for (const [name, entry] of savedClients) clients.set(name, entry);
     if (previousOwners === undefined) delete process.env.DISCORD_COMMAND_OWNERS; else process.env.DISCORD_COMMAND_OWNERS = previousOwners;
@@ -1575,18 +1615,14 @@ test('Discord off pauses and disconnects a state-only task, while on rejoins its
   const reacted = [];
   const invoke = (id, content) => handlePlayingDiscordCommand(client, { id, content, author: { id: userId }, channel: {}, react: async (emoji) => reacted.push(emoji) });
   try {
-    assert.equal(await invoke('off-leave-command', '!off'), true);
-    assert.deepEqual(cycle.pausedAccounts, [account]);
-    assert.equal(guild.voiceStates.cache.get(userId).channelId, null);
-    assert.equal(client.voice.connection, null);
-    assert.equal(voiceSessions.has(`${account}__${guildId}`), false);
-    assert.equal(cycle.resumeVoiceByAccount[account].channelId, roomId);
-    assert.equal(await invoke('on-rejoin-command', '!on'), true);
+    const offCommand = invoke('off-leave-command', '!off');
+    const onCommand = invoke('on-rejoin-command', '!on');
+    assert.deepEqual(await Promise.all([offCommand, onCommand]), [true, true]);
     assert.deepEqual(cycle.pausedAccounts, []);
     assert.equal(guild.voiceStates.cache.get(userId).channelId, roomId);
     assert.equal(client.voice.connection.channel.id, roomId);
     assert.deepEqual(sent.map((payload) => payload.channel_id), [null, roomId]);
-    assert.deepEqual(reacted, ['⏳', '✅', '⏳', '✅']);
+    assert.deepEqual(reacted, ['⏳', '⏳', '✅', '✅']);
   } finally {
     stateCycles.delete(cycleId);
     clients.delete(account);
@@ -1621,7 +1657,7 @@ test('Discord off pauses every task even with ambiguous room rotations, while on
   const invoke = (id, content, channelId = 'commands') => handlePlayingDiscordCommand(accountClient, { id, content, channel: { id: channelId }, author: { id: 'rotation-self-id' }, react: async (emoji) => reacted.push(emoji) });
   try {
     assert.equal(await invoke('discord-rotation-no-task', '!off'), true);
-    assert.deepEqual(reacted, ['⏳', '❌']);
+    assert.deepEqual(reacted, ['⏳', '✅']);
     rotations.set(firstId, first);
     rotations.set(secondId, second);
     stateCycles.set(firstCycleId, firstCycle);
@@ -1632,11 +1668,11 @@ test('Discord off pauses every task even with ambiguous room rotations, while on
     assert.deepEqual(second.pausedAccounts, [account]);
     assert.deepEqual(firstCycle.pausedAccounts, [account]);
     assert.deepEqual(secondCycle.pausedAccounts, [account]);
-    assert.deepEqual(reacted, ['⏳', '❌', '⏳', '✅']);
+    assert.deepEqual(reacted, ['⏳', '✅', '⏳', '✅']);
     assert.equal(await invoke('discord-rotation-on-ambiguous', '!on'), true);
     assert.deepEqual(first.pausedAccounts, [account]);
     assert.deepEqual(second.pausedAccounts, [account]);
-    assert.deepEqual(reacted, ['⏳', '❌', '⏳', '✅', '⏳', '❌']);
+    assert.deepEqual(reacted, ['⏳', '✅', '⏳', '✅', '⏳', '❌']);
   } finally {
     rotations.delete(firstId); rotations.delete(secondId);
     stateCycles.delete(firstCycleId); stateCycles.delete(secondCycleId);
@@ -1937,6 +1973,70 @@ test('Discord rot is self-authenticated and validates the current server voice r
     if (previousPrefix === undefined) delete process.env.DISCORD_COMMAND_PREFIX; else process.env.DISCORD_COMMAND_PREFIX = previousPrefix;
   }
 });
+
+test('Discord rot removes both tasks when the first state application fails after room entry', async () => {
+  const { voiceSessions } = require('../server');
+  const previousChannel = process.env.DISCORD_COMMAND_CHANNEL_ID;
+  const previousPrefix = process.env.DISCORD_COMMAND_PREFIX;
+  const previousRandom = Math.random;
+  const savedClients = [...clients.entries()];
+  const suffix = `${Date.now()}-${Math.random()}`;
+  const account = `rot-state-failure-${suffix}`;
+  const userId = `rot-state-failure-user-${suffix}`;
+  const guildId = `rot-state-failure-guild-${suffix}`;
+  const firstRoomId = '123456789012345678';
+  const secondRoomId = '234567890123456789';
+  const firstRoom = { id: firstRoomId, type: 2, userLimit: 0, members: { size: 0 }, permissionsFor: () => ({ has: () => true }) };
+  const secondRoom = { id: secondRoomId, type: 2, userLimit: 0, members: { size: 0 }, permissionsFor: () => ({ has: () => true }) };
+  const guild = {
+    id: guildId, name: 'Rot state failure', channels: { cache: new Map([[firstRoomId, firstRoom], [secondRoomId, secondRoom]]) },
+    members: { me: {} }, voiceStates: { cache: new Map() },
+  };
+  const ws = new EventEmitter();
+  const shard = { status: 0, send() { throw new Error('Gateway must not be used before it is ready'); } };
+  ws.shards = { first: () => shard };
+  const client = new EventEmitter();
+  client.user = { id: userId };
+  client.ws = ws;
+  client.guilds = { cache: new Map([[guildId, guild]]) };
+  client.voice = {
+    connection: null,
+    async joinChannel(channel) {
+      const connection = new EventEmitter();
+      connection.channel = { id: channel.id, guild };
+      connection.status = 0;
+      this.connection = connection;
+      guild.voiceStates.cache.set(userId, { id: userId, guildId, channelId: channel.id, selfMute: false, selfDeaf: false });
+      shard.status = 5;
+      return connection;
+    },
+  };
+  process.env.DISCORD_COMMAND_CHANNEL_ID = '';
+  process.env.DISCORD_COMMAND_PREFIX = '!';
+  Math.random = () => 0;
+  clients.set(account, { client });
+  const reacted = [];
+  try {
+    assert.equal(await handlePlayingDiscordCommand(client, {
+      id: `rot-state-failure-command-${suffix}`, content: `!rot ${firstRoomId} ${secondRoomId}`,
+      guild, channel: { id: `rot-state-failure-text-${suffix}`, guild }, author: { id: userId },
+      react: async (emoji) => reacted.push(emoji),
+    }), true);
+    assert.equal(client.voice.connection.channel.id, firstRoomId, 'the initial room move succeeded before state application failed');
+    assert.equal([...rotations.values()].some((task) => (task.accounts || []).includes(account)), false);
+    assert.equal([...stateCycles.values()].some((task) => (task.accounts || []).includes(account)), false);
+    assert.deepEqual(reacted, ['⏳', '❌']);
+  } finally {
+    removeAccountFromAutomationTasks(account);
+    voiceSessions.delete(`${account}__${guildId}`);
+    clients.delete(account);
+    for (const [name, entry] of savedClients) clients.set(name, entry);
+    Math.random = previousRandom;
+    if (previousChannel === undefined) delete process.env.DISCORD_COMMAND_CHANNEL_ID; else process.env.DISCORD_COMMAND_CHANNEL_ID = previousChannel;
+    if (previousPrefix === undefined) delete process.env.DISCORD_COMMAND_PREFIX; else process.env.DISCORD_COMMAND_PREFIX = previousPrefix;
+  }
+});
+
 test('scoped automation cleanup cannot remove a newer replacement task', () => {
   const oldId = 'stale-rot-setup';
   const newId = 'newer-rot-setup';
@@ -1996,5 +2096,308 @@ test('UI rotation preflight reports accounts missing the selected server before 
     ]);
   } finally {
     clients.delete(account);
+  }
+});
+
+test('automation persistence reloads deferred voice leaves after an in-memory reset', () => {
+  const { pendingVoiceLeaves, queuePendingVoiceLeave, clearPendingVoiceLeave, loadAutomationTasks, restorePendingVoiceLeaves } = require('../server');
+  const name = `persisted-leave-${Date.now()}`;
+  const guildId = `persisted-leave-guild-${Date.now()}`;
+  const channelId = `persisted-leave-channel-${Date.now()}`;
+  try {
+    queuePendingVoiceLeave(name, guildId, channelId, { selfMute: true });
+    const saved = loadAutomationTasks().pendingVoiceLeaves.find((item) => item.name === name && item.guildId === guildId);
+    assert.equal(saved?.channelId, channelId);
+    assert.equal(saved?.voiceState?.selfMute, true);
+    clearPendingVoiceLeave(name, guildId);
+    assert.equal(restorePendingVoiceLeaves([saved]), 1);
+    assert.equal(pendingVoiceLeaves.get(`${name}__${guildId}`)?.channelId, channelId);
+  } finally {
+    clearPendingVoiceLeave(name, guildId);
+  }
+});
+
+test('restoring deferred leaves cannot erase saved automation before startup hydrates tasks', async () => {
+  const { loadAutomationTasks, persistAutomationTasks, restorePendingVoiceLeaves, clearPendingVoiceLeave, withAutomationTaskPersistenceSuppressed } = require('../server');
+  const suffix = `${Date.now()}-${Math.random()}`;
+  const name = `startup-restore-${suffix}`;
+  const guildId = `startup-guild-${suffix}`;
+  const channelId = `startup-room-${suffix}`;
+  const rotationId = `startup-rotation-${suffix}`;
+  const rotation = {
+    id: rotationId, type: 'rotation', accounts: [name], guildId,
+    channels: ['123456789012345678', '234567890123456789'], intervalMs: 60_000,
+    active: true, pausedAccounts: [], accountPauseState: { [name]: false },
+  };
+  try {
+    rotations.set(rotationId, rotation);
+    persistAutomationTasks();
+    rotations.delete(rotationId);
+    assert.ok(loadAutomationTasks().rotations.some((item) => item.id === rotationId));
+
+    await withAutomationTaskPersistenceSuppressed(async () => {
+      restorePendingVoiceLeaves([{ name, guildId, channelId, voiceState: {}, queuedAt: Date.now() }]);
+      assert.ok(loadAutomationTasks().rotations.some((item) => item.id === rotationId), 'retry scheduling must not overwrite the saved task snapshot');
+      rotations.set(rotationId, rotation);
+    });
+
+    const restored = loadAutomationTasks();
+    assert.ok(restored.rotations.some((item) => item.id === rotationId));
+    assert.ok(restored.pendingVoiceLeaves.some((item) => item.name === name && item.guildId === guildId));
+  } finally {
+    rotations.delete(rotationId);
+    clearPendingVoiceLeave(name, guildId);
+    persistAutomationTasks();
+  }
+});
+
+test('automation commands for one account wait in order on the shared command lock', async () => {
+  const { acquireAutomationCommandLock } = require('../server');
+  const name = `serialized-command-${Date.now()}`;
+  const releaseFirst = await acquireAutomationCommandLock(name);
+  let secondAcquired = false;
+  const second = acquireAutomationCommandLock(name).then((release) => { secondAcquired = true; return release; });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(secondAcquired, false);
+  releaseFirst();
+  const releaseSecond = await second;
+  assert.equal(secondAcquired, true);
+  releaseSecond();
+});
+
+test('Discord off succeeds when the gateway leave is deferred and queued for retry', async () => {
+  const { pendingVoiceLeaves, voiceSessions, clearPendingVoiceLeave } = require('../server');
+  const previousChannel = process.env.DISCORD_COMMAND_CHANNEL_ID;
+  const previousPrefix = process.env.DISCORD_COMMAND_PREFIX;
+  const savedClients = [...clients.entries()];
+  const suffix = `${Date.now()}-${Math.random()}`;
+  const account = `off-gateway-deferred-${suffix}`;
+  const guildId = `off-gateway-guild-${suffix}`;
+  const userId = `off-gateway-user-${suffix}`;
+  const roomId = `off-gateway-room-${suffix}`;
+  const cycleId = `off-gateway-cycle-${suffix}`;
+  const ws = new EventEmitter();
+  const shard = { status: 5, send() { throw new Error('OP4 must wait for Gateway recovery'); } };
+  ws.shards = { first: () => shard };
+  const guild = { id: guildId, voiceStates: { cache: new Map([[userId, { id: userId, guildId, channelId: roomId }]]) } };
+  let disconnects = 0;
+  const client = new EventEmitter();
+  client.user = { id: userId };
+  client.ws = ws;
+  client.guilds = { cache: new Map([[guildId, guild]]) };
+  client.voice = { connection: { channel: { id: roomId }, _disconnect() { disconnects += 1; } } };
+  const cycle = { id: cycleId, type: 'cycle', active: true, guildId, accounts: [account], pausedAccounts: [], states: [{ selfMute: false }] };
+  process.env.DISCORD_COMMAND_CHANNEL_ID = '';
+  process.env.DISCORD_COMMAND_PREFIX = '!';
+  clients.set(account, { client });
+  stateCycles.set(cycleId, cycle);
+  voiceSessions.set(`${account}__${guildId}`, { name: account, guildId, channelId: roomId });
+  const reacted = [];
+  try {
+    assert.equal(await handlePlayingDiscordCommand(client, {
+      id: `off-gateway-command-${suffix}`, content: '!off', author: { id: userId }, channel: {},
+      react: async (emoji) => reacted.push(emoji),
+    }), true);
+    assert.deepEqual(cycle.pausedAccounts, [account]);
+    assert.equal(disconnects, 1);
+    assert.equal(client.voice.connection, null);
+    assert.equal(voiceSessions.has(`${account}__${guildId}`), false);
+    assert.equal(pendingVoiceLeaves.get(`${account}__${guildId}`)?.channelId, roomId);
+    assert.deepEqual(reacted, ['⏳', '✅']);
+  } finally {
+    stateCycles.delete(cycleId);
+    clients.delete(account);
+    voiceSessions.delete(`${account}__${guildId}`);
+    clearPendingVoiceLeave(account, guildId);
+    for (const [name, entry] of savedClients) clients.set(name, entry);
+    if (previousChannel === undefined) delete process.env.DISCORD_COMMAND_CHANNEL_ID; else process.env.DISCORD_COMMAND_CHANNEL_ID = previousChannel;
+    if (previousPrefix === undefined) delete process.env.DISCORD_COMMAND_PREFIX; else process.env.DISCORD_COMMAND_PREFIX = previousPrefix;
+  }
+});
+
+test('Discord off queues a leave for a saved room even when no automation or Gateway voice state is cached', async () => {
+  const { pendingVoiceLeaves, voiceSessions, clearPendingVoiceLeave } = require('../server');
+  const previousChannel = process.env.DISCORD_COMMAND_CHANNEL_ID;
+  const previousPrefix = process.env.DISCORD_COMMAND_PREFIX;
+  const savedClients = [...clients.entries()];
+  const suffix = `${Date.now()}-${Math.random()}`;
+  const account = `off-saved-room-${suffix}`;
+  const guildId = `off-saved-guild-${suffix}`;
+  const userId = `off-saved-user-${suffix}`;
+  const roomId = `off-saved-room-id-${suffix}`;
+  const ws = new EventEmitter();
+  const shard = { status: 5, send() { throw new Error('OP4 must wait for Gateway recovery'); } };
+  ws.shards = { first: () => shard };
+  const guild = { id: guildId, voiceStates: { cache: new Map() } };
+  const client = new EventEmitter();
+  client.user = { id: userId };
+  client.ws = ws;
+  client.guilds = { cache: new Map([[guildId, guild]]) };
+  client.voice = { connection: null };
+  process.env.DISCORD_COMMAND_CHANNEL_ID = '';
+  process.env.DISCORD_COMMAND_PREFIX = '!';
+  clients.set(account, { client });
+  voiceSessions.set(`${account}__${guildId}`, { name: account, guildId, channelId: roomId, selfMute: true });
+  const reacted = [];
+  try {
+    assert.equal(await handlePlayingDiscordCommand(client, {
+      id: `off-saved-command-${suffix}`, content: '!off', author: { id: userId }, channel: {},
+      react: async (emoji) => reacted.push(emoji),
+    }), true);
+    assert.equal(voiceSessions.has(`${account}__${guildId}`), false);
+    assert.equal(pendingVoiceLeaves.get(`${account}__${guildId}`)?.channelId, roomId);
+    assert.deepEqual(reacted, ['⏳', '✅']);
+  } finally {
+    clients.delete(account);
+    voiceSessions.delete(`${account}__${guildId}`);
+    clearPendingVoiceLeave(account, guildId);
+    for (const [name, entry] of savedClients) clients.set(name, entry);
+    if (previousChannel === undefined) delete process.env.DISCORD_COMMAND_CHANNEL_ID; else process.env.DISCORD_COMMAND_CHANNEL_ID = previousChannel;
+    if (previousPrefix === undefined) delete process.env.DISCORD_COMMAND_PREFIX; else process.env.DISCORD_COMMAND_PREFIX = previousPrefix;
+  }
+});
+
+test('Discord on does not cancel a queued off leave when the Gateway cannot confirm the rejoin', async () => {
+  const { pendingVoiceLeaves, voiceSessions, clearPendingVoiceLeave, queuePendingVoiceLeave } = require('../server');
+  const previousChannel = process.env.DISCORD_COMMAND_CHANNEL_ID;
+  const previousPrefix = process.env.DISCORD_COMMAND_PREFIX;
+  const savedClients = [...clients.entries()];
+  const suffix = `${Date.now()}-${Math.random()}`;
+  const account = `on-gateway-deferred-${suffix}`;
+  const guildId = `on-gateway-guild-${suffix}`;
+  const userId = `on-gateway-user-${suffix}`;
+  const roomId = `on-gateway-room-${suffix}`;
+  const cycleId = `on-gateway-cycle-${suffix}`;
+  const ws = new EventEmitter();
+  const shard = { status: 5, send() { throw new Error('OP4 must wait for Gateway recovery'); } };
+  ws.shards = { first: () => shard };
+  const room = { id: roomId, type: 2, userLimit: 0, members: { size: 1 }, permissionsFor: () => ({ has: () => true }) };
+  const guild = {
+    id: guildId,
+    channels: { cache: new Map([[roomId, room]]) },
+    voiceStates: { cache: new Map([[userId, { id: userId, guildId, channelId: roomId }]]) },
+  };
+  const client = new EventEmitter();
+  client.user = { id: userId };
+  client.ws = ws;
+  client.guilds = { cache: new Map([[guildId, guild]]) };
+  client.voice = { connection: null };
+  const cycle = {
+    id: cycleId, type: 'cycle', active: true, guildId, accounts: [account], pausedAccounts: [account],
+    states: [{ selfMute: false }, { selfMute: true }],
+    resumeVoiceByAccount: { [account]: { guildId, channelId: roomId, voiceState: { selfMute: false } } },
+  };
+  process.env.DISCORD_COMMAND_CHANNEL_ID = '';
+  process.env.DISCORD_COMMAND_PREFIX = '!';
+  clients.set(account, { client });
+  stateCycles.set(cycleId, cycle);
+  voiceSessions.set(`${account}__${guildId}`, { name: account, guildId, channelId: roomId });
+  queuePendingVoiceLeave(account, guildId, roomId, { selfMute: false });
+  const reacted = [];
+  try {
+    const result = await handlePlayingDiscordCommand(client, {
+      id: `on-gateway-command-${suffix}`, content: '!on', author: { id: userId }, channel: {},
+      react: async (emoji) => reacted.push(emoji),
+    });
+    assert.equal(result, true);
+    assert.deepEqual(cycle.pausedAccounts, [account]);
+    assert.equal(pendingVoiceLeaves.get(`${account}__${guildId}`)?.channelId, roomId);
+    assert.deepEqual(reacted, ['⏳', '❌']);
+  } finally {
+    stateCycles.delete(cycleId);
+    clients.delete(account);
+    voiceSessions.delete(`${account}__${guildId}`);
+    clearPendingVoiceLeave(account, guildId);
+    for (const [name, entry] of savedClients) clients.set(name, entry);
+    if (previousChannel === undefined) delete process.env.DISCORD_COMMAND_CHANNEL_ID; else process.env.DISCORD_COMMAND_CHANNEL_ID = previousChannel;
+    if (previousPrefix === undefined) delete process.env.DISCORD_COMMAND_PREFIX; else process.env.DISCORD_COMMAND_PREFIX = previousPrefix;
+  }
+});
+
+test('Discord on is a successful no-op when several rotation and state tasks are already active', async () => {
+  const previousChannel = process.env.DISCORD_COMMAND_CHANNEL_ID;
+  const previousPrefix = process.env.DISCORD_COMMAND_PREFIX;
+  const savedClients = [...clients.entries()];
+  const suffix = `${Date.now()}-${Math.random()}`;
+  const account = `on-multiple-active-${suffix}`;
+  const client = { user: { id: `on-multiple-user-${suffix}` } };
+  const taskIds = [`rotation-a-${suffix}`, `rotation-b-${suffix}`];
+  const cycleIds = [`cycle-a-${suffix}`, `cycle-b-${suffix}`];
+  const rotationsForAccount = taskIds.map((id, index) => ({ id, active: true, guildId: `guild-${index}`, channels: [], accounts: [account], pausedAccounts: [] }));
+  const cyclesForAccount = cycleIds.map((id, index) => ({ id, type: 'cycle', active: true, guildId: `guild-${index}`, states: [{ selfMute: false }], accounts: [account], pausedAccounts: [] }));
+  process.env.DISCORD_COMMAND_CHANNEL_ID = '';
+  process.env.DISCORD_COMMAND_PREFIX = '!';
+  clients.set(account, { client });
+  for (const task of rotationsForAccount) rotations.set(task.id, task);
+  for (const task of cyclesForAccount) stateCycles.set(task.id, task);
+  const reacted = [];
+  try {
+    assert.equal(await handlePlayingDiscordCommand(client, {
+      id: `on-multiple-active-command-${suffix}`, content: '!on', author: { id: client.user.id }, channel: {},
+      react: async (emoji) => reacted.push(emoji),
+    }), true);
+    assert.ok([...rotationsForAccount, ...cyclesForAccount].every((task) => task.pausedAccounts.length === 0));
+    assert.deepEqual(reacted, ['⏳', '✅']);
+  } finally {
+    for (const id of taskIds) rotations.delete(id);
+    for (const id of cycleIds) stateCycles.delete(id);
+    clients.delete(account);
+    for (const [name, entry] of savedClients) clients.set(name, entry);
+    if (previousChannel === undefined) delete process.env.DISCORD_COMMAND_CHANNEL_ID; else process.env.DISCORD_COMMAND_CHANNEL_ID = previousChannel;
+    if (previousPrefix === undefined) delete process.env.DISCORD_COMMAND_PREFIX; else process.env.DISCORD_COMMAND_PREFIX = previousPrefix;
+  }
+});
+
+test('Discord on waits for an in-flight room rotation before immediately resuming the account', async () => {
+  const { voiceSessions } = require('../server');
+  const previousChannel = process.env.DISCORD_COMMAND_CHANNEL_ID;
+  const previousPrefix = process.env.DISCORD_COMMAND_PREFIX;
+  const savedClients = [...clients.entries()];
+  const suffix = `${Date.now()}-${Math.random()}`;
+  const account = `on-running-rotation-${suffix}`;
+  const guildId = `on-running-guild-${suffix}`;
+  const userId = `on-running-user-${suffix}`;
+  const roomId = `on-running-room-${suffix}`;
+  const taskId = `on-running-task-${suffix}`;
+  const guild = {
+    id: guildId,
+    channels: { cache: new Map([[roomId, { id: roomId, type: 2, userLimit: 0, members: { size: 1 }, permissionsFor: () => ({ has: () => true }) }]]) },
+    voiceStates: { cache: new Map([[userId, { id: userId, guildId, channelId: roomId, selfMute: false, selfDeaf: false }]]) },
+    members: { me: {} },
+  };
+  const client = new EventEmitter();
+  client.user = { id: userId };
+  client.guilds = { cache: new Map([[guildId, guild]]) };
+  client.voice = { connection: { channel: { id: roomId, guild }, status: 0 } };
+  const rotation = {
+    id: taskId, active: true, running: true, initializing: false, guildId, channels: [roomId],
+    accounts: [account], accountTargets: { [account]: roomId }, pausedAccounts: [account],
+    accountPauseState: { [account]: true }, accountStatus: {}, intervalMs: 60_000, accountNextAt: {},
+  };
+  process.env.DISCORD_COMMAND_CHANNEL_ID = '';
+  process.env.DISCORD_COMMAND_PREFIX = '!';
+  clients.set(account, { client });
+  rotations.set(taskId, rotation);
+  voiceSessions.set(`${account}__${guildId}`, { name: account, guildId, channelId: roomId, selfMute: false, selfDeaf: false });
+  const reacted = [];
+  let completed = false;
+  try {
+    const command = handlePlayingDiscordCommand(client, {
+      id: `on-running-command-${suffix}`, content: '!on', author: { id: userId }, channel: {},
+      react: async (emoji) => reacted.push(emoji),
+    }).then((result) => { completed = true; return result; });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(completed, false, 'on must wait rather than skip an active move');
+    rotation.running = false;
+    assert.equal(await command, true);
+    assert.deepEqual(rotation.pausedAccounts, []);
+    assert.deepEqual(reacted, ['⏳', '✅']);
+  } finally {
+    rotations.delete(taskId);
+    clients.delete(account);
+    voiceSessions.delete(`${account}__${guildId}`);
+    for (const [name, entry] of savedClients) clients.set(name, entry);
+    if (previousChannel === undefined) delete process.env.DISCORD_COMMAND_CHANNEL_ID; else process.env.DISCORD_COMMAND_CHANNEL_ID = previousChannel;
+    if (previousPrefix === undefined) delete process.env.DISCORD_COMMAND_PREFIX; else process.env.DISCORD_COMMAND_PREFIX = previousPrefix;
   }
 });
