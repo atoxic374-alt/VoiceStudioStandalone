@@ -185,7 +185,15 @@ function portableBackupPayload() {
     const accountsForTask = (Array.isArray(task.accounts) ? task.accounts : []).filter((name) => activeNames.has(String(name).toLocaleLowerCase()));
     return accountsForTask.length ? [{ ...task, accounts: accountsForTask }] : [];
   });
-  data.set('automation-tasks.json', Buffer.from(JSON.stringify({ version: 1, rotations: retainTaskAccounts(savedTasks.rotations), stateCycles: retainTaskAccounts(savedTasks.stateCycles), savedAt: Date.now() }, null, 2)));
+  const rotationsBackup = retainTaskAccounts(savedTasks.rotations);
+  const stateCyclesBackup = retainTaskAccounts(savedTasks.stateCycles);
+  const retainedTaskIds = new Set([...rotationsBackup, ...stateCyclesBackup].map((task) => String(task.id)));
+  const timedOverrideBackup = savedTasks.timedRoomOverride ? {
+    ...savedTasks.timedRoomOverride,
+    accounts: (savedTasks.timedRoomOverride.accounts || []).filter((name) => activeNames.has(String(name).toLocaleLowerCase())),
+    tasks: (savedTasks.timedRoomOverride.tasks || []).filter((task) => activeNames.has(String(task.account).toLocaleLowerCase()) && retainedTaskIds.has(String(task.taskId))),
+  } : null;
+  data.set('automation-tasks.json', Buffer.from(JSON.stringify({ version: 1, rotations: rotationsBackup, stateCycles: stateCyclesBackup, timedRoomOverride: timedOverrideBackup, savedAt: Date.now() }, null, 2)));
   const savedPlayingSessions = [...playingSessions.values()].filter((session) => activeNames.has(String(session.account || '').toLocaleLowerCase())).map(({ timer, running, ...session }) => session);
   data.set('playing-sessions.json', Buffer.from(JSON.stringify(savedPlayingSessions, null, 2)));
   const files = [...data.entries()].map(([name, contents]) => ({ name, data: contents.toString('base64'), sha256: crypto.createHash('sha256').update(contents).digest('hex') }));
@@ -530,6 +538,8 @@ const mediaRunGenerations = new Map();
 // causes the upstream voice library to retain transport listeners.
 const primaryMediaFailures = new Map();
 const pendingRoomMoves = new Set();
+const timedRoomDepartureChecks = new Set();
+const timedRoomRejoinTimers = new Map();
 let watchdogRunning = false;
 const mediaStartQueues = new Map();
 let mediaStartSequence = 0;
@@ -963,14 +973,20 @@ function persistAutomationTasks() {
     rotations: [...rotations.values()].map(({ timer, running, addingAccounts, ...task }) => task),
     stateCycles: [...stateCycles.values()].map(({ timer, running, addingAccounts, ...task }) => task),
     pendingVoiceLeaves: [...pendingVoiceLeaves.values()].map(({ timer, running, ...item }) => item),
+    timedRoomOverride: timedRoomOverride ? {
+      guildId: timedRoomOverride.guildId, channelId: timedRoomOverride.channelId,
+      accounts: timedRoomOverride.accounts, startedAt: timedRoomOverride.startedAt, endsAt: timedRoomOverride.endsAt,
+      tasks: timedRoomOverride.tasks.map(({ task, account, kind, wasPaused }) => ({ taskId: task.id, account, kind, wasPaused })),
+    } : null,
     savedAt: Date.now(),
   };
   const temp = `${AUTOMATION_TASKS_FILE}.tmp`;
   try { fs.writeFileSync(temp, JSON.stringify(payload, null, 2), { mode: 0o600 }); fs.renameSync(temp, AUTOMATION_TASKS_FILE); } catch (error) { try { fs.rmSync(temp, { force: true }); } catch {} console.warn('[automation] unable to persist tasks:', error.message); }
 }
 function loadAutomationTasks() {
-  const merged = { rotations: [], stateCycles: [], pendingVoiceLeaves: [] };
+  const merged = { rotations: [], stateCycles: [], pendingVoiceLeaves: [], timedRoomOverride: null };
   let pendingLeavesSnapshotAt = -Infinity;
+  let timedOverrideSnapshotAt = -Infinity;
   const mergeById = (current, incoming) => {
     const keyFor = (item, index) => String(item?.id || (item?.name && item?.guildId ? `${item.name}__${item.guildId}` : `legacy-${index}`));
     const items = new Map(current.map((item, index) => [keyFor(item, index), item]));
@@ -987,6 +1003,10 @@ function loadAutomationTasks() {
       if (Array.isArray(value.pendingVoiceLeaves) && snapshotAt >= pendingLeavesSnapshotAt) {
         merged.pendingVoiceLeaves = value.pendingVoiceLeaves;
         pendingLeavesSnapshotAt = snapshotAt;
+      }
+      if (snapshotAt >= timedOverrideSnapshotAt) {
+        merged.timedRoomOverride = value.timedRoomOverride || null;
+        timedOverrideSnapshotAt = snapshotAt;
       }
     } catch (error) { console.warn(`[automation] saved tasks could not be restored from ${file.name}:`, error.message); }
   }
@@ -1318,6 +1338,8 @@ const handledPlayingCommands = new Set();
 const channelMismatchLogs = new Map();
 const ownerMismatchLogs = new Map();
 const automationCommandLocks = new Map();
+const TIMED_ROOM_LIFECYCLE_LOCK = '__timed-room-lifecycle__';
+let timedRoomOverride = null;
 async function acquireAutomationCommandLock(name) {
   const key = String(name);
   const previous = automationCommandLocks.get(key);
@@ -1337,6 +1359,278 @@ async function acquireAutomationCommandLocks(names) {
 }
 function rotationTasksForAccount(name) {
   return [...rotations.values()].filter((task) => task.active !== false && (task.accounts || []).includes(name));
+}
+function timedRoomConflict(accounts, guildId, targetChannelId = null, allowSameRoom = false) {
+  const session = timedRoomOverride;
+  if (!session) return null;
+  const blocked = [...new Set((accounts || []).map(String))].filter((name) => session.accounts.includes(name)
+    && (session.finishing || !allowSameRoom || String(guildId || '') !== session.guildId || String(targetChannelId || '') !== session.channelId));
+  return blocked.length ? `الحسابات ${blocked.join(', ')} مقيدة بأمر time؛ استخدم time off أولًا` : null;
+}
+function timedRoomAccountLocked(name) {
+  return !!timedRoomOverride && timedRoomOverride.accounts.includes(String(name));
+}
+async function classifyTimedRoomDeparture(client, { guildId, userId, fromChannelId, toChannelId, eventAt = Date.now() }) {
+  const guild = client?.guilds?.cache?.get?.(String(guildId));
+  if (!guild?.fetchAuditLogs || !userId) return 'unknown';
+  const actionType = toChannelId ? 26 : 27; // MEMBER_MOVE / MEMBER_DISCONNECT
+  for (const delayMs of [0, 700, 1400]) {
+    if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs));
+    try {
+      const logs = await guild.fetchAuditLogs({ type: actionType, limit: 10 });
+      const entries = [...(logs?.entries?.values?.() || [])].filter((item) => {
+        const createdAt = Number(item.createdTimestamp || item.createdAt?.getTime?.() || 0);
+        return createdAt > 0 && Math.abs(createdAt - eventAt) <= (toChannelId ? 8000 : 2500);
+      });
+      const matching = toChannelId
+        ? entries.filter((item) => String(item.targetId || item.target?.id || '') === String(userId)
+          && (!item.extra?.channel?.id || String(item.extra.channel.id) === String(toChannelId)))
+        : entries.filter((item) => Number(item.extra?.count) === 1);
+      if (matching.length !== 1) continue;
+      const executorId = String(matching[0].executorId || matching[0].executor?.id || '');
+      if (!executorId) continue;
+      const configuredOwners = String(process.env.DISCORD_COMMAND_OWNERS || '').split(/[\s,]+/).filter(Boolean);
+      return executorId === String(userId) || configuredOwners.includes(executorId) ? 'self' : 'external';
+    } catch (error) {
+      if (delayMs === 1400) console.warn(`[time-command] audit log unavailable guild=${guildId}: ${redact(error?.message || error)}`);
+    }
+  }
+  return 'unknown';
+}
+async function handleTimedRoomDeparture(name, entry, guildId, toChannelId, fromChannelId) {
+  const session = timedRoomOverride;
+  if (!session || session.finishing || !session.accounts.includes(String(name))
+      || String(session.guildId) !== String(guildId) || String(toChannelId || '') === String(session.channelId)
+      || pendingRoomMoves.has(String(name))) return;
+  const key = `${session.startedAt}:${name}:${guildId}`;
+  if (timedRoomDepartureChecks.has(key)) return;
+  timedRoomDepartureChecks.add(key);
+  const eventAt = Date.now();
+  try {
+    const verdict = await classifyTimedRoomDeparture(entry?.client, {
+      guildId, userId: entry?.client?.user?.id, fromChannelId, toChannelId, eventAt,
+    });
+    if (timedRoomOverride !== session || session.finishing || clients.get(String(name)) !== entry) return;
+    if (verdict === 'external') {
+      const attemptRejoin = async (attempt = 0) => {
+        if (timedRoomOverride !== session || session.finishing || !session.accounts.includes(String(name)) || pendingRoomMoves.has(String(name))) return;
+        const actual = readGatewayVoiceState(entry.client, guildId);
+        if (String(actual?.channelId || '') === String(session.channelId)) return;
+        let result;
+        try {
+          result = await moveAccount(String(name), String(guildId), session.channelId, normalizeVoiceState(actual || voiceSessions.get(sessionKey(name, guildId)) || {}));
+        } catch (error) {
+          result = { ok: false, error: error?.message || 'Unexpected voice move failure' };
+        }
+        if (result.ok) return;
+        console.warn(`[time-command] external move rejoin failed account=${name} attempt=${attempt + 1} error=${redact(result.error || 'move failed')}`);
+        if (attempt < 4 && timedRoomOverride === session) {
+          const timer = setTimeout(() => {
+            timedRoomRejoinTimers.delete(String(name));
+            attemptRejoin(attempt + 1).catch((error) => console.warn('[time-command] rejoin retry failed:', redact(error?.message || error)));
+          }, Math.min(15000, 1000 * (2 ** attempt)));
+          timer.unref?.();
+          timedRoomRejoinTimers.set(String(name), timer);
+        }
+      };
+      await attemptRejoin();
+      return;
+    }
+    console.log(`[time-command] ending override after self-or-ambiguous departure account=${name} verdict=${verdict}`);
+    await finishTimedRoomOverride(verdict === 'self' ? 'owner-manual-departure' : 'ambiguous-departure');
+  } finally {
+    timedRoomDepartureChecks.delete(key);
+  }
+}
+function detachTimedRoomAccount(name) {
+  const session = timedRoomOverride;
+  if (!session) return false;
+  const account = String(name);
+  clearTimeout(timedRoomRejoinTimers.get(account));
+  timedRoomRejoinTimers.delete(account);
+  session.accounts = session.accounts.filter((item) => item !== account);
+  session.tasks = session.tasks.filter((item) => item.account !== account);
+  if (!session.accounts.length) {
+    clearTimeout(session.timer);
+    timedRoomOverride = null;
+  }
+  persistAutomationTasks();
+  return true;
+}
+function parseTimedRoomCommand(command) {
+  const value = String(command || '').trim();
+  if (value.toLowerCase() === 'time off') return { ok: true, off: true };
+  const match = value.match(/^time\s+(\d{1,4})(s|m|h)\s+(\d{15,25})$/i);
+  if (!match) return { ok: false, error: 'استخدم: time 10m <room-id> أو time off' };
+  const unitMs = { s: 1000, m: 60_000, h: 3_600_000 }[match[2].toLowerCase()];
+  const durationMs = Number(match[1]) * unitMs;
+  if (durationMs < 1000 || durationMs > 24 * 60 * 60 * 1000) return { ok: false, error: 'مدة time يجب أن تكون من ثانية إلى 24 ساعة' };
+  return { ok: true, durationMs, channelId: match[3] };
+}
+async function finishTimedRoomOverride(reason = 'expired') {
+  const session = timedRoomOverride;
+  if (!session) return { ok: false, error: 'لا يوجد مؤقت time نشط' };
+  if (session.finishPromise) return session.finishPromise;
+  session.finishing = true;
+  clearTimeout(session.timer);
+  session.finishPromise = (async () => {
+    const failures = [];
+    try {
+      for (const saved of session.tasks) {
+        const collection = saved.kind === 'rotation' ? rotations : stateCycles;
+        if (collection.get(saved.task.id) !== saved.task || saved.task.active === false) continue;
+        if (saved.wasPaused) continue;
+        try {
+          if (saved.kind === 'rotation') {
+            const idle = await waitForRotationIdle(saved.task);
+            if (!idle) {
+              setRotationAccountPaused(saved.task, saved.account, false);
+              failures.push({ account: saved.account, taskId: saved.task.id, error: 'تعذر انتظار حركة التدوير؛ أزيل الإيقاف وسيستأنف التدوير عند خمول العملية' });
+              continue;
+            }
+            const result = await resumeRotationAccount(saved.task, saved.account);
+            if (!result.ok || result.move?.ok === false) failures.push({ account: saved.account, taskId: saved.task.id, error: result.error || result.move?.error || 'تعذر استئناف التدوير' });
+          } else {
+            setRotationAccountPaused(saved.task, saved.account, false);
+          }
+        } catch (error) {
+          setRotationAccountPaused(saved.task, saved.account, false);
+          failures.push({ account: saved.account, taskId: saved.task.id, error: error?.message || 'تعذر استئناف المهمة' });
+        }
+      }
+    } finally {
+      for (const name of session.accounts) {
+        clearTimeout(timedRoomRejoinTimers.get(String(name)));
+        timedRoomRejoinTimers.delete(String(name));
+      }
+      if (timedRoomOverride === session) timedRoomOverride = null;
+      persistAutomationTasks();
+    }
+    console.log(`[time-command] restored timed room override reason=${reason} channel=${session.channelId} failures=${failures.length}`);
+    return { ok: failures.length === 0, failures, channelId: session.channelId };
+  })();
+  return session.finishPromise;
+}
+async function restoreTimedRoomOverride(saved) {
+  if (!saved || !Number(saved.endsAt) || !saved.channelId || !saved.guildId) return false;
+  const tasks = (Array.isArray(saved.tasks) ? saved.tasks : []).map((item) => {
+    const kind = item.kind === 'cycle' ? 'cycle' : 'rotation';
+    const task = (kind === 'rotation' ? rotations : stateCycles).get(String(item.taskId || ''));
+    return task && (task.accounts || []).includes(String(item.account || ''))
+      ? { task, account: String(item.account), kind, wasPaused: !!item.wasPaused } : null;
+  }).filter(Boolean);
+  const session = {
+    guildId: String(saved.guildId), channelId: String(saved.channelId),
+    accounts: Array.isArray(saved.accounts) ? saved.accounts.map(String) : [],
+    startedAt: Number(saved.startedAt) || Date.now(), endsAt: Number(saved.endsAt), tasks, timer: null,
+  };
+  timedRoomOverride = session;
+  for (const item of tasks) {
+    if (!item.wasPaused && !rotationAccountPaused(item.task, item.account)) setRotationAccountPaused(item.task, item.account, true);
+  }
+  if (session.endsAt <= Date.now()) {
+    await finishTimedRoomOverride('expired-during-restart');
+    return true;
+  }
+  const results = await mapWithConcurrency(session.accounts, AUTOMATION_CONCURRENCY, async (name) => {
+    try { return await moveAccount(name, session.guildId, session.channelId, normalizeVoiceState(voiceSessions.get(sessionKey(name, session.guildId)) || {})); }
+    catch (error) { return { name, ok: false, error: error?.message || 'Could not restore timed room after restart' }; }
+  });
+  const failed = results.filter((item) => !item.ok);
+  if (failed.length) console.warn(`[time-command] restart rejoin incomplete accounts=${failed.map((item) => item.name).join(',')}`);
+  session.timer = setTimeout(() => finishTimedRoomOverride('expired').catch((error) => console.warn('[time-command] restore failed:', redact(error?.message || error))), Math.max(0, session.endsAt - Date.now()));
+  session.timer.unref?.();
+  console.log(`[time-command] restored persisted override channel=${session.channelId} remainingMs=${Math.max(0, session.endsAt - Date.now())}`);
+  return true;
+}
+async function startTimedRoomOverride(client, message, parsed) {
+  if (!parsed.ok) return parsed;
+  if (parsed.off) return finishTimedRoomOverride('manual-off');
+  if (timedRoomOverride) return { ok: false, error: 'يوجد مؤقت time نشط؛ استخدم time off أولًا' };
+  const guildId = String(message.guild?.id || message.channel?.guild?.id || '');
+  if (!guildId) return { ok: false, error: 'تعذر تحديد السيرفر من الرسالة' };
+  const accounts = [...clients.entries()].filter(([, entry]) => entry?.client).map(([name]) => name);
+  if (!accounts.length) return { ok: false, error: 'لا توجد حسابات متصلة' };
+  const targetFailures = [];
+  const currentMembers = new Set();
+  let channelUserLimit = 0;
+  for (const name of accounts) {
+    const target = validateTarget(getClient(name), guildId, parsed.channelId);
+    if (!target.ok) targetFailures.push(`${name}: ${target.error}`);
+    else {
+      channelUserLimit = Math.max(channelUserLimit, Number(target.channel.userLimit || 0));
+      for (const member of target.channel.members?.values?.() || []) if (member?.id) currentMembers.add(String(member.id));
+    }
+  }
+  if (targetFailures.length) return { ok: false, error: `الروم غير متاح لكل الحسابات: ${targetFailures.join(' | ')}` };
+  const notAlreadyInTarget = accounts.filter((name) => {
+    const userId = String(getClient(name)?.user?.id || '');
+    return userId && !currentMembers.has(userId);
+  }).length;
+  if (channelUserLimit > 0 && currentMembers.size + notAlreadyInTarget > channelUserLimit) {
+    return { ok: false, error: `الروم لا يتسع لكل الحسابات: السعة ${channelUserLimit} والمتوقع ${currentMembers.size + notAlreadyInTarget}` };
+  }
+  const tasks = [];
+  for (const name of accounts) {
+    for (const task of [...rotationTasksForAccount(name), ...[...stateCycles.values()].filter((item) => item.active !== false && (item.accounts || []).includes(name) && String(item.guildId) === guildId)]) {
+      if (String(task.guildId || '') !== guildId) continue;
+      const kind = task.type === 'cycle' || Array.isArray(task.states) ? 'cycle' : 'rotation';
+      if (!tasks.some((item) => item.task === task && item.account === name)) tasks.push({ task, account: name, kind, wasPaused: rotationAccountPaused(task, name) });
+    }
+  }
+  const session = { guildId, channelId: parsed.channelId, accounts, tasks, startedAt: Date.now(), endsAt: Date.now() + parsed.durationMs, timer: null };
+  timedRoomOverride = session;
+  persistAutomationTasks();
+  for (const saved of tasks) if (!saved.wasPaused) setRotationAccountPaused(saved.task, saved.account, true);
+  for (const task of new Set(tasks.filter((item) => item.kind === 'rotation').map((item) => item.task))) {
+    if (!await waitForRotationIdle(task)) {
+      for (const saved of tasks) if (!saved.wasPaused) setRotationAccountPaused(saved.task, saved.account, false);
+      timedRoomOverride = null;
+      persistAutomationTasks();
+      return { ok: false, error: 'تعذر انتظار انتهاء حركة التدوير الحالية' };
+    }
+  }
+  const previousLocations = accounts.map((name) => {
+    const clientForAccount = getClient(name);
+    const saved = voiceSessions.get(sessionKey(name, guildId));
+    const actual = readGatewayVoiceState(clientForAccount, guildId);
+    const voiceState = { ...(saved || {}), ...(actual || {}) };
+    for (const key of ['selfMute', 'selfDeaf', 'selfVideo', 'selfStream']) {
+      if (typeof actual?.[key] !== 'boolean' && typeof saved?.[key] === 'boolean') voiceState[key] = saved[key];
+    }
+    return { name, guildId, channelId: voiceState.channelId ? String(voiceState.channelId) : null, voiceState };
+  });
+  const results = await mapWithConcurrency(accounts, AUTOMATION_CONCURRENCY, async (name) => {
+    const current = voiceSessions.get(sessionKey(name, guildId));
+    try { return await moveAccount(name, guildId, parsed.channelId, normalizeVoiceState(current || {})); }
+    catch (error) { return { name, ok: false, attempted: true, channelId: parsed.channelId, error: error?.message || 'Voice move failed unexpectedly' }; }
+  });
+  const failed = results.filter((result) => !result.ok);
+  if (failed.length) {
+    const movedNames = new Set(results.filter((result) => result.ok || result.attempted || String(result.channelId || '') === String(parsed.channelId)).map((result) => result.name));
+    const rollbackResults = await mapWithConcurrency(previousLocations.filter((item) => movedNames.has(item.name)), AUTOMATION_CONCURRENCY, async (item) => {
+      try {
+        return item.channelId
+          ? await moveAccount(item.name, item.guildId, item.channelId, normalizeVoiceState(item.voiceState))
+          : await requestVoiceLeave(item.name, item.guildId);
+      } catch (error) { return { name: item.name, ok: false, error: error?.message || 'Rollback failed unexpectedly' }; }
+    });
+    for (const saved of tasks) if (!saved.wasPaused) setRotationAccountPaused(saved.task, saved.account, false);
+    const rollbackFailures = rollbackResults.filter((result) => !result.ok);
+    timedRoomOverride = null;
+    persistAutomationTasks();
+    const detail = `تعذر نقل ${failed.map((item) => item.name || 'حساب').join(', ')} إلى الروم`;
+    if (rollbackFailures.length) console.error(`[time-command] rollback incomplete accounts=${rollbackFailures.map((item) => item.name || 'unknown').join(',')}`);
+    return { ok: false, error: `${detail}${rollbackFailures.length ? `؛ فشل إرجاع ${rollbackFailures.map((item) => item.name || 'حساب').join(', ')}` : ''}` };
+  }
+  session.startedAt = Date.now();
+  session.endsAt = session.startedAt + parsed.durationMs;
+  session.timer = setTimeout(() => finishTimedRoomOverride('expired').catch((error) => console.warn('[time-command] restore failed:', redact(error?.message || error))), Math.max(0, session.endsAt - Date.now()));
+  session.timer.unref?.();
+  timedRoomOverride = session;
+  persistAutomationTasks();
+  console.log(`[time-command] started durationMs=${parsed.durationMs} guild=${guildId} channel=${parsed.channelId} accounts=${accounts.length}`);
+  return { ok: true, accounts: accounts.length, channelId: parsed.channelId, endsAt: session.endsAt };
 }
 function persistedAccountPaused(task, name) {
   return task?.accountPauseState?.[name] === true
@@ -1677,9 +1971,11 @@ async function handlePlayingDiscordCommand(client, message) {
   const command = playingCommandText(message);
   const isRotationCommand = command === 'on' || command === 'off';
   const isRotationSetupCommand = /^rot(?:\s|$)/.test(command);
-  const isSelfAutomationCommand = isRotationCommand || isRotationSetupCommand;
+  const isTimedRoomCommand = /^time(?:\s|$)/.test(command);
   const isPlayingCommand = command === 'start' || command === 'stop';
-  if (!isPlayingCommand && !isSelfAutomationCommand) return false;
+  const isSelfAutomationCommand = isRotationCommand || isRotationSetupCommand;
+  const isOwnerCommand = isPlayingCommand || isTimedRoomCommand;
+  if (!isOwnerCommand && !isSelfAutomationCommand) return false;
   const configuredChannel = String(process.env.DISCORD_COMMAND_CHANNEL_ID || '').trim();
   if (configuredChannel && String(message.channel?.id || '') !== configuredChannel) {
     const mismatchKey = `${String(message.author?.id || 'unknown')}:${String(message.channel?.id || 'unknown')}:${configuredChannel}`;
@@ -1705,12 +2001,12 @@ async function handlePlayingDiscordCommand(client, message) {
       return false;
     }
     rotationAccount = matches[0][0];
-  } else {
+  } else if (isOwnerCommand) {
     const owners = String(process.env.DISCORD_COMMAND_OWNERS || '')
       .split(/[\s,]+/)
       .map((value) => value.trim())
       .filter(Boolean);
-    // The all-session Playing commands retain their explicit owner allow-list.
+    // Global Playing commands and timed room overrides require an explicit owner allow-list.
     if (!authorId || !owners.includes(authorId)) {
       const mismatchKey = `${authorId || 'unknown'}:${command}`;
       const lastLoggedAt = ownerMismatchLogs.get(mismatchKey) || 0;
@@ -1730,12 +2026,22 @@ async function handlePlayingDiscordCommand(client, message) {
   }
   // Acknowledge before waiting behind another command or UI automation start.
   const processingReaction = await reactToPlayingCommand(message, '⏳', command, messageKey);
-  const releaseCommandLock = isSelfAutomationCommand ? await acquireAutomationCommandLock(rotationAccount) : () => {};
+  const releaseCommandLock = isTimedRoomCommand
+    ? await acquireAutomationCommandLocks([...clients.keys(), rotationAccount, TIMED_ROOM_LIFECYCLE_LOCK])
+    : isSelfAutomationCommand ? await acquireAutomationCommandLock(rotationAccount) : () => {};
   try {
   console.log(`[playing-command] accepted command=${command} author=${authorId} listener=${String(client?.user?.id || 'unknown')} sessions=${playingSessions.size}`);
   let accepted = true;
   try {
-    if (isRotationSetupCommand) {
+    if (isTimedRoomCommand) {
+      const parsed = parseTimedRoomCommand(command);
+      const result = await startTimedRoomOverride(client, message, parsed);
+      accepted = result.ok;
+      if (!result.ok) console.log(`[time-command] rejected account=${rotationAccount} error=${result.error}`);
+    } else if ((isRotationCommand || isRotationSetupCommand) && timedRoomAccountLocked(rotationAccount)) {
+      accepted = false;
+      console.log(`[playing-command] rejected command=${command} account=${rotationAccount}; timed room override is active`);
+    } else if (isRotationSetupCommand) {
       const result = await startDiscordAccountRotation(client, message, rotationAccount, command.replace(/^rot\s*/, ''));
       accepted = result.ok;
       if (!result.ok) console.log(`[playing-command] rot rejected account=${rotationAccount} error=${result.error}`);
@@ -3743,6 +4049,7 @@ function markTokenChanged(name, token, error) {
   const previous = clients.get(name);
   if (previous?.token && previous.token !== token) return;
   stopTasksForAccount(name);
+  detachTimedRoomAccount(name);
   playingSessions.delete(name);
   persistPlayingSessions();
   stopSyntheticStream(name, { leaveVoice: true });
@@ -4171,6 +4478,7 @@ function handleGatewayVoiceState(name, entry, oldState, newState) {
   const { guildId, channelId } = observed;
   const key = sessionKey(name, guildId);
   if (!channelId) {
+    handleTimedRoomDeparture(name, entry, guildId, null, oldState?.channelId).catch((error) => console.warn('[time-command] departure handling failed:', redact(error?.message || error)));
     scheduleVoiceStateConfirmation(name, entry, guildId);
     return;
   }
@@ -4191,6 +4499,9 @@ function handleGatewayVoiceState(name, entry, oldState, newState) {
     || previous.selfMute !== normalized.selfMute || previous.selfDeaf !== normalized.selfDeaf
     || previous.selfVideo !== normalized.selfVideo || previous.selfStream !== normalized.selfStream;
   if (changed) upsertSession(name, guildId, channelId, state);
+  if (previous?.channelId && String(previous.channelId) !== String(channelId)) {
+    handleTimedRoomDeparture(name, entry, guildId, channelId, previous.channelId).catch((error) => console.warn('[time-command] departure handling failed:', redact(error?.message || error)));
+  }
 }
 function syncInitialGatewayVoiceState(name, entry) {
   const client = entry?.client;
@@ -4466,6 +4777,10 @@ async function moveAccountLocked(name, guildId, channelId, opts = {}) {
 
 function renamePersistedAccount(oldName, newName) {
   if (!oldName || !newName || oldName === newName) return;
+  if (timedRoomOverride?.accounts.includes(oldName)) {
+    timedRoomOverride.accounts = timedRoomOverride.accounts.map((account) => account === oldName ? newName : account);
+    for (const saved of timedRoomOverride.tasks) if (saved.account === oldName) saved.account = newName;
+  }
   for (const [key, session] of [...voiceSessions.entries()]) {
     if (session.name !== oldName) continue;
     voiceSessions.delete(key);
@@ -5022,23 +5337,27 @@ app.post('/api/ts/check-membership', async (req, res) => {
   });
 });
 app.post('/api/discord/connect', async (req, res) => {
+  const release = await acquireAutomationCommandLock(TIMED_ROOM_LIFECYCLE_LOCK);
+  if (timedRoomOverride) { release(); return fail(res, new Error('الاتصال بحسابات جديدة متوقف أثناء أمر time؛ استخدم time off أولًا'), 409); }
   const reservation = reserveAccountConnectSlots(1);
-  if (!reservation.accepted) return fail(res, new Error(reservation.message), 402, { accountLimit: limit, suggestedLimit: limit + 10 });
+  if (!reservation.accepted) { release(); return fail(res, new Error(reservation.message), 402, { accountLimit: limit, suggestedLimit: limit + 10 }); }
   try {
     const result = await connectOneWithRetry(req.body?.token, req.body?.name);
     const limitReached = clients.size >= limit;
     return ok(res, { ...result, limitReached, ...(limitReached ? { accountLimit: limit, suggestedLimit: limit + 10, limitMessage: accountLimitMessage() } : {}) });
   }
   catch (error) { return fail(res, error, 400); }
-  finally { releaseAccountConnectSlots(reservation.reserved); }
+  finally { releaseAccountConnectSlots(reservation.reserved); release(); }
 });
 app.post('/api/discord/connect-bulk', async (req, res) => {
   const items = Array.isArray(req.body?.accounts) ? req.body.accounts.slice(0, 500) : [];
   if (!items.length) return fail(res, new Error('accounts must contain at least one token'), 400);
+  const release = await acquireAutomationCommandLock(TIMED_ROOM_LIFECYCLE_LOCK);
+  if (timedRoomOverride) { release(); return fail(res, new Error('الاتصال بحسابات جديدة متوقف أثناء أمر time؛ استخدم time off أولًا'), 409); }
   const reservation = reserveAccountConnectSlots(items.length);
   const acceptedItems = items.slice(0, reservation.accepted);
   const blockedItems = items.slice(reservation.accepted);
-  if (!acceptedItems.length) return fail(res, new Error(reservation.message), 402, { accountLimit: limit, suggestedLimit: limit + 10 });
+  if (!acceptedItems.length) { release(); return fail(res, new Error(reservation.message), 402, { accountLimit: limit, suggestedLimit: limit + 10 }); }
   const results = [];
   let cursor = 0;
   const worker = async () => {
@@ -5058,12 +5377,16 @@ app.post('/api/discord/connect-bulk', async (req, res) => {
     }
     const limitReached = clients.size >= limit;
     return ok(res, { results, summary: summary(results), accountLimit: limit, suggestedLimit: limit + 10, limitReached, ...(limitReached ? { limitMessage: accountLimitMessage() } : {}) });
-  } finally { releaseAccountConnectSlots(reservation.reserved); }
+  } finally { releaseAccountConnectSlots(reservation.reserved); release(); }
 });
 app.post('/api/discord/disconnect', async (req, res) => {
   const name = String(req.body?.name || [...clients.keys()][0] || '');
   const entry = clients.get(name);
   if (!entry) return ok(res);
+  const release = await acquireAutomationCommandLock(name);
+  try {
+  const timedConflict = timedRoomConflict([name], '');
+  if (timedConflict) return fail(res, new Error(timedConflict), 409);
   stopTasksForAccount(name);
   stopSyntheticStream(name, { leaveVoice: true });
   try { await entry.client?.destroy?.(); } catch {}
@@ -5073,10 +5396,15 @@ app.post('/api/discord/disconnect', async (req, res) => {
   persistConnectedAccounts();
   emitLive('account.disconnected', { name });
   return ok(res, { name });
+  } finally { release(); }
 });
 app.post('/api/discord/disconnect-bulk', async (req, res) => {
   const names = cleanAccounts(req.body?.accounts);
   if (!names.length) return fail(res, new Error('Select at least one account'), 400);
+  const release = await acquireAutomationCommandLocks(names);
+  try {
+  const timedConflict = timedRoomConflict(names, '');
+  if (timedConflict) return fail(res, new Error(timedConflict), 409);
   const results = await mapWithConcurrency(names, 8, (name) => withResultRetry(async () => {
       const entry = clients.get(name);
       if (!entry) return { name, ok: false, error: 'Account is not connected' };
@@ -5092,8 +5420,14 @@ app.post('/api/discord/disconnect-bulk', async (req, res) => {
     }));
   persistConnectedAccounts();
   return ok(res, { results, summary: summary(results) });
+  } finally { release(); }
 });
 app.post('/api/discord/disconnect-all', async (_req, res) => {
+  const names = [...clients.keys()];
+  const release = await acquireAutomationCommandLocks(names);
+  try {
+  const timedConflict = timedRoomConflict(names, '');
+  if (timedConflict) return fail(res, new Error(timedConflict), 409);
   for (const name of clients.keys()) { stopTasksForAccount(name); stopSyntheticStream(name, { leaveVoice: true }); }
   for (const entry of clients.values()) { try { await entry.client?.destroy?.(); } catch {} }
   for (const name of clients.keys()) { forgetPersistedAccount(name); clearConnectedAccountCache(name); }
@@ -5101,6 +5435,7 @@ app.post('/api/discord/disconnect-all', async (_req, res) => {
   persistConnectedAccounts();
   emitLive('account.disconnected-all');
   return ok(res);
+  } finally { release(); }
 });
 
 app.get('/api/voice/guilds', (req, res) => {
@@ -5199,9 +5534,14 @@ app.post('/api/voice/join', async (req, res) => {
   const { guildId, channelId, selfMute = false, selfDeaf = false } = req.body || {};
   if (!accounts.length || !guildId || !channelId) return fail(res, new Error('accounts, guildId and channelId are required'), 400);
   if (typeof selfMute !== 'boolean' || typeof selfDeaf !== 'boolean') return fail(res, new Error('Mute values must be boolean'), 400);
-  const results = await mapWithConcurrency(accounts, 8, (name) => withResultRetry(() => moveAccount(name, guildId, channelId, { selfMute, selfDeaf })));
-  emitLive('operation.completed', { operation: 'join', results, summary: summary(results) });
-  return ok(res, { results, summary: summary(results) });
+  const release = await acquireAutomationCommandLocks(accounts);
+  try {
+    const conflict = timedRoomConflict(accounts, guildId, channelId, true);
+    if (conflict) return fail(res, new Error(conflict), 409);
+    const results = await mapWithConcurrency(accounts, 8, (name) => withResultRetry(() => moveAccount(name, guildId, channelId, { selfMute, selfDeaf })));
+    emitLive('operation.completed', { operation: 'join', results, summary: summary(results) });
+    return ok(res, { results, summary: summary(results) });
+  } finally { release(); }
 });
 async function requestVoiceLeave(name, guildId) {
   return withAccountLock(name, async () => {
@@ -5255,9 +5595,14 @@ app.post('/api/voice/leave', async (req, res) => {
   if (!accounts.length || !guildId) return fail(res, new Error('accounts and guildId are required'), 400);
   // Leaving stays idempotent and fast; if Discord is disconnected, return a
   // queued status immediately and retry with bounded backoff after reconnect.
-  const results = await mapWithConcurrency(accounts, 12, (name) => requestVoiceLeave(name, guildId));
-  emitLive('operation.completed', { operation: 'leave', results, summary: summary(results) });
-  return ok(res, { results, summary: summary(results) });
+  const release = await acquireAutomationCommandLocks(accounts);
+  try {
+    const conflict = timedRoomConflict(accounts, guildId);
+    if (conflict) return fail(res, new Error(conflict), 409);
+    const results = await mapWithConcurrency(accounts, 12, (name) => requestVoiceLeave(name, guildId));
+    emitLive('operation.completed', { operation: 'leave', results, summary: summary(results) });
+    return ok(res, { results, summary: summary(results) });
+  } finally { release(); }
 });
 app.post('/api/voice/state', async (req, res) => {
   const accounts = cleanAccounts(req.body?.accounts);
@@ -5309,18 +5654,28 @@ app.post('/api/voice/join-all', async (req, res) => {
   const { guildId, channelId, selfMute = false, selfDeaf = false } = req.body || {};
   const accounts = [...clients.keys()];
   if (!guildId || !channelId) return fail(res, new Error('guildId and channelId are required'), 400);
-  const results = await mapWithConcurrency(accounts, 8, (name) => withResultRetry(() => moveAccount(name, guildId, channelId, { selfMute, selfDeaf })));
-  emitLive('operation.completed', { operation: 'join-all', results, summary: summary(results) });
-  return ok(res, { results, summary: summary(results) });
+  const release = await acquireAutomationCommandLocks(accounts);
+  try {
+    const conflict = timedRoomConflict(accounts, guildId, channelId, true);
+    if (conflict) return fail(res, new Error(conflict), 409);
+    const results = await mapWithConcurrency(accounts, 8, (name) => withResultRetry(() => moveAccount(name, guildId, channelId, { selfMute, selfDeaf })));
+    emitLive('operation.completed', { operation: 'join-all', results, summary: summary(results) });
+    return ok(res, { results, summary: summary(results) });
+  } finally { release(); }
 });
 app.post('/api/voice/distribute-random', async (req, res) => {
   const accounts = cleanAccounts(req.body?.accounts).length ? cleanAccounts(req.body.accounts) : [...clients.keys()];
   const { guildId, channelIds } = req.body || {};
   if (!guildId || !Array.isArray(channelIds) || !channelIds.length) return fail(res, new Error('guildId and channelIds are required'), 400);
-  const shuffled = [...channelIds].sort(() => Math.random() - 0.5);
-  const results = await mapWithConcurrency(accounts, 8, (name, index) => moveAccount(name, guildId, shuffled[index % shuffled.length]));
-  emitLive('operation.completed', { operation: 'distribute-random', results, summary: summary(results) });
-  return ok(res, { results, summary: summary(results) });
+  const release = await acquireAutomationCommandLocks(accounts);
+  try {
+    const conflict = timedRoomConflict(accounts, guildId);
+    if (conflict) return fail(res, new Error(conflict), 409);
+    const shuffled = [...channelIds].sort(() => Math.random() - 0.5);
+    const results = await mapWithConcurrency(accounts, 8, (name, index) => moveAccount(name, guildId, shuffled[index % shuffled.length]));
+    emitLive('operation.completed', { operation: 'distribute-random', results, summary: summary(results) });
+    return ok(res, { results, summary: summary(results) });
+  } finally { release(); }
 });
 
 app.post('/api/voice/rotation/start', async (req, res) => {
@@ -5336,6 +5691,8 @@ app.post('/api/voice/rotation/start', async (req, res) => {
   }
   const releaseCommandLocks = await acquireAutomationCommandLocks(accounts);
   return (async () => {
+  const timedConflict = timedRoomConflict(accounts, guildId);
+  if (timedConflict) return fail(res, new Error(timedConflict), 409);
   const latestTargetFailures = validateRotationTargetsForAccounts(accounts, guildId, channelIds);
   if (latestTargetFailures.length) {
     const details = latestTargetFailures.map((item) => `${item.name}${item.channelId ? ` (${item.channelId})` : ''}: ${item.error}`).join(' | ');
@@ -5513,6 +5870,8 @@ app.post('/api/voice/task/add-accounts', async (req, res) => {
       const releaseCommandLock = await acquireAutomationCommandLock(name);
       try {
         if (!task.active || findAutomationTask(type, id) !== task) return fail(res, new Error('Task stopped before the account could be added'), 409, { added });
+        const timedConflict = timedRoomConflict([name], task.guildId);
+        if (timedConflict) return fail(res, new Error(timedConflict), 409, { added });
         if ((task.accounts || []).includes(name) || taskHasAccountElsewhere(name, task.guildId, type, task.id)) {
           return fail(res, new Error(`${name}: account is already enrolled in an automation task`), 409, { added });
         }
@@ -5573,6 +5932,8 @@ app.post('/api/voice/state-cycle/start', async (req, res) => {
   if (!validStates) return fail(res, new Error('State cycle contains an invalid voice state'), 400);
   const releaseCommandLocks = await acquireAutomationCommandLocks(accounts);
   return (async () => {
+  const timedConflict = timedRoomConflict(accounts, guildId);
+  if (timedConflict) return fail(res, new Error(timedConflict), 409);
   // Same-kind task replacement is consistent with the room UI and `rot`.
   // Keep the previous cycle intact until the new request is structurally valid.
   for (const name of accounts) removeAccountFromAutomationTasks(name, ['cycle']);
@@ -5666,13 +6027,15 @@ async function restoreSavedAccounts() {
   persistAccountSnapshots();
 }
 async function restoreAutomationTasks(saved = loadAutomationTasks()) {
+  const isTimedPause = (taskId, account) => (saved.timedRoomOverride?.tasks || []).some((item) =>
+    String(item.taskId) === String(taskId) && String(item.account) === String(account) && item.wasPaused !== true);
   for (const item of Array.isArray(saved.rotations) ? saved.rotations : []) {
     if (!item.id || !item.guildId || !Array.isArray(item.channels) || item.channels.length < 2) continue;
     const accounts = cleanAccounts(item.accounts).filter((name) => !taskAccountConflicts([name], item.guildId, 'rotation').length);
     if (!accounts.length) continue;
     const intervalMs = Math.max(1000, Number(item.intervalMs || 60000));
     const fallbackDeadline = Number(item.nextAt || Date.now() + intervalMs);
-    const accountPauseState = Object.fromEntries(accounts.map((name) => [name, persistedAccountPaused(item, name)]));
+    const accountPauseState = Object.fromEntries(accounts.map((name) => [name, persistedAccountPaused(item, name) || isTimedPause(item.id, name)]));
     const task = {
       ...item, type: 'rotation', accounts,
       accountPauseState,
@@ -5731,7 +6094,7 @@ async function restoreAutomationTasks(saved = loadAutomationTasks()) {
     const currentStateIdx = Number.isInteger(Number(item.currentStateIdx)) && Number(item.currentStateIdx) >= 0 && Number(item.currentStateIdx) < item.states.length
       ? Number(item.currentStateIdx)
       : Number.isInteger(legacyIndex) && legacyIndex >= 0 && legacyIndex < item.states.length ? legacyIndex : 0;
-    const accountPauseState = Object.fromEntries(accounts.map((name) => [name, persistedAccountPaused(item, name)]));
+    const accountPauseState = Object.fromEntries(accounts.map((name) => [name, persistedAccountPaused(item, name) || isTimedPause(item.id, name)]));
     const task = { ...item, type: 'cycle', accounts, accountPauseState, pausedAccounts: accounts.filter((name) => accountPauseState[name]), currentStateIdx, accountStateIdx: { ...(item.accountStateIdx || {}) }, stateHistory: { ...(item.stateHistory || {}) }, runToken: Number(item.runToken || 0), initializing: false, running: false, addingAccounts: false, active: true, intervalMs: Math.max(1000, Number(item.intervalMs || 300000)), nextAt: Number(item.nextAt || Date.now() + Number(item.intervalMs || 300000)) };
     const runStateCycle = async () => {
       if (!task.active) return;
@@ -5791,6 +6154,7 @@ async function restoreStartupState() {
     restorePendingVoiceLeaves(savedTasks.pendingVoiceLeaves);
     await restoreSavedAccounts();
     await restoreAutomationTasks(savedTasks);
+    await restoreTimedRoomOverride(savedTasks.timedRoomOverride);
   });
 }
 app.get('/{*splat}', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
@@ -5810,3 +6174,7 @@ Object.assign(module.exports, { isNativeAddonFailure, loadNativeWebRtcAddon, loa
 Object.assign(module.exports, { mediaTransportMode: MEDIA_TRANSPORT_MODE });
 Object.assign(module.exports, { mediaResetRequired });
 Object.assign(module.exports, { moveRotationAccount, validateRotationTargetsForAccounts, rotationResumeChannel, loadAutomationTasks, restorePendingVoiceLeaves, persistAutomationTasks, withAutomationTaskPersistenceSuppressed, acquireAutomationCommandLock, acquireAutomationCommandLocks });
+
+Object.assign(module.exports, { parseTimedRoomCommand, startTimedRoomOverride, finishTimedRoomOverride });
+
+Object.assign(module.exports, { timedRoomConflict, restoreTimedRoomOverride, classifyTimedRoomDeparture });

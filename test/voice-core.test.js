@@ -2401,3 +2401,96 @@ test('Discord on waits for an in-flight room rotation before immediately resumin
     if (previousPrefix === undefined) delete process.env.DISCORD_COMMAND_PREFIX; else process.env.DISCORD_COMMAND_PREFIX = previousPrefix;
   }
 });
+
+test('parses timed room commands and manual cancellation syntax', () => {
+  const { parseTimedRoomCommand } = require('../server');
+  assert.deepEqual(parseTimedRoomCommand('time 10m 123456789012345678'), {
+    ok: true, durationMs: 600_000, channelId: '123456789012345678',
+  });
+  assert.deepEqual(parseTimedRoomCommand('time off'), { ok: true, off: true });
+  assert.equal(parseTimedRoomCommand('time 25h 123456789012345678').ok, false);
+  assert.equal(parseTimedRoomCommand('time 10m room-id').ok, false);
+});
+
+test('timed room Discord commands require an allow-listed owner and duplicate messages are ignored', async () => {
+  const previousOwners = process.env.DISCORD_COMMAND_OWNERS;
+  const previousPrefix = process.env.DISCORD_COMMAND_PREFIX;
+  process.env.DISCORD_COMMAND_OWNERS = 'time-owner-regression';
+  process.env.DISCORD_COMMAND_PREFIX = '';
+  try {
+    const reactions = [];
+    const makeMessage = (id, authorId) => ({
+      id, content: 'time invalid', author: { id: authorId }, channel: {},
+      react: async (emoji) => reactions.push(emoji),
+    });
+    const listener = { user: { id: 'connected-bot-account' } };
+    assert.equal(await handlePlayingDiscordCommand(listener, makeMessage('time-nonowner', 'ordinary-user')), false);
+    assert.deepEqual(reactions, [], 'non-owner commands are ignored before reactions or state changes');
+    assert.equal(await handlePlayingDiscordCommand(listener, makeMessage('time-owner', 'time-owner-regression')), true);
+    assert.equal(await handlePlayingDiscordCommand(listener, makeMessage('time-owner', 'time-owner-regression')), false);
+    assert.deepEqual(reactions, ['⏳', '❌'], 'authorized owner input is processed, while malformed input is rejected and duplicate delivery is ignored');
+  } finally {
+    if (previousOwners === undefined) delete process.env.DISCORD_COMMAND_OWNERS; else process.env.DISCORD_COMMAND_OWNERS = previousOwners;
+    if (previousPrefix === undefined) delete process.env.DISCORD_COMMAND_PREFIX; else process.env.DISCORD_COMMAND_PREFIX = previousPrefix;
+  }
+});
+
+test('timed room departure classifier distinguishes attributable external actions and treats unavailable evidence as unknown', async () => {
+  const { classifyTimedRoomDeparture } = require('../server');
+  const now = Date.now();
+  const makeClient = (entry) => ({ guilds: { cache: new Map([['time-audit-guild', {
+    fetchAuditLogs: async ({ type }) => ({ entries: new Map([[String(type), entry]]) }),
+  }]]) } });
+  const base = { guildId: 'time-audit-guild', userId: 'time-account-user', fromChannelId: 'old-room', toChannelId: 'new-room', eventAt: now };
+
+  assert.equal(await classifyTimedRoomDeparture(makeClient({
+    targetId: 'time-account-user', executorId: 'moderator-user', createdTimestamp: now,
+    extra: { channel: { id: 'new-room' } },
+  }), base), 'external');
+  assert.equal(await classifyTimedRoomDeparture(makeClient({
+    targetId: 'time-account-user', executorId: 'time-account-user', createdTimestamp: now,
+    extra: { channel: { id: 'new-room' } },
+  }), base), 'self');
+  assert.equal(await classifyTimedRoomDeparture(makeClient({
+    targetId: null, executorId: 'moderator-user', createdTimestamp: now, extra: { count: 1 },
+  }), { ...base, toChannelId: null }), 'external');
+  assert.equal(await classifyTimedRoomDeparture({ guilds: { cache: new Map() } }, base), 'unknown');
+});
+
+test('timed room lock rejects conflicting voice changes and remains held through restoration', async () => {
+  const { timedRoomConflict, restoreTimedRoomOverride, finishTimedRoomOverride, startTimedRoomOverride } = require('../server');
+  const account = 'time-lock-regression';
+  const guildId = 'time-lock-guild';
+  const channelId = '123456789012345678';
+  const task = {
+    id: 'time-lock-task', type: 'rotation', active: true, running: true,
+    accounts: [account], channels: [channelId, '234567890123456789'], intervalMs: 60_000,
+    pausedAccounts: [], accountPauseState: { [account]: false }, pausedRemainingMs: {},
+    accountNextAt: { [account]: Date.now() + 30_000 }, accountTargets: {}, accountStatus: {},
+    scheduleNext() {}, runTick() {},
+  };
+  rotations.set(task.id, task);
+  try {
+    assert.equal(await restoreTimedRoomOverride({
+      guildId, channelId, accounts: [account], startedAt: Date.now(), endsAt: Date.now() + 60_000,
+      tasks: [{ taskId: task.id, account, kind: 'rotation', wasPaused: false }],
+    }), true);
+    assert.match(timedRoomConflict([account], guildId), /مقيدة بأمر time/);
+    assert.equal(timedRoomConflict([account], guildId, channelId, true), null);
+    assert.equal(timedRoomConflict(['unrelated'], guildId), null);
+    assert.equal((await startTimedRoomOverride({}, {}, { ok: true, durationMs: 60_000, channelId })).ok, false);
+
+    const finishing = finishTimedRoomOverride('test');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.match(timedRoomConflict([account], guildId, channelId, true), /مقيدة بأمر time/);
+    task.running = false;
+    await finishing;
+    assert.equal(timedRoomConflict([account], guildId), null);
+    assert.equal(rotationAccountPaused(task, account), false);
+  } finally {
+    task.running = false;
+    task.active = false;
+    rotations.delete(task.id);
+    await finishTimedRoomOverride('test-cleanup').catch(() => {});
+  }
+});
