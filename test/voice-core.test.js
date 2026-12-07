@@ -2412,9 +2412,36 @@ test('parses timed room commands and manual cancellation syntax', () => {
   assert.equal(parseTimedRoomCommand('time 10m room-id').ok, false);
 });
 
+test('time account snapshot includes every connected account, not only the concurrency batch', () => {
+  const { connectedTimedRoomAccounts } = require('../server');
+  const names = ['time-batch-a', 'time-batch-b', 'time-batch-c', 'time-batch-d'];
+  const previous = new Map(names.map((name) => [name, clients.get(name)]));
+  try {
+    names.forEach((name, index) => clients.set(name, { client: { user: { id: `time-batch-user-${index}` } } }));
+    const selected = connectedTimedRoomAccounts();
+    assert.equal(selected.length >= names.length, true);
+    for (const name of names) assert.ok(selected.includes(name), `time should include ${name}`);
+  } finally {
+    names.forEach((name) => {
+      const value = previous.get(name);
+      if (value === undefined) clients.delete(name); else clients.set(name, value);
+    });
+  }
+});
+
 test('timed room Discord commands require an allow-listed owner and duplicate messages are ignored', async () => {
   const previousOwners = process.env.DISCORD_COMMAND_OWNERS;
   const previousPrefix = process.env.DISCORD_COMMAND_PREFIX;
+  const originalConsole = { log: console.log, warn: console.warn, error: console.error };
+  const commandLogs = [];
+  for (const method of Object.keys(originalConsole)) {
+    console[method] = (...args) => {
+      const line = String(args[0] || '');
+      if (line.startsWith('[discord-command] ')) {
+        try { commandLogs.push(JSON.parse(line.slice('[discord-command] '.length))); } catch {}
+      } else originalConsole[method](...args);
+    };
+  }
   process.env.DISCORD_COMMAND_OWNERS = 'time-owner-regression';
   process.env.DISCORD_COMMAND_PREFIX = '';
   try {
@@ -2429,7 +2456,14 @@ test('timed room Discord commands require an allow-listed owner and duplicate me
     assert.equal(await handlePlayingDiscordCommand(listener, makeMessage('time-owner', 'time-owner-regression')), true);
     assert.equal(await handlePlayingDiscordCommand(listener, makeMessage('time-owner', 'time-owner-regression')), false);
     assert.deepEqual(reactions, ['⏳', '❌'], 'authorized owner input is processed, while malformed input is rejected and duplicate delivery is ignored');
+    assert.ok(commandLogs.some((entry) => entry.event === 'received' && entry.messageId === 'time-nonowner'));
+    assert.ok(commandLogs.some((entry) => entry.event === 'ignored' && entry.reason === 'owner_not_allowlisted'));
+    assert.ok(commandLogs.some((entry) => entry.event === 'ignored' && entry.reason === 'duplicate_message'));
+    assert.ok(commandLogs.some((entry) => entry.event === 'reaction_added' && entry.emoji === '⏳'));
+    assert.ok(commandLogs.some((entry) => entry.event === 'execution_finished' && entry.accepted === false && entry.finalReactionAdded));
+    assert.ok(commandLogs.every((entry) => !Object.hasOwn(entry, 'content')), 'diagnostic records omit message contents');
   } finally {
+    for (const method of Object.keys(originalConsole)) console[method] = originalConsole[method];
     if (previousOwners === undefined) delete process.env.DISCORD_COMMAND_OWNERS; else process.env.DISCORD_COMMAND_OWNERS = previousOwners;
     if (previousPrefix === undefined) delete process.env.DISCORD_COMMAND_PREFIX; else process.env.DISCORD_COMMAND_PREFIX = previousPrefix;
   }

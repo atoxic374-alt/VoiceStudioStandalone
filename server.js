@@ -459,6 +459,7 @@ app.use(express.static(path.join(__dirname, 'public'), { extensions: ['html'] })
 
 // This standalone app intentionally keeps tokens in memory only.
 const clients = new Map();
+let startupRestorePromise = null;
 const DEFAULT_ACCOUNT_LIMIT = 30;
 function parseAccountLimit(value) {
   const parsed = Number(value);
@@ -1309,8 +1310,18 @@ function playingCommandText(message) {
   const hasPrefix = !!prefix && content.toLocaleLowerCase().startsWith(prefix.toLocaleLowerCase());
   return (hasPrefix ? content.slice(prefix.length) : content).trim().toLocaleLowerCase();
 }
+function logPlayingCommand(event, details = {}, level = 'info') {
+  const safeDetails = { ...details };
+  if (typeof safeDetails.command === 'string') safeDetails.command = redact(safeDetails.command).slice(0, 180);
+  const record = { event, at: new Date().toISOString(), ...safeDetails };
+  const line = `[discord-command] ${JSON.stringify(record)}`;
+  if (level === 'error') console.error(line);
+  else if (level === 'warn') console.warn(line);
+  else console.log(line);
+}
 async function reactToPlayingCommand(message, emoji, command, messageKey) {
   if (typeof message?.react !== 'function') {
+    logPlayingCommand('reaction_unavailable', { command, emoji, messageId: messageKey || null, reason: 'message.react is not a function' }, 'warn');
     console.warn(`[playing-command] cannot add ${emoji}: Discord message has no react() method command=${command} message=${messageKey || 'unknown'}`);
     return false;
   }
@@ -1318,11 +1329,17 @@ async function reactToPlayingCommand(message, emoji, command, messageKey) {
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
       const reaction = await message.react(emoji);
+      logPlayingCommand('reaction_added', { command, emoji, messageId: messageKey || null, attempt });
       return reaction || true;
     } catch (error) {
       const code = String(error?.code || error?.cause?.code || '');
       const status = Number(error?.status || error?.statusCode || error?.httpStatus || 0);
       const retryable = transientCodes.has(code) || status === 429 || status >= 500;
+      logPlayingCommand('reaction_failed', {
+        command, emoji, messageId: messageKey || null, attempt,
+        retryable, code: code || null, status: status || null,
+        error: redact(error?.message || error).slice(0, 500),
+      }, retryable && attempt < 3 ? 'warn' : 'error');
       if (!retryable || attempt === 3) {
         console.warn(`[playing-command] unable to add ${emoji} command=${command} message=${messageKey || 'unknown'} attempts=${attempt}:`, redact(error?.message || error));
         return false;
@@ -1543,14 +1560,37 @@ async function restoreTimedRoomOverride(saved) {
   console.log(`[time-command] restored persisted override channel=${session.channelId} remainingMs=${Math.max(0, session.endsAt - Date.now())}`);
   return true;
 }
+function connectedTimedRoomAccounts() {
+  return [...clients.entries()]
+    .filter(([, entry]) => entry?.client)
+    .map(([name]) => String(name));
+}
 async function startTimedRoomOverride(client, message, parsed) {
   if (!parsed.ok) return parsed;
   if (parsed.off) return finishTimedRoomOverride('manual-off');
+  if (startupRestorePromise) {
+    try { await startupRestorePromise; }
+    catch (error) {
+      const reason = `تعذرت استعادة الحسابات عند بدء التشغيل: ${redact(error?.message || error)}`;
+      logPlayingCommand('time_startup_restore_failed', { error: reason }, 'error');
+      return { ok: false, error: reason };
+    }
+  }
   if (timedRoomOverride) return { ok: false, error: 'يوجد مؤقت time نشط؛ استخدم time off أولًا' };
   const guildId = String(message.guild?.id || message.channel?.guild?.id || '');
   if (!guildId) return { ok: false, error: 'تعذر تحديد السيرفر من الرسالة' };
-  const accounts = [...clients.entries()].filter(([, entry]) => entry?.client).map(([name]) => name);
+  const accounts = connectedTimedRoomAccounts();
+  const unavailableSavedAccounts = [...savedAccountRecords.keys()].filter((name) => !clients.get(name)?.client);
+  logPlayingCommand('time_accounts_selected', {
+    guildId, channelId: parsed.channelId, accountCount: accounts.length, accounts,
+    savedAccountCount: savedAccountRecords.size, unavailableSavedAccounts,
+  });
   if (!accounts.length) return { ok: false, error: 'لا توجد حسابات متصلة' };
+  if (unavailableSavedAccounts.length) {
+    const error = `تعذر بدء time: ${unavailableSavedAccounts.length} من الحسابات المحفوظة غير متصل (${unavailableSavedAccounts.join(', ')})؛ أعد توصيلها أولًا`;
+    logPlayingCommand('time_preflight_failed', { guildId, channelId: parsed.channelId, reason: 'saved_accounts_disconnected', unavailableSavedAccounts }, 'warn');
+    return { ok: false, error };
+  }
   const targetFailures = [];
   const currentMembers = new Set();
   let channelUserLimit = 0;
@@ -1562,13 +1602,18 @@ async function startTimedRoomOverride(client, message, parsed) {
       for (const member of target.channel.members?.values?.() || []) if (member?.id) currentMembers.add(String(member.id));
     }
   }
-  if (targetFailures.length) return { ok: false, error: `الروم غير متاح لكل الحسابات: ${targetFailures.join(' | ')}` };
+  if (targetFailures.length) {
+    logPlayingCommand('time_preflight_failed', { guildId, channelId: parsed.channelId, reason: 'target_unavailable', failures: targetFailures }, 'warn');
+    return { ok: false, error: `الروم غير متاح لكل الحسابات: ${targetFailures.join(' | ')}` };
+  }
   const notAlreadyInTarget = accounts.filter((name) => {
     const userId = String(getClient(name)?.user?.id || '');
     return userId && !currentMembers.has(userId);
   }).length;
   if (channelUserLimit > 0 && currentMembers.size + notAlreadyInTarget > channelUserLimit) {
-    return { ok: false, error: `الروم لا يتسع لكل الحسابات: السعة ${channelUserLimit} والمتوقع ${currentMembers.size + notAlreadyInTarget}` };
+    const error = `الروم لا يتسع لكل الحسابات: السعة ${channelUserLimit} والمتوقع ${currentMembers.size + notAlreadyInTarget}`;
+    logPlayingCommand('time_preflight_failed', { guildId, channelId: parsed.channelId, reason: 'channel_capacity', channelUserLimit, currentMemberCount: currentMembers.size, requestedAccountCount: accounts.length }, 'warn');
+    return { ok: false, error };
   }
   const tasks = [];
   for (const name of accounts) {
@@ -1602,11 +1647,24 @@ async function startTimedRoomOverride(client, message, parsed) {
   });
   const results = await mapWithConcurrency(accounts, AUTOMATION_CONCURRENCY, async (name) => {
     const current = voiceSessions.get(sessionKey(name, guildId));
-    try { return await moveAccount(name, guildId, parsed.channelId, normalizeVoiceState(current || {})); }
-    catch (error) { return { name, ok: false, attempted: true, channelId: parsed.channelId, error: error?.message || 'Voice move failed unexpectedly' }; }
+    logPlayingCommand('time_account_move_started', { account: name, guildId, channelId: parsed.channelId });
+    try {
+      const result = await moveAccount(name, guildId, parsed.channelId, normalizeVoiceState(current || {}));
+      logPlayingCommand('time_account_move_finished', { account: name, guildId, channelId: parsed.channelId, ok: !!result.ok, error: result.error ? redact(result.error).slice(0, 500) : null }, result.ok ? 'info' : 'warn');
+      return result;
+    } catch (error) {
+      const failure = { name, ok: false, attempted: true, channelId: parsed.channelId, error: error?.message || 'Voice move failed unexpectedly' };
+      logPlayingCommand('time_account_move_finished', { account: name, guildId, channelId: parsed.channelId, ok: false, error: redact(failure.error).slice(0, 500) }, 'error');
+      return failure;
+    }
   });
   const failed = results.filter((result) => !result.ok);
   if (failed.length) {
+    logPlayingCommand('time_move_batch_failed', {
+      guildId, channelId: parsed.channelId, accountCount: accounts.length,
+      succeeded: results.filter((result) => result.ok).map((result) => result.name),
+      failures: failed.map(({ name, error }) => ({ account: name, error: redact(error || 'unknown').slice(0, 500) })),
+    }, 'error');
     const movedNames = new Set(results.filter((result) => result.ok || result.attempted || String(result.channelId || '') === String(parsed.channelId)).map((result) => result.name));
     const rollbackResults = await mapWithConcurrency(previousLocations.filter((item) => movedNames.has(item.name)), AUTOMATION_CONCURRENCY, async (item) => {
       try {
@@ -1617,6 +1675,11 @@ async function startTimedRoomOverride(client, message, parsed) {
     });
     for (const saved of tasks) if (!saved.wasPaused) setRotationAccountPaused(saved.task, saved.account, false);
     const rollbackFailures = rollbackResults.filter((result) => !result.ok);
+    logPlayingCommand('time_rollback_finished', {
+      guildId, channelId: parsed.channelId,
+      attemptedAccounts: rollbackResults.map((result) => result.name),
+      failures: rollbackFailures.map(({ name, error }) => ({ account: name, error: redact(error || 'unknown').slice(0, 500) })),
+    }, rollbackFailures.length ? 'error' : 'warn');
     timedRoomOverride = null;
     persistAutomationTasks();
     const detail = `تعذر نقل ${failed.map((item) => item.name || 'حساب').join(', ')} إلى الروم`;
@@ -1629,6 +1692,7 @@ async function startTimedRoomOverride(client, message, parsed) {
   session.timer.unref?.();
   timedRoomOverride = session;
   persistAutomationTasks();
+  logPlayingCommand('time_started', { guildId, channelId: parsed.channelId, durationMs: parsed.durationMs, accountCount: accounts.length, accounts });
   console.log(`[time-command] started durationMs=${parsed.durationMs} guild=${guildId} channel=${parsed.channelId} accounts=${accounts.length}`);
   return { ok: true, accounts: accounts.length, channelId: parsed.channelId, endsAt: session.endsAt };
 }
@@ -1975,9 +2039,28 @@ async function handlePlayingDiscordCommand(client, message) {
   const isPlayingCommand = command === 'start' || command === 'stop';
   const isSelfAutomationCommand = isRotationCommand || isRotationSetupCommand;
   const isOwnerCommand = isPlayingCommand || isTimedRoomCommand;
-  if (!isOwnerCommand && !isSelfAutomationCommand) return false;
+  const isCommandCandidate = isOwnerCommand || isSelfAutomationCommand;
+  if (!isCommandCandidate) return false;
+  const authorId = String(message.author?.id || '');
+  const listenerId = String(client?.user?.id || '');
+  const messageKey = String(message.id || '');
+  const commandContext = {
+    command: redact(command).slice(0, 180),
+    authorId: authorId || null,
+    listenerId: listenerId || null,
+    messageId: messageKey || null,
+    channelId: String(message.channel?.id || '') || null,
+    guildId: String(message.guild?.id || message.channel?.guild?.id || '') || null,
+    ...(isTimedRoomCommand ? {
+      targetAccountIds: [...new Set([...clients.values()]
+        .map((entry) => String(entry?.client?.user?.id || ''))
+        .filter(Boolean))],
+    } : {}),
+  };
+  logPlayingCommand('received', commandContext);
   const configuredChannel = String(process.env.DISCORD_COMMAND_CHANNEL_ID || '').trim();
   if (configuredChannel && String(message.channel?.id || '') !== configuredChannel) {
+    logPlayingCommand('ignored', { ...commandContext, reason: 'channel_mismatch', expectedChannelId: configuredChannel }, 'warn');
     const mismatchKey = `${String(message.author?.id || 'unknown')}:${String(message.channel?.id || 'unknown')}:${configuredChannel}`;
     const lastLoggedAt = channelMismatchLogs.get(mismatchKey) || 0;
     if (Date.now() - lastLoggedAt >= 60_000) {
@@ -1987,16 +2070,16 @@ async function handlePlayingDiscordCommand(client, message) {
     }
     return false;
   }
-  const authorId = String(message.author?.id || '');
   let rotationAccount = null;
   if (isSelfAutomationCommand) {
-    const listenerId = String(client?.user?.id || '');
     if (!authorId || !listenerId || authorId !== listenerId) {
+      logPlayingCommand('ignored', { ...commandContext, reason: 'self_auth_mismatch' }, 'warn');
       console.log(`[playing-command] ignored: rotation command must be sent by its own connected account author=${authorId || 'unknown'} listener=${listenerId || 'unknown'}`);
       return false;
     }
     const matches = [...clients.entries()].filter(([, entry]) => String(entry?.client?.user?.id || '') === authorId);
     if (matches.length !== 1) {
+      logPlayingCommand('ignored', { ...commandContext, reason: 'connected_account_not_unique', matches: matches.length }, 'warn');
       console.log(`[playing-command] ignored: unable to resolve unique connected account for self-command author=${authorId} matches=${matches.length}`);
       return false;
     }
@@ -2008,6 +2091,7 @@ async function handlePlayingDiscordCommand(client, message) {
       .filter(Boolean);
     // Global Playing commands and timed room overrides require an explicit owner allow-list.
     if (!authorId || !owners.includes(authorId)) {
+      logPlayingCommand('ignored', { ...commandContext, reason: 'owner_not_allowlisted', configuredOwnerCount: owners.length }, 'warn');
       const mismatchKey = `${authorId || 'unknown'}:${command}`;
       const lastLoggedAt = ownerMismatchLogs.get(mismatchKey) || 0;
       if (Date.now() - lastLoggedAt >= 60_000) {
@@ -2018,33 +2102,74 @@ async function handlePlayingDiscordCommand(client, message) {
       return false;
     }
   }
-  const messageKey = String(message.id || '');
-  if (messageKey && handledPlayingCommands.has(messageKey)) return false;
+  if (messageKey && handledPlayingCommands.has(messageKey)) {
+    logPlayingCommand('ignored', { ...commandContext, account: rotationAccount, reason: 'duplicate_message' }, 'warn');
+    return false;
+  }
   if (messageKey) {
     handledPlayingCommands.add(messageKey);
     if (handledPlayingCommands.size > 1000) handledPlayingCommands.delete(handledPlayingCommands.values().next().value);
   }
   // Acknowledge before waiting behind another command or UI automation start.
   const processingReaction = await reactToPlayingCommand(message, '⏳', command, messageKey);
-  const releaseCommandLock = isTimedRoomCommand
-    ? await acquireAutomationCommandLocks([...clients.keys(), rotationAccount, TIMED_ROOM_LIFECYCLE_LOCK])
-    : isSelfAutomationCommand ? await acquireAutomationCommandLock(rotationAccount) : () => {};
+  if (isTimedRoomCommand && startupRestorePromise) {
+    const restoreWaitStartedAt = Date.now();
+    try {
+      await startupRestorePromise;
+      commandContext.targetAccountIds = [...new Set([...clients.values()]
+        .map((entry) => String(entry?.client?.user?.id || ''))
+        .filter(Boolean))];
+    } catch (error) {
+      const reason = `تعذرت استعادة الحسابات عند بدء التشغيل: ${redact(error?.message || error)}`;
+      logPlayingCommand('time_startup_restore_failed', { ...commandContext, error: reason }, 'error');
+      if (processingReaction && typeof processingReaction === 'object' && processingReaction.users?.remove) {
+        try { await processingReaction.users.remove(client.user); }
+        catch (removeError) { logPlayingCommand('processing_reaction_remove_failed', { ...commandContext, error: redact(removeError?.message || removeError).slice(0, 500) }, 'warn'); }
+      }
+      const failedReaction = await reactToPlayingCommand(message, '❌', command, messageKey);
+      logPlayingCommand('execution_finished', {
+        ...commandContext, accepted: false, finalReactionAdded: !!failedReaction,
+        reason, durationMs: Date.now() - restoreWaitStartedAt,
+      }, 'error');
+      return true;
+    }
+  }
+  let releaseCommandLock = () => {};
   try {
+    releaseCommandLock = isTimedRoomCommand
+      ? await acquireAutomationCommandLocks([...clients.keys(), rotationAccount, TIMED_ROOM_LIFECYCLE_LOCK])
+      : isSelfAutomationCommand ? await acquireAutomationCommandLock(rotationAccount) : () => {};
+  } catch (error) {
+    logPlayingCommand('lock_failed', { ...commandContext, account: rotationAccount, error: redact(error?.message || error).slice(0, 500) }, 'error');
+    await reactToPlayingCommand(message, '❌', command, messageKey);
+    return true;
+  }
+  try {
+  const executionStartedAt = Date.now();
+  logPlayingCommand('execution_started', { ...commandContext, account: rotationAccount, processingReactionAdded: !!processingReaction });
   console.log(`[playing-command] accepted command=${command} author=${authorId} listener=${String(client?.user?.id || 'unknown')} sessions=${playingSessions.size}`);
   let accepted = true;
+  let resultReason = 'completed';
   try {
     if (isTimedRoomCommand) {
       const parsed = parseTimedRoomCommand(command);
       const result = await startTimedRoomOverride(client, message, parsed);
       accepted = result.ok;
-      if (!result.ok) console.log(`[time-command] rejected account=${rotationAccount} error=${result.error}`);
+      if (!result.ok) {
+        resultReason = result.error || 'timed_room_rejected';
+        console.log(`[time-command] rejected account=${rotationAccount} error=${result.error}`);
+      }
     } else if ((isRotationCommand || isRotationSetupCommand) && timedRoomAccountLocked(rotationAccount)) {
       accepted = false;
+      resultReason = 'timed_room_override_active';
       console.log(`[playing-command] rejected command=${command} account=${rotationAccount}; timed room override is active`);
     } else if (isRotationSetupCommand) {
       const result = await startDiscordAccountRotation(client, message, rotationAccount, command.replace(/^rot\s*/, ''));
       accepted = result.ok;
-      if (!result.ok) console.log(`[playing-command] rot rejected account=${rotationAccount} error=${result.error}`);
+      if (!result.ok) {
+        resultReason = result.error || 'rotation_setup_rejected';
+        console.log(`[playing-command] rot rejected account=${rotationAccount} error=${result.error}`);
+      }
     } else if (isRotationCommand) {
       const rotationTasks = rotationTasksForAccount(rotationAccount);
       const cycleTasks = [...stateCycles.values()].filter((task) => task.active !== false && (task.accounts || []).includes(rotationAccount));
@@ -2052,6 +2177,7 @@ async function handlePlayingDiscordCommand(client, message) {
       if (command === 'off') {
         const pauseResults = automationTasks.map((task) => setRotationAccountPaused(task, rotationAccount, true));
         accepted = pauseResults.every((result) => result.ok);
+        if (!accepted) resultReason = 'one_or_more_automation_tasks_failed_to_pause';
         if (accepted) {
           const guildIds = new Set(automationTasks.map((task) => String(task.guildId || '')).filter(Boolean));
           for (const session of voiceSessions.values()) {
@@ -2082,6 +2208,7 @@ async function handlePlayingDiscordCommand(client, message) {
           }
           persistAutomationTasks();
           accepted = leaveResults.every(({ result }) => result.ok);
+          if (!accepted) resultReason = 'one_or_more_voice_leaves_failed';
           const deferred = leaveResults.filter(({ result }) => result.ok && result.deferred);
           const failed = leaveResults.filter(({ result }) => !result.ok);
           if (deferred.length) console.log(`[playing-command] off accepted with queued gateway leave account=${rotationAccount} guilds=${deferred.map(({ guildId }) => guildId).join(',')}`);
@@ -2090,15 +2217,18 @@ async function handlePlayingDiscordCommand(client, message) {
         }
       } else if (!automationTasks.length) {
         accepted = false;
+        resultReason = 'no_active_automation_tasks';
         console.log(`[playing-command] on rejected account=${rotationAccount}; no active automation tasks to resume`);
       } else if (automationTasks.every((task) => !rotationAccountPaused(task, rotationAccount))) {
         accepted = true;
         console.log(`[playing-command] on already active account=${rotationAccount} rotations=${rotationTasks.length} stateCycles=${cycleTasks.length}`);
       } else if (rotationTasks.length > 1) {
         accepted = false;
+        resultReason = 'ambiguous_multiple_rotations';
         console.log(`[playing-command] on rejected account=${rotationAccount} ambiguous rotations=${rotationTasks.length} stateCycles=${cycleTasks.length}`);
       } else if (rotationTasks.length === 1 && cycleTasks.some((task) => String(task.guildId || '') !== String(rotationTasks[0].guildId || ''))) {
         accepted = false;
+        resultReason = 'automation_guild_mismatch';
         console.log(`[playing-command] on rejected account=${rotationAccount} automation guilds do not match`);
       } else if (!rotationTasks.length) {
         const cycleGuildIds = [...new Set(cycleTasks.map((task) => String(task.guildId || '')).filter(Boolean))];
@@ -2108,6 +2238,7 @@ async function handlePlayingDiscordCommand(client, message) {
         const targetKeys = [...new Set(resumeTargets.map((target) => `${target.guildId}:${target.channelId}`))];
         if (cycleGuildIds.length !== 1 || targetKeys.length > 1) {
           accepted = false;
+          resultReason = 'ambiguous_state_cycle_resume_target';
           console.log(`[playing-command] on rejected account=${rotationAccount} ambiguous state-cycle resume guilds=${cycleGuildIds.length} targets=${targetKeys.length}`);
         } else {
           const guildId = cycleGuildIds[0];
@@ -2115,6 +2246,7 @@ async function handlePlayingDiscordCommand(client, message) {
           const target = resumeTargets[0] || (current?.channelId ? { guildId, channelId: current.channelId, voiceState: current } : null);
           if (!target?.channelId) {
             accepted = false;
+            resultReason = 'no_saved_voice_room_for_resume';
             console.log(`[playing-command] on rejected account=${rotationAccount} no voice room saved for state-cycle resume`);
           } else {
             const moved = await moveAccount(rotationAccount, guildId, target.channelId, {
@@ -2122,6 +2254,7 @@ async function handlePlayingDiscordCommand(client, message) {
               operationType: 'cycle',
             });
             accepted = moved.ok;
+            if (!accepted) resultReason = moved.error || 'voice_move_failed';
             if (accepted) {
               for (const task of cycleTasks) {
                 if (stateCycles.get(task.id) === task) {
@@ -2147,6 +2280,7 @@ async function handlePlayingDiscordCommand(client, message) {
         const rotationStillCurrent = !rotationTask || rotations.get(rotationTask.id) === rotationTask;
         const rotationRemainsResumed = !rotationTask || !rotationAccountPaused(rotationTask, rotationAccount);
         accepted = rotationStillCurrent && rotationRemainsResumed && result.ok && (!result.move || result.move.ok === true);
+        if (!accepted) resultReason = result.error || result.move?.error || 'rotation_resume_failed';
         if (!accepted) console.warn(`[playing-command] on resume failed account=${rotationAccount} error=${result.error || result.move?.error || 'rotation is no longer active or remains paused'}`);
         if (!accepted && wasRotationPaused && rotationStillCurrent && !rotationAccountPaused(rotationTask, rotationAccount)) {
           // Do not leave the room task half-resumed when its immediate move fails.
@@ -2166,13 +2300,27 @@ async function handlePlayingDiscordCommand(client, message) {
     else stopAllPlayingSessions();
   } catch (error) {
     accepted = false;
+    resultReason = redact(error?.message || error).slice(0, 500) || 'execution_exception';
+    logPlayingCommand('execution_error', { ...commandContext, account: rotationAccount, error: resultReason }, 'error');
     console.warn(`[playing-command] execution failed command=${command} account=${rotationAccount || 'n/a'}:`, redact(error?.message || error));
   }
   if (processingReaction && typeof processingReaction === 'object' && processingReaction.users?.remove) {
     try { await processingReaction.users.remove(client.user); }
-    catch (error) { console.warn(`[playing-command] unable to remove processing reaction command=${command}:`, redact(error?.message || error)); }
+    catch (error) {
+      logPlayingCommand('processing_reaction_remove_failed', {
+        ...commandContext, account: rotationAccount,
+        error: redact(error?.message || error).slice(0, 500),
+      }, 'warn');
+      console.warn(`[playing-command] unable to remove processing reaction command=${command}:`, redact(error?.message || error));
+    }
   }
-  await reactToPlayingCommand(message, accepted ? '✅' : '❌', command, messageKey);
+  const finalReaction = await reactToPlayingCommand(message, accepted ? '✅' : '❌', command, messageKey);
+  logPlayingCommand('execution_finished', {
+    ...commandContext, account: rotationAccount, accepted,
+    finalReactionAdded: !!finalReaction,
+    reason: accepted ? 'completed' : resultReason,
+    durationMs: Date.now() - executionStartedAt,
+  }, accepted ? 'info' : 'warn');
   return true;
   } finally {
     releaseCommandLock();
@@ -4924,7 +5072,18 @@ async function connectOne(token, name) {
   if (!client.__voiceStudioHandlersInstalled) {
     client.__voiceStudioHandlersInstalled = true;
     client.on?.('messageCreate', (message) => {
-      Promise.resolve(handlePlayingDiscordCommand(client, message)).catch((error) => console.warn('[playing-command] failed:', redact(error?.message || error)));
+      Promise.resolve(handlePlayingDiscordCommand(client, message)).catch((error) => {
+        const command = playingCommandText(message);
+        if (/^(?:on|off|start|stop|time(?:\s|$)|rot(?:\s|$))/.test(command)) {
+          logPlayingCommand('handler_exception', {
+            command, messageId: String(message?.id || '') || null,
+            authorId: String(message?.author?.id || '') || null,
+            listenerId: String(client?.user?.id || '') || null,
+            error: redact(error?.message || error).slice(0, 500),
+          }, 'error');
+        }
+        console.warn('[playing-command] failed:', redact(error?.message || error));
+      });
     });
   }
   emitLive('account.connected', { account: accountHealth(finalName, entry), client: buildClientSnapshots().find((item) => item.name === finalName) || null });
@@ -6159,7 +6318,7 @@ async function restoreStartupState() {
 }
 app.get('/{*splat}', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 if (require.main === module) {
-  app.listen(PORT, '0.0.0.0', () => { console.log(`Voice Studio listening on http://localhost:${PORT}`); console.log(`[storage] dataDir=${DATA_DIR}; accountFile=${resolveDataFile('accounts.enc')}; activeTokensFile=${ACTIVE_TOKENS_FILE}; failedTokensFile=${FAILED_TOKENS_FILE}`); persistAccountSnapshots(); setInterval(() => { try { reconcileVoiceSessions(); } catch (error) { console.warn('[voice] session reconciliation failed:', error.message); } }, VOICE_RECONCILE_INTERVAL_MS).unref?.(); startVoiceWatchdog(); restoreStartupState().catch((error) => console.warn('[restore] restore failed:', error.message)); });
+  app.listen(PORT, '0.0.0.0', () => { console.log(`Voice Studio listening on http://localhost:${PORT}`); console.log(`[storage] dataDir=${DATA_DIR}; accountFile=${resolveDataFile('accounts.enc')}; activeTokensFile=${ACTIVE_TOKENS_FILE}; failedTokensFile=${FAILED_TOKENS_FILE}`); persistAccountSnapshots(); setInterval(() => { try { reconcileVoiceSessions(); } catch (error) { console.warn('[voice] session reconciliation failed:', error.message); } }, VOICE_RECONCILE_INTERVAL_MS).unref?.(); startVoiceWatchdog(); startupRestorePromise = restoreStartupState(); startupRestorePromise.catch((error) => console.warn('[restore] restore failed:', redact(error?.message || error))); });
   const persistBeforeExit = () => { try { persistConnectedAccounts(); persistAccountSnapshots(); persistSessions(); persistAutomationTasks(); persistPlayingSessions(); } catch (error) { console.warn('[storage] final persistence failed:', error.message); } };
   process.once('SIGTERM', () => { persistBeforeExit(); process.exit(0); });
   process.once('SIGINT', () => { persistBeforeExit(); process.exit(0); });
@@ -6178,3 +6337,4 @@ Object.assign(module.exports, { moveRotationAccount, validateRotationTargetsForA
 Object.assign(module.exports, { parseTimedRoomCommand, startTimedRoomOverride, finishTimedRoomOverride });
 
 Object.assign(module.exports, { timedRoomConflict, restoreTimedRoomOverride, classifyTimedRoomDeparture });
+Object.assign(module.exports, { connectedTimedRoomAccounts });
