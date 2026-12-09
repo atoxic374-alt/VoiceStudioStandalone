@@ -2477,6 +2477,34 @@ function isCaptchaChallengeError(error) {
   const text = String(error?.error || error?.message || error || '').toLowerCase();
   return code.includes('CAPTCHA_SOLVER_NOT_IMPLEMENTED') || /captcha|human verification required/.test(text);
 }
+function normalizeDiscordTokenInput(value) {
+  let token = String(value ?? '').trim();
+  if (token.length >= 2 && ['"', "'", '`'].includes(token[0]) && token.at(-1) === token[0]) {
+    token = token.slice(1, -1).trim();
+  }
+  return token;
+}
+function formatDiscordConnectionError(error) {
+  if (isInvalidCredentialError(error)) {
+    return 'رفض Discord بيانات الاعتماد؛ قد تكون غير صحيحة أو أُبطلت. تحقق من نسخ القيمة كاملة دون علامات اقتباس أو مسافات زائدة، ولا تشاركها.';
+  }
+  if (isCaptchaChallengeError(error)) {
+    return 'يتطلب Discord تحققًا إضافيًا لهذا الحساب. أكمل التحقق من تطبيق أو موقع Discord الرسمي ثم أعد المحاولة إذا كان ذلك مسموحًا.';
+  }
+  const status = Number(error?.status || error?.statusCode || error?.httpStatus || error?.response?.status || 0);
+  const code = Number(error?.code || 0);
+  const text = String(error?.error || error?.message || error || '').toLowerCase();
+  if (status === 429 || code === 429 || /rate.?limit|too many requests/.test(text)) {
+    const retryAfterMs = Number(error?.retryAfterMs || 0);
+    const waitHint = retryAfterMs > 0 ? ` انتظر نحو ${Math.ceil(retryAfterMs / 1000)} ثانية.` : ' انتظر قليلًا.';
+    return `Discord يحدّ من محاولات التحقق حاليًا.${waitHint} لم يُحذف التوكن.`;
+  }
+  if (/timeout|timed out|aborted|fetch failed|econnreset|enotfound|network/.test(text)) {
+    return 'تعذر الوصول إلى Discord بسبب مهلة أو مشكلة اتصال مؤقتة. لم يُحذف التوكن؛ تحقق من الاتصال ثم أعد المحاولة.';
+  }
+  const detail = redact(error?.message || String(error || 'Unknown connection error')).slice(0, 400);
+  return `تعذر إكمال الاتصال بـ Discord: ${detail}`;
+}
 async function withResultRetry(worker, maxRetries = 2) {
   let last = null;
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
@@ -4236,30 +4264,33 @@ function markTokenChanged(name, token, error) {
   return true;
 }
 async function connectOneWithRetry(token, name) {
+  const normalizedToken = normalizeDiscordTokenInput(token);
+  if (!normalizedToken) throw new Error('أدخل بيانات اعتماد Discord للمتابعة.');
+  if (/[\r\n\t]/.test(normalizedToken)) throw new Error('أزل فواصل الأسطر أو علامات الاقتباس الزائدة وأدخل بيانات اعتماد واحدة فقط.');
   let lastError;
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    try { return await connectOne(token, name); }
+    try { return await connectOne(normalizedToken, name); }
     catch (error) {
       lastError = error;
       // A temporary gateway/network/rate-limit failure is not evidence that
       // Discord rotated or revoked the token. Do not label or destroy the
       // account for that case; the caller can retry it later.
-      if (isInvalidCredentialError(error) || isCaptchaChallengeError(error)) break;
+      if (isInvalidCredentialError(error) || isCaptchaChallengeError(error) || isRateLimitFailure(error)) break;
       if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 500));
     }
   }
   const finalName = String(name || '').trim().slice(0, 48) || `account-${clients.size + 1}`;
   if (isInvalidCredentialError(lastError)) {
-    markTokenChanged(finalName, String(token || '').trim(), lastError);
-    throw new Error('Invalid Discord token: Discord rejected the token or it was revoked');
+    markTokenChanged(finalName, normalizedToken, lastError);
+    throw new Error(formatDiscordConnectionError(lastError));
   }
   if (isCaptchaChallengeError(lastError)) {
-    const verificationError = new Error('Discord requires CAPTCHA or additional verification for this account. VoiceStudio cannot solve or bypass this check. Complete any verification in the official Discord app or website, then retry manually if Discord allows it.');
-    recordFailedAccount(finalName, String(token || '').trim(), verificationError, 'verification-required');
+    const verificationError = new Error(formatDiscordConnectionError(lastError));
+    recordFailedAccount(finalName, normalizedToken, verificationError, 'verification-required');
     throw verificationError;
   }
-  recordFailedAccount(finalName, String(token || '').trim(), lastError, 'connection-failed');
-  throw new Error(`Temporary Discord connection failure after retry: ${lastError?.message || 'Gateway unavailable'}`);
+  recordFailedAccount(finalName, normalizedToken, lastError, isRateLimitFailure(lastError) ? 'rate-limited' : 'connection-failed');
+  throw new Error(formatDiscordConnectionError(lastError));
 }
 function rotationControlledAccounts(guildId) {
   const controlled = new Set();
@@ -5033,6 +5064,8 @@ async function connectOne(token, name) {
         ? 'Invalid Discord token: Discord rejected the token or it was revoked'
         : `Discord token preflight failed (HTTP ${response.status})`);
       error.status = response.status;
+      const retryAfterSeconds = Number(response.headers?.get?.('retry-after') || 0);
+      if (response.status === 429 && retryAfterSeconds > 0) error.retryAfterMs = retryAfterSeconds * 1000;
       if (response.status === 401) error.code = 40001;
       throw error;
     }
@@ -6356,3 +6389,4 @@ Object.assign(module.exports, { timedRoomConflict, restoreTimedRoomOverride, cla
 Object.assign(module.exports, { connectedTimedRoomAccounts });
 Object.assign(module.exports, { isInvalidCredentialError, isInvalidCredentialClose });
 Object.assign(module.exports, { markTokenChanged });
+Object.assign(module.exports, { normalizeDiscordTokenInput, formatDiscordConnectionError });

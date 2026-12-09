@@ -2626,3 +2626,18 @@ test('confirmed invalid-token cleanup removes the live account and emits an imme
     }
   }
 });
+
+test('Discord credential errors are normalized and show actionable safe messages', () => {
+  const { normalizeDiscordTokenInput, formatDiscordConnectionError } = require('../server');
+  assert.equal(normalizeDiscordTokenInput('  "credential-value"  '), 'credential-value');
+  assert.equal(normalizeDiscordTokenInput("'credential-value'"), 'credential-value');
+  assert.equal(normalizeDiscordTokenInput(''), '');
+
+  const invalid = formatDiscordConnectionError({ status: 401 });
+  assert.match(invalid, /Discord/);
+  assert.match(invalid, /غير صحيحة|أُبطلت/);
+  assert.doesNotMatch(invalid, /\[redacted\]/, 'the sanitizer must not redact ordinary wording');
+  assert.match(formatDiscordConnectionError({ status: 429 }), /يحدّ من محاولات/);
+  assert.match(formatDiscordConnectionError(new Error('fetch failed: ETIMEDOUT')), /مشكلة اتصال مؤقتة/);
+  assert.match(formatDiscordConnectionError(new Error('CAPTCHA required')), /تحققًا إضافيًا/);
+});
