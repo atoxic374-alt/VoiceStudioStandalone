@@ -4,7 +4,9 @@ const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { sendVoiceOp, sendVoiceOpConfirmed, voiceFailureHints, installVoiceEventFilter, rotations, stateCycles, stateCycleStateForAccount, nextStateIndex, recordSuccessfulCycleState, isAccountManagedByActiveStateCycle, expectedMediaStateIsPresent, registerAccountStreamer, mediaStreamers, rotationControlledAccounts, taskConflict, beginAccountOperation, operationIsCurrent, endAccountOperation, clients, sendPlayingPhrase, playingSessions, stopPlayingSession, schedulePlaying, startAllPlayingSessions, stopAllPlayingSessions, handlePlayingDiscordCommand, randomRotationTargets, playPrimaryMediaAndWait, taskHasAccountElsewhere, operationKey, addPlayingAccounts, voiceConnectionChannelId, compactPrimaryVoiceClosingListeners, primaryMediaRetryError, recordPrimaryMediaFailure, primaryMediaFailures, clearPrimaryMediaFailure, cleanAccountRecords, buildAccountSnapshot, safeErrorSummary, guardVoiceWebSocketTeardown, normalizeExclusiveVoiceState, voiceRecoveryState, retryableError, isCaptchaChallengeError, isHardMediaFailure, isRateLimitFailure, discordRetryAfterMs, retryDelayWithJitter, retryMediaTransportImmediately, resetFailedCameraState, primaryMediaTransportIsActive, mediaWatchdogReadiness, mediaTransportReadyForTarget, syntheticStreams, waitForPrimaryVideoReady, waitForWebRtcReady, waitForMediaReadiness, withTimeout, cleanupTimedOutPrimaryVoice, clearVoiceFlags, cleanupPrimaryStreamAttempt, isRecoverableDiscordInteractionError, parseRotationChannelIds, removeAccountFromAutomationTasks } = require('../server');
+const http = require('node:http');
+process.env.VOICE_STUDIO_DISABLE_AUTH = 'true';
+const { app, sendVoiceOp, sendVoiceOpConfirmed, voiceFailureHints, installVoiceEventFilter, rotations, stateCycles, stateCycleStateForAccount, nextStateIndex, recordSuccessfulCycleState, isAccountManagedByActiveStateCycle, expectedMediaStateIsPresent, registerAccountStreamer, mediaStreamers, rotationControlledAccounts, taskConflict, beginAccountOperation, operationIsCurrent, endAccountOperation, clients, sendPlayingPhrase, playingSessions, stopPlayingSession, schedulePlaying, startAllPlayingSessions, stopAllPlayingSessions, handlePlayingDiscordCommand, randomRotationTargets, playPrimaryMediaAndWait, taskHasAccountElsewhere, operationKey, addPlayingAccounts, voiceConnectionChannelId, compactPrimaryVoiceClosingListeners, primaryMediaRetryError, recordPrimaryMediaFailure, primaryMediaFailures, clearPrimaryMediaFailure, cleanAccountRecords, buildAccountSnapshot, safeErrorSummary, guardVoiceWebSocketTeardown, normalizeExclusiveVoiceState, voiceRecoveryState, retryableError, isCaptchaChallengeError, isHardMediaFailure, isRateLimitFailure, discordRetryAfterMs, retryDelayWithJitter, retryMediaTransportImmediately, resetFailedCameraState, primaryMediaTransportIsActive, mediaWatchdogReadiness, mediaTransportReadyForTarget, syntheticStreams, waitForPrimaryVideoReady, waitForWebRtcReady, waitForMediaReadiness, withTimeout, cleanupTimedOutPrimaryVoice, clearVoiceFlags, cleanupPrimaryStreamAttempt, isRecoverableDiscordInteractionError, parseRotationChannelIds, removeAccountFromAutomationTasks } = require('../server');
 const { dueRotationAccounts, scheduleRotationTask, setRotationAccountPaused, rotationAccountPaused } = require('../server');
 const { failureResultFromError } = require('../server');
 const VoiceWebSocket = require('@lng2004/discord.js-selfbot-v13/src/client/voice/networking/VoiceWebSocket');
@@ -2526,5 +2528,101 @@ test('timed room lock rejects conflicting voice changes and remains held through
     task.active = false;
     rotations.delete(task.id);
     await finishTimedRoomOverride('test-cleanup').catch(() => {});
+  }
+});
+
+test('disconnect command requires the connected account itself and preserves it if destroy fails', async () => {
+  const previousPrefix = process.env.DISCORD_COMMAND_PREFIX;
+  const account = `self-disconnect-regression-${Date.now()}`;
+  let destroyCalls = 0;
+  const client = {
+    user: { id: `${account}-user` },
+    destroy: async () => { destroyCalls += 1; throw new Error('simulated gateway close failure'); },
+  };
+  const reactions = [];
+  clients.set(account, { client });
+  process.env.DISCORD_COMMAND_PREFIX = '';
+  const message = (id, authorId) => ({
+    id, content: 'disconnect', author: { id: authorId }, channel: {},
+    react: async (emoji) => { reactions.push(emoji); },
+  });
+  try {
+    assert.equal(await handlePlayingDiscordCommand(client, message(`${account}-other`, 'different-user')), false);
+    assert.equal(clients.has(account), true, 'a different account must not disconnect this account');
+    assert.deepEqual(reactions, [], 'unauthorized attempts should not receive command reactions');
+
+    assert.equal(await handlePlayingDiscordCommand(client, message(`${account}-self`, client.user.id)), true);
+    assert.equal(destroyCalls, 1);
+    assert.equal(clients.get(account)?.client, client, 'failed destroy must not remove the live client from memory');
+    assert.deepEqual(reactions, ['⏳', '✅', '❌']);
+  } finally {
+    clients.delete(account);
+    if (previousPrefix === undefined) delete process.env.DISCORD_COMMAND_PREFIX;
+    else process.env.DISCORD_COMMAND_PREFIX = previousPrefix;
+  }
+});
+
+test('web disconnect endpoints always reject account removal with HTTP 403', async () => {
+  const server = http.createServer(app);
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  try {
+    const { port } = server.address();
+    for (const route of ['/api/discord/disconnect', '/api/discord/disconnect-bulk', '/api/discord/disconnect-all']) {
+      const response = await fetch(`http://127.0.0.1:${port}${route}`, { method: 'POST' });
+      assert.equal(response.status, 403, `${route} must be forbidden`);
+    }
+  } finally {
+    await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
+test('token cleanup classification requires an explicit invalid-credential signal, not Gateway status 5 alone', () => {
+  const { isInvalidCredentialError, isInvalidCredentialClose } = require('../server');
+  assert.equal(isInvalidCredentialError({ status: 401 }), true);
+  assert.equal(isInvalidCredentialError({ code: 4004 }), true);
+  assert.equal(isInvalidCredentialError(new Error('TOKEN_INVALID')), true);
+  assert.equal(isInvalidCredentialError({ status: 5 }), false, 'status 5 is a generic disconnected state');
+  assert.equal(isInvalidCredentialClose({ code: 4004 }), true);
+  assert.equal(isInvalidCredentialClose({ code: 1006 }), false);
+  assert.equal(isInvalidCredentialClose({ status: 5 }), false);
+});
+
+test('confirmed invalid-token cleanup removes the live account and emits an immediate removal event', () => {
+  const { liveEvents, markTokenChanged } = require('../server');
+  const dataDir = path.resolve(process.env.DATA_DIR || path.join(__dirname, '..', 'data'));
+  const persistedNames = ['accounts.enc', 'accounts.json', 'active-tokens.json', 'failed-tokens.json', 'voice-sessions.json', 'automation-tasks.json', 'playing-sessions.json'];
+  const backups = new Map(persistedNames.map((file) => {
+    const fullPath = path.join(dataDir, file);
+    try { return [file, { contents: fs.readFileSync(fullPath), mode: fs.statSync(fullPath).mode & 0o777 }]; }
+    catch { return [file, null]; }
+  }));
+  const account = `invalid-token-purge-${Date.now()}`;
+  const token = `purge-token-${account}`;
+  const previous = clients.get(account);
+  const events = [];
+  const observe = (event) => { if (event.type === 'account.removed' && event.name === account) events.push(event); };
+  liveEvents.on('event', observe);
+  clients.set(account, { token, client: { user: { id: `${account}-id` }, destroy() {} } });
+  try {
+    assert.equal(markTokenChanged(account, token, Object.assign(new Error('TOKEN_INVALID'), { code: 4004 })), true);
+    assert.equal(clients.has(account), false, 'the rejected client must be removed from runtime state');
+    assert.equal(events.length, 1, 'the dashboard must be told to remove the stale account immediately');
+    assert.equal(events[0].reason, 'invalid-token');
+    for (const file of persistedNames) {
+      const fullPath = path.join(dataDir, file);
+      if (fs.existsSync(fullPath)) assert.equal(fs.readFileSync(fullPath, 'utf8').includes(account), false, `${file} must not retain the rejected account`);
+    }
+  } finally {
+    liveEvents.off('event', observe);
+    clients.delete(account);
+    if (previous !== undefined) clients.set(account, previous);
+    for (const [file, backup] of backups) {
+      const fullPath = path.join(dataDir, file);
+      if (!backup) fs.rmSync(fullPath, { force: true });
+      else { fs.writeFileSync(fullPath, backup.contents); fs.chmodSync(fullPath, backup.mode); }
+    }
   }
 });

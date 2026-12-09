@@ -2035,9 +2035,10 @@ async function handlePlayingDiscordCommand(client, message) {
   const command = playingCommandText(message);
   const isRotationCommand = command === 'on' || command === 'off';
   const isRotationSetupCommand = /^rot(?:\s|$)/.test(command);
+  const isSelfDisconnectCommand = command === 'disconnect';
   const isTimedRoomCommand = /^time(?:\s|$)/.test(command);
   const isPlayingCommand = command === 'start' || command === 'stop';
-  const isSelfAutomationCommand = isRotationCommand || isRotationSetupCommand;
+  const isSelfAutomationCommand = isRotationCommand || isRotationSetupCommand || isSelfDisconnectCommand;
   const isOwnerCommand = isPlayingCommand || isTimedRoomCommand;
   const isCommandCandidate = isOwnerCommand || isSelfAutomationCommand;
   if (!isCommandCandidate) return false;
@@ -2150,6 +2151,7 @@ async function handlePlayingDiscordCommand(client, message) {
   console.log(`[playing-command] accepted command=${command} author=${authorId} listener=${String(client?.user?.id || 'unknown')} sessions=${playingSessions.size}`);
   let accepted = true;
   let resultReason = 'completed';
+  let selfDisconnectRequested = false;
   try {
     if (isTimedRoomCommand) {
       const parsed = parseTimedRoomCommand(command);
@@ -2159,6 +2161,8 @@ async function handlePlayingDiscordCommand(client, message) {
         resultReason = result.error || 'timed_room_rejected';
         console.log(`[time-command] rejected account=${rotationAccount} error=${result.error}`);
       }
+    } else if (isSelfDisconnectCommand) {
+      selfDisconnectRequested = true;
     } else if ((isRotationCommand || isRotationSetupCommand) && timedRoomAccountLocked(rotationAccount)) {
       accepted = false;
       resultReason = 'timed_room_override_active';
@@ -2314,7 +2318,21 @@ async function handlePlayingDiscordCommand(client, message) {
       console.warn(`[playing-command] unable to remove processing reaction command=${command}:`, redact(error?.message || error));
     }
   }
-  const finalReaction = await reactToPlayingCommand(message, accepted ? '✅' : '❌', command, messageKey);
+  let finalReaction = await reactToPlayingCommand(message, accepted ? '✅' : '❌', command, messageKey);
+  if (selfDisconnectRequested && accepted) {
+    let result;
+    try { result = await disconnectAccountFromSelfCommand(rotationAccount, authorId); }
+    catch (error) { result = { ok: false, error: redact(error?.message || error).slice(0, 500) }; }
+    accepted = !!result?.ok;
+    if (!accepted) {
+      resultReason = result?.error || 'self_disconnect_failed';
+      if (finalReaction && typeof finalReaction === 'object' && finalReaction.users?.remove) {
+        try { await finalReaction.users.remove(client.user); }
+        catch (error) { logPlayingCommand('final_reaction_remove_failed', { ...commandContext, error: redact(error?.message || error).slice(0, 500) }, 'warn'); }
+      }
+      finalReaction = await reactToPlayingCommand(message, '❌', command, messageKey);
+    }
+  }
   logPlayingCommand('execution_finished', {
     ...commandContext, account: rotationAccount, accepted,
     finalReactionAdded: !!finalReaction,
@@ -2449,7 +2467,10 @@ function isInvalidCredentialError(error) {
   const status = Number(error?.status || error?.statusCode || 0);
   const code = Number(error?.code || 0);
   const text = String(error?.error || error?.message || error || '').toLowerCase();
-  return status === 401 || code === 40001 || code === 4004 || /invalid token|improper token|token is invalid|incorrect login details/.test(text);
+  return status === 401 || code === 40001 || code === 4004 || /invalid token|token[_ -]invalid|improper token|token is invalid|incorrect login details/.test(text);
+}
+function isInvalidCredentialClose(event) {
+  return Number(event?.code ?? event?.closeCode ?? 0) === 4004;
 }
 function isCaptchaChallengeError(error) {
   const code = String(error?.code || '').toUpperCase();
@@ -4195,7 +4216,8 @@ function startVoiceWatchdog() {
 }
 function markTokenChanged(name, token, error) {
   const previous = clients.get(name);
-  if (previous?.token && previous.token !== token) return;
+  if (previous?.token && previous.token !== token) return false;
+  if (!previous && !savedAccountRecords.has(name) && !failedAccountRecords.has(name)) return false;
   stopTasksForAccount(name);
   detachTimedRoomAccount(name);
   playingSessions.delete(name);
@@ -4203,14 +4225,15 @@ function markTokenChanged(name, token, error) {
   stopSyntheticStream(name, { leaveVoice: true });
   removeSessionsForAccount(name);
   try { previous?.client?.destroy?.(); } catch {}
-  // Remove the live client, but retain the encrypted record so an account is
-  // never silently lost. The owner can explicitly remove it through the
-  // disconnect action after replacing or deleting the credential.
   clearConnectedAccountCache(name);
   clients.delete(name);
-  recordFailedAccount(name, token, error, 'invalid-token');
+  // Discord has definitively rejected this credential: purge it from memory,
+  // saved-account records, and persisted account files instead of leaving a
+  // stale token/error entry that looks connected in the dashboard.
+  forgetPersistedAccount(name);
   persistConnectedAccounts();
   emitLive('account.removed', { name, reason: 'invalid-token', error: error?.message || String(error || 'Login failed') });
+  return true;
 }
 async function connectOneWithRetry(token, name) {
   let lastError;
@@ -5032,11 +5055,8 @@ async function connectOne(token, name) {
   }
   const duplicateName = [...clients.keys()].find((accountName) => accountName.toLowerCase() === finalName.toLowerCase());
   if (duplicateName) {
-    stopTasksForAccount(duplicateName);
-    stopSyntheticStream(duplicateName, { leaveVoice: true });
-    try { await clients.get(duplicateName)?.client?.destroy?.(); } catch {}
-    clearConnectedAccountCache(duplicateName);
-    clients.delete(duplicateName);
+    try { await client.destroy(); } catch {}
+    throw new Error(`An account named ${duplicateName} is already connected; disconnect it with the Discord self-command before reconnecting`);
   }
   const entry = { client, token: normalizedToken, savedAt: Date.now(), connectedAt: Date.now(), lastSeenAt: Date.now(), lastError: null };
   invalidateVoiceGuildCatalog(finalName);
@@ -5066,7 +5086,16 @@ async function connectOne(token, name) {
   };
   client.on?.('shardReady', onGatewayReady);
   client.on?.('shardResume', onGatewayReady);
-  for (const event of ['shardReconnecting', 'shardDisconnect', 'shardError']) client.on?.(event, reportGatewayHealth);
+  const onShardDisconnect = (event) => {
+    if (isInvalidCredentialClose(event)) {
+      const error = Object.assign(new Error('Discord closed the Gateway because the account token is invalid'), { code: 4004 });
+      markTokenChanged(finalName, normalizedToken, error);
+      return;
+    }
+    reportGatewayHealth();
+  };
+  client.on?.('shardDisconnect', onShardDisconnect);
+  for (const event of ['shardReconnecting', 'shardError']) client.on?.(event, reportGatewayHealth);
   watchGuildCatalogEvents(finalName, entry);
   queueMicrotask(() => syncInitialGatewayVoiceState(finalName, entry));
   if (!client.__voiceStudioHandlersInstalled) {
@@ -5074,7 +5103,7 @@ async function connectOne(token, name) {
     client.on?.('messageCreate', (message) => {
       Promise.resolve(handlePlayingDiscordCommand(client, message)).catch((error) => {
         const command = playingCommandText(message);
-        if (/^(?:on|off|start|stop|time(?:\s|$)|rot(?:\s|$))/.test(command)) {
+        if (/^(?:on|off|start|stop|disconnect|time(?:\s|$)|rot(?:\s|$))/.test(command)) {
           logPlayingCommand('handler_exception', {
             command, messageId: String(message?.id || '') || null,
             authorId: String(message?.author?.id || '') || null,
@@ -5538,64 +5567,51 @@ app.post('/api/discord/connect-bulk', async (req, res) => {
     return ok(res, { results, summary: summary(results), accountLimit: limit, suggestedLimit: limit + 10, limitReached, ...(limitReached ? { limitMessage: accountLimitMessage() } : {}) });
   } finally { releaseAccountConnectSlots(reservation.reserved); release(); }
 });
-app.post('/api/discord/disconnect', async (req, res) => {
-  const name = String(req.body?.name || [...clients.keys()][0] || '');
-  const entry = clients.get(name);
-  if (!entry) return ok(res);
-  const release = await acquireAutomationCommandLock(name);
+async function disconnectAccountFromSelfCommand(name, requesterId) {
+  const accountName = String(name || '');
+  const entry = clients.get(accountName);
+  const accountId = String(entry?.client?.user?.id || '');
+  const matchingAccounts = [...clients.entries()].filter(([, candidate]) => String(candidate?.client?.user?.id || '') === String(requesterId || ''));
+  if (!entry?.client || !requesterId || accountId !== String(requesterId) || matchingAccounts.length !== 1) {
+    return { ok: false, error: 'disconnect is allowed only from the uniquely connected account itself' };
+  }
+  if (timedRoomAccountLocked(accountName)) {
+    const restored = await finishTimedRoomOverride('account-self-disconnect');
+    logPlayingCommand('self_disconnect_ended_timed_override', {
+      account: accountName, ok: !!restored?.ok, failures: restored?.failures?.length || 0,
+    }, restored?.ok ? 'info' : 'warn');
+  }
+  if (typeof entry.client.destroy !== 'function') {
+    return { ok: false, error: 'Could not close this account connection: destroy is unavailable' };
+  }
   try {
-  const timedConflict = timedRoomConflict([name], '');
-  if (timedConflict) return fail(res, new Error(timedConflict), 409);
-  stopTasksForAccount(name);
-  stopSyntheticStream(name, { leaveVoice: true });
-  try { await entry.client?.destroy?.(); } catch {}
-  clearConnectedAccountCache(name);
-  clients.delete(name);
-  forgetPersistedAccount(name);
+    await entry.client.destroy();
+    if (entry.client.ws && entry.client.ws.destroyed !== true) {
+      throw new Error('Discord WebSocket did not confirm destruction');
+    }
+  }
+  catch (error) {
+    const message = redact(error?.message || error).slice(0, 500);
+    logPlayingCommand('self_disconnect_destroy_failed', { account: accountName, accountId, error: message }, 'error');
+    return { ok: false, error: `Could not close this account connection: ${message}` };
+  }
+  stopTasksForAccount(accountName);
+  stopSyntheticStream(accountName, { leaveVoice: true });
+  removeSessionsForAccount(accountName);
+  clearConnectedAccountCache(accountName);
+  clients.delete(accountName);
+  forgetPersistedAccount(accountName);
   persistConnectedAccounts();
-  emitLive('account.disconnected', { name });
-  return ok(res, { name });
-  } finally { release(); }
-});
-app.post('/api/discord/disconnect-bulk', async (req, res) => {
-  const names = cleanAccounts(req.body?.accounts);
-  if (!names.length) return fail(res, new Error('Select at least one account'), 400);
-  const release = await acquireAutomationCommandLocks(names);
-  try {
-  const timedConflict = timedRoomConflict(names, '');
-  if (timedConflict) return fail(res, new Error(timedConflict), 409);
-  const results = await mapWithConcurrency(names, 8, (name) => withResultRetry(async () => {
-      const entry = clients.get(name);
-      if (!entry) return { name, ok: false, error: 'Account is not connected' };
-      stopTasksForAccount(name);
-      stopSyntheticStream(name, { leaveVoice: true });
-      removeSessionsForAccount(name);
-      try { await entry.client?.destroy?.(); } catch (error) { return { name, ok: false, error: error.message }; }
-      clearConnectedAccountCache(name);
-      clients.delete(name);
-      forgetPersistedAccount(name);
-      emitLive('account.disconnected', { name });
-      return { name, ok: true };
-    }));
-  persistConnectedAccounts();
-  return ok(res, { results, summary: summary(results) });
-  } finally { release(); }
-});
-app.post('/api/discord/disconnect-all', async (_req, res) => {
-  const names = [...clients.keys()];
-  const release = await acquireAutomationCommandLocks(names);
-  try {
-  const timedConflict = timedRoomConflict(names, '');
-  if (timedConflict) return fail(res, new Error(timedConflict), 409);
-  for (const name of clients.keys()) { stopTasksForAccount(name); stopSyntheticStream(name, { leaveVoice: true }); }
-  for (const entry of clients.values()) { try { await entry.client?.destroy?.(); } catch {} }
-  for (const name of clients.keys()) { forgetPersistedAccount(name); clearConnectedAccountCache(name); }
-  clients.clear();
-  persistConnectedAccounts();
-  emitLive('account.disconnected-all');
-  return ok(res);
-  } finally { release(); }
-});
+  emitLive('account.disconnected', { name: accountName, source: 'discord-self-command' });
+  logPlayingCommand('account_self_disconnected', { account: accountName, accountId, source: 'discord-command' });
+  return { ok: true, name: accountName };
+}
+function rejectWebDisconnect(_req, res) {
+  return fail(res, new Error('Account removal is allowed only with the `disconnect` command sent by that account in Discord'), 403);
+}
+app.post('/api/discord/disconnect', rejectWebDisconnect);
+app.post('/api/discord/disconnect-bulk', rejectWebDisconnect);
+app.post('/api/discord/disconnect-all', rejectWebDisconnect);
 
 app.get('/api/voice/guilds', (req, res) => {
   const requested = String(req.query?.account || '').trim();
@@ -6338,3 +6354,5 @@ Object.assign(module.exports, { parseTimedRoomCommand, startTimedRoomOverride, f
 
 Object.assign(module.exports, { timedRoomConflict, restoreTimedRoomOverride, classifyTimedRoomDeparture });
 Object.assign(module.exports, { connectedTimedRoomAccounts });
+Object.assign(module.exports, { isInvalidCredentialError, isInvalidCredentialClose });
+Object.assign(module.exports, { markTokenChanged });
