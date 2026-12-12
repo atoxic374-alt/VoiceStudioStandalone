@@ -1286,6 +1286,11 @@ function connectLiveEvents() {
         const current = state.clients.find((item) => item.name === event.account?.name);
         if (current) applyRealtimeClient(current, event.account, false);
       }
+      if (event.type === 'account.retained' && event.client) {
+        const retained = [...state.clients.filter((item) => item.name !== event.name), event.client];
+        applyClientList(retained, state.selectedAccount);
+        scheduleDashboardRender(true);
+      }
       if (event.type === 'account.disconnected' || event.type === 'account.removed') removeRealtimeClient(event.name);
       if (event.type === 'account.disconnected-all') {
         state.sessions = [];

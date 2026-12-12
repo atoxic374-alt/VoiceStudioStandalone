@@ -2590,8 +2590,8 @@ test('token cleanup classification requires an explicit invalid-credential signa
   assert.equal(isInvalidCredentialClose({ status: 5 }), false);
 });
 
-test('confirmed invalid-token cleanup removes the live account and emits an immediate removal event', () => {
-  const { liveEvents, markTokenChanged } = require('../server');
+test('confirmed invalid-token rejection retains the saved account and shows it offline', () => {
+  const { liveEvents, markTokenChanged, loadAccounts, buildClientSnapshots } = require('../server');
   const dataDir = path.resolve(process.env.DATA_DIR || path.join(__dirname, '..', 'data'));
   const persistedNames = ['accounts.enc', 'accounts.json', 'active-tokens.json', 'failed-tokens.json', 'voice-sessions.json', 'automation-tasks.json', 'playing-sessions.json'];
   const backups = new Map(persistedNames.map((file) => {
@@ -2599,22 +2599,24 @@ test('confirmed invalid-token cleanup removes the live account and emits an imme
     try { return [file, { contents: fs.readFileSync(fullPath), mode: fs.statSync(fullPath).mode & 0o777 }]; }
     catch { return [file, null]; }
   }));
-  const account = `invalid-token-purge-${Date.now()}`;
-  const token = `purge-token-${account}`;
+  const account = `invalid-token-retained-${Date.now()}`;
+  const token = `retained-token-${account}`;
   const previous = clients.get(account);
   const events = [];
-  const observe = (event) => { if (event.type === 'account.removed' && event.name === account) events.push(event); };
+  const observe = (event) => { if (event.type === 'account.retained' && event.name === account) events.push(event); };
   liveEvents.on('event', observe);
   clients.set(account, { token, client: { user: { id: `${account}-id` }, destroy() {} } });
   try {
     assert.equal(markTokenChanged(account, token, Object.assign(new Error('TOKEN_INVALID'), { code: 4004 })), true);
     assert.equal(clients.has(account), false, 'the rejected client must be removed from runtime state');
-    assert.equal(events.length, 1, 'the dashboard must be told to remove the stale account immediately');
-    assert.equal(events[0].reason, 'invalid-token');
-    for (const file of persistedNames) {
-      const fullPath = path.join(dataDir, file);
-      if (fs.existsSync(fullPath)) assert.equal(fs.readFileSync(fullPath, 'utf8').includes(account), false, `${file} must not retain the rejected account`);
-    }
+    assert.equal(events.length, 1, 'the dashboard must be told that the account was retained');
+    assert.equal(events[0].client?.status, 'offline');
+    assert.ok(loadAccounts().some((item) => item.name === account && item.token === token), 'encrypted saved account record must remain available');
+    const snapshot = buildClientSnapshots().find((item) => item.name === account);
+    assert.equal(snapshot?.status, 'offline');
+    assert.equal(snapshot?.health?.state, 'degraded');
+    const accountJson = JSON.parse(fs.readFileSync(path.join(dataDir, 'accounts.json'), 'utf8'));
+    assert.ok(accountJson.some((item) => item.name === account), 'readable account mirror must retain the record');
   } finally {
     liveEvents.off('event', observe);
     clients.delete(account);

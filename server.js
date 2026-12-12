@@ -4255,12 +4255,19 @@ function markTokenChanged(name, token, error) {
   try { previous?.client?.destroy?.(); } catch {}
   clearConnectedAccountCache(name);
   clients.delete(name);
-  // Discord has definitively rejected this credential: purge it from memory,
-  // saved-account records, and persisted account files instead of leaving a
-  // stale token/error entry that looks connected in the dashboard.
-  forgetPersistedAccount(name);
+  // Keep the saved credential; a failed connection must not erase the account.
+  const saved = savedAccountRecords.get(name);
+  const retainedToken = previous?.token || saved?.token || token;
+  if (retainedToken) {
+    savedAccountRecords.set(name, { name, token: retainedToken, savedAt: previous?.savedAt || saved?.savedAt || Date.now() });
+    failedAccountRecords.set(name, {
+      name, token: retainedToken, status: 'invalid-token',
+      error: redact(error?.message || String(error || 'Login failed')),
+      savedAt: saved?.savedAt || Date.now(), lastAttemptAt: Date.now(),
+    });
+  }
   persistConnectedAccounts();
-  emitLive('account.removed', { name, reason: 'invalid-token', error: error?.message || String(error || 'Login failed') });
+  emitLive('account.retained', { name, client: buildClientSnapshots().find((item) => item.name === name) || null });
   return true;
 }
 async function connectOneWithRetry(token, name) {
@@ -4579,7 +4586,7 @@ function buildPlayingChannelCatalog(selectedGuild = '') {
 function buildClientSnapshots() {
   normalizeConnectedAccountNames();
   const sessionByName = new Map([...voiceSessions.values()].map((session) => [session.name, session]));
-  return [...clients.entries()].map(([name, entry]) => {
+  const snapshots = [...clients.entries()].map(([name, entry]) => {
     const user = entry.client?.user;
     const savedVoiceCandidate = sessionByName.get(name) || null;
     const guilds = [...(entry.client?.guilds?.cache?.values?.() || [])];
@@ -4613,6 +4620,18 @@ function buildClientSnapshots() {
       voice: voice ? { guildId: voice.guildId, guildName: guild?.name || voice.guildId, guildIcon: guild?.iconURL?.({ size: 64 }) || null, channelId: voice.channelId, channelName: channel?.name || voice.channelId, selfMute: !!voice.selfMute, selfDeaf: !!voice.selfDeaf, selfVideo: !!voice.selfVideo, selfStream: !!voice.selfStream } : null,
     };
   });
+  const connectedNames = new Set(snapshots.map((item) => item.name.toLocaleLowerCase()));
+  for (const [name] of savedAccountRecords) {
+    if (connectedNames.has(name.toLocaleLowerCase())) continue;
+    const failure = failedAccountRecords.get(name);
+    snapshots.push({
+      name, username: name, displayName: name, nickname: name, id: null, avatar: null,
+      status: 'offline',
+      health: { name, state: 'degraded', gatewayStatus: null, username: name, lastError: failure?.error || 'Not connected; saved account retained.' },
+      voice: null,
+    });
+  }
+  return snapshots;
 }
 function buildVoiceSessionSnapshots() {
   const sessions = [];
