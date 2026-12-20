@@ -38,7 +38,7 @@ function isEmptyPersistedJson(file) {
     return false;
   }
 }
-function listDataFiles(fileName) {
+function listDataFiles(fileName, dataDir = DATA_DIR) {
   const ext = path.extname(fileName);
   const stem = ext ? fileName.slice(0, -ext.length) : fileName;
   const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -47,12 +47,12 @@ function listDataFiles(fileName) {
     ...(ext ? [new RegExp(`^${escapeRegExp(stem)}\\s*\\(\\d+\\)${escapeRegExp(ext)}(?:\\.txt)?$`, 'i')] : []),
   ];
   try {
-    return fs.readdirSync(DATA_DIR).flatMap((name) => {
+    return fs.readdirSync(dataDir).flatMap((name) => {
       if (!patterns.some((pattern) => pattern.test(name))) return [];
-      const fullPath = path.join(DATA_DIR, name);
+      const fullPath = path.join(dataDir, name);
       const stat = fs.statSync(fullPath);
       return stat.isFile() ? [{ fullPath, name, mtimeMs: stat.mtimeMs }] : [];
-    }).sort((a, b) => a.mtimeMs - b.mtimeMs || a.name.localeCompare(b.name));
+    }).sort((a, b) => b.mtimeMs - a.mtimeMs || a.name.localeCompare(b.name));
   } catch (error) {
     console.warn(`[storage] unable to scan data directory for ${fileName}:`, error.message);
     return [];
@@ -337,8 +337,8 @@ function buildAccountSnapshot(records, defaultStatus = 'unknown') {
   }
   return result;
 }
-function saveAccounts(records) {
-  saveEncryptedRecords(ACCOUNT_FILE, records);
+function saveAccounts(records, file = ACCOUNT_FILE) {
+  saveEncryptedRecords(file, records);
 }
 function cleanAccountRecords(records) {
   const result = [];
@@ -357,17 +357,67 @@ function cleanAccountRecords(records) {
   }
   return result;
 }
-function loadAccounts() {
+function findCaseInsensitiveKey(records, name) {
+  const normalized = String(name || '').toLocaleLowerCase();
+  return [...records.keys()].find((key) => String(key).toLocaleLowerCase() === normalized);
+}
+function renameAccountRecordMap(records, oldName, newName) {
+  const oldKey = findCaseInsensitiveKey(records, oldName);
+  const newKey = findCaseInsensitiveKey(records, newName);
+  if (newKey && newKey !== oldKey) {
+    const oldToken = String(records.get(oldKey)?.token || '').trim().toLowerCase();
+    const newToken = String(records.get(newKey)?.token || '').trim().toLowerCase();
+    if (!oldToken || oldToken !== newToken) return false;
+    records.delete(oldKey);
+    return true;
+  }
+  if (!oldKey) return true;
+  const record = records.get(oldKey);
+  records.delete(oldKey);
+  records.set(String(newName), { ...record, name: String(newName) });
+  return true;
+}
+function removeAccountRecordByName(records, name) {
+  const normalized = String(name || '').toLocaleLowerCase();
+  let removed = false;
+  for (const key of [...records.keys()]) {
+    if (String(key).toLocaleLowerCase() !== normalized) continue;
+    records.delete(key);
+    removed = true;
+  }
+  return removed;
+}
+function uniqueSavedAccountName(preferredName, token) {
+  const base = String(preferredName || 'account').trim().slice(0, 48) || 'account';
+  const tokenKey = String(token || '').trim().toLowerCase();
+  const conflicts = (candidate) => {
+    const key = findCaseInsensitiveKey(savedAccountRecords, candidate);
+    return !!key && String(savedAccountRecords.get(key)?.token || '').trim().toLowerCase() !== tokenKey;
+  };
+  if (!conflicts(base)) return base;
+  for (let suffix = 2; suffix < 10000; suffix += 1) {
+    const ending = ` (${suffix})`;
+    const candidate = `${base.slice(0, 48 - ending.length)}${ending}`;
+    if (!conflicts(candidate)) return candidate;
+  }
+  return `account-${Date.now()}`;
+}
+function loadAccounts(dataDir = DATA_DIR) {
   // Uploaders may append a numeric suffix to duplicate filenames. Read every
   // compatible encrypted export and merge them rather than stopping at the
   // first file (which may contain only a partial account list).
-  const candidates = listDataFiles('accounts.enc').map((file) => file.fullPath);
+  const accountFile = dataDir === DATA_DIR ? ACCOUNT_FILE : path.join(dataDir, 'accounts.enc');
+  const readableFile = dataDir === DATA_DIR ? ACCOUNT_JSON_FILE : path.join(dataDir, 'accounts.json');
+  const candidates = listDataFiles('accounts.enc', dataDir).map((file) => file.fullPath);
   if (!candidates.length) {
-    console.warn(`[accounts] no saved account file found in ${DATA_DIR}; expected accounts.enc (also accepts accounts.enc.txt)`);
+    accountStoreChecked = true;
+    accountStoreUnreadable = false;
+    console.warn(`[accounts] no saved account file found in ${dataDir}; expected accounts.enc (also accepts accounts.enc.txt)`);
     return [];
   }
   let lastError;
   let validFiles = 0;
+  let unreadableFiles = 0;
   let recordsFromFiles = [];
   let requiresMigration = false;
   for (const file of candidates) {
@@ -383,33 +433,53 @@ function loadAccounts() {
         recordsFromFiles.push(...records);
         validFiles += 1;
         fileLoaded = true;
-        if (file !== ACCOUNT_FILE || key !== persistenceKey()) requiresMigration = true;
+        if (file !== accountFile || key !== persistenceKey()) requiresMigration = true;
         break;
       } catch (error) { lastError = error; }
     }
-    if (!fileLoaded) console.warn(`[accounts] unable to read compatible file ${path.basename(file)}; it was left unchanged`);
+    if (!fileLoaded) {
+      unreadableFiles += 1;
+      console.warn(`[accounts] unable to read compatible file ${path.basename(file)}; it was left unchanged`);
+    }
   }
   if (validFiles) {
+    accountStoreChecked = true;
+    accountStoreUnreadable = unreadableFiles > 0;
     const records = cleanAccountRecords(recordsFromFiles);
-    if (requiresMigration || validFiles > 1) saveAccounts(records);
-    try { saveReadableAccountJson(records); } catch (error) { console.warn('[accounts] unable to update readable account JSON:', error.message); }
+    if (!accountStoreUnreadable && (requiresMigration || validFiles > 1)) saveAccounts(records, accountFile);
+    if (!accountStoreUnreadable) {
+      try { saveReadableAccountJson(records, readableFile); } catch (error) { console.warn('[accounts] unable to update readable account JSON:', error.message); }
+    }
     console.log(`[accounts] loaded ${records.length} saved account${records.length === 1 ? '' : 's'} from ${validFiles} compatible encrypted file${validFiles === 1 ? '' : 's'}`);
     return records;
   }
+  accountStoreChecked = true;
+  accountStoreUnreadable = true;
   console.warn(`[accounts] saved accounts could not be restored from ${candidates.map((file) => path.basename(file)).join(', ')}: ${lastError?.message || 'unknown encryption or JSON error'}`);
   return [];
 }
-function persistConnectedAccounts() {
+function persistConnectedAccounts(dataDir = DATA_DIR) {
+  if (accountStoreUnreadable) {
+    console.warn('[accounts] refusing to overwrite encrypted account files that could not be read; correct the data directory or encryption key first');
+    return false;
+  }
   try {
     const merged = new Map(savedAccountRecords);
-    for (const [name, entry] of clients.entries()) merged.set(name, { name, token: entry.token, savedAt: entry.savedAt || Date.now() });
+    for (const [name, entry] of clients.entries()) {
+      const previousName = findCaseInsensitiveKey(merged, name);
+      if (previousName) merged.delete(previousName);
+      merged.set(name, { name, token: entry.token, savedAt: entry.savedAt || Date.now() });
+    }
     const records = cleanAccountRecords([...merged.values()]);
     savedAccountRecords = new Map(records.map((item) => [item.name, item]));
-    saveAccounts(records);
-    try { saveReadableAccountJson(records); } catch (error) { console.warn('[accounts] unable to update readable account JSON:', error.message); }
-    persistAccountSnapshots();
+    const accountFile = dataDir === DATA_DIR ? ACCOUNT_FILE : path.join(dataDir, 'accounts.enc');
+    const readableFile = dataDir === DATA_DIR ? ACCOUNT_JSON_FILE : path.join(dataDir, 'accounts.json');
+    saveAccounts(records, accountFile);
+    try { saveReadableAccountJson(records, readableFile); } catch (error) { console.warn('[accounts] unable to update readable account JSON:', error.message); }
+    if (dataDir === DATA_DIR) persistAccountSnapshots();
+    return true;
   }
-  catch (error) { console.warn('[accounts] unable to persist encrypted account file:', error.message); }
+  catch (error) { console.warn('[accounts] unable to persist encrypted account file:', error.message); return false; }
 }
 function persistAccountSnapshots() {
   try {
@@ -444,9 +514,8 @@ function recordFailedAccount(name, token, error, status = 'failed') {
   persistAccountSnapshots();
 }
 function forgetPersistedAccount(name) {
-  const key = String(name);
-  savedAccountRecords.delete(key);
-  failedAccountRecords.delete(key);
+  removeAccountRecordByName(savedAccountRecords, name);
+  removeAccountRecordByName(failedAccountRecords, name);
 }
 
 app.set('trust proxy', 1);
@@ -469,6 +538,8 @@ const limit = parseAccountLimit(process.env.Limit);
 let pendingAccountConnectReservations = 0;
 let savedAccountRecords = new Map();
 const failedAccountRecords = new Map();
+let accountStoreChecked = false;
+let accountStoreUnreadable = false;
 const connectingTokens = new Set();
 const voiceSessions = new Map();
 const pendingVoiceLeaves = new Map();
@@ -1328,13 +1399,18 @@ async function reactToPlayingCommand(message, emoji, command, messageKey) {
   const transientCodes = new Set(['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'ECONNREFUSED', 'UND_ERR_SOCKET']);
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
-      const reaction = await message.react(emoji);
+      const reaction = await withTimeout(
+        Promise.resolve().then(() => message.react(emoji)),
+        2500,
+        'Discord reaction request timed out',
+      );
       logPlayingCommand('reaction_added', { command, emoji, messageId: messageKey || null, attempt });
       return reaction || true;
     } catch (error) {
+      if (error?.message === 'Discord reaction request timed out') error.code = 'REACTION_TIMEOUT';
       const code = String(error?.code || error?.cause?.code || '');
       const status = Number(error?.status || error?.statusCode || error?.httpStatus || 0);
-      const retryable = transientCodes.has(code) || status === 429 || status >= 500;
+      const retryable = code !== 'REACTION_TIMEOUT' && (transientCodes.has(code) || status === 429 || status >= 500);
       logPlayingCommand('reaction_failed', {
         command, emoji, messageId: messageKey || null, attempt,
         retryable, code: code || null, status: status || null,
@@ -4244,8 +4320,10 @@ function startVoiceWatchdog() {
 }
 function markTokenChanged(name, token, error) {
   const previous = clients.get(name);
+  const savedKey = findCaseInsensitiveKey(savedAccountRecords, name);
+  const failedKey = findCaseInsensitiveKey(failedAccountRecords, name);
   if (previous?.token && previous.token !== token) return false;
-  if (!previous && !savedAccountRecords.has(name) && !failedAccountRecords.has(name)) return false;
+  if (!previous && !savedKey && !failedKey) return false;
   stopTasksForAccount(name);
   detachTimedRoomAccount(name);
   playingSessions.delete(name);
@@ -4256,9 +4334,11 @@ function markTokenChanged(name, token, error) {
   clearConnectedAccountCache(name);
   clients.delete(name);
   // Keep the saved credential; a failed connection must not erase the account.
-  const saved = savedAccountRecords.get(name);
+  const saved = savedKey ? savedAccountRecords.get(savedKey) : null;
   const retainedToken = previous?.token || saved?.token || token;
   if (retainedToken) {
+    if (savedKey && savedKey !== name) savedAccountRecords.delete(savedKey);
+    if (failedKey && failedKey !== name) failedAccountRecords.delete(failedKey);
     savedAccountRecords.set(name, { name, token: retainedToken, savedAt: previous?.savedAt || saved?.savedAt || Date.now() });
     failedAccountRecords.set(name, {
       name, token: retainedToken, status: 'invalid-token',
@@ -4997,7 +5077,15 @@ async function moveAccountLocked(name, guildId, channelId, opts = {}) {
 }
 
 function renamePersistedAccount(oldName, newName) {
-  if (!oldName || !newName || oldName === newName) return;
+  if (!oldName || !newName) return false;
+  if (oldName === newName) return true;
+  const migratedSaved = new Map(savedAccountRecords);
+  const migratedFailed = new Map(failedAccountRecords);
+  if (!renameAccountRecordMap(migratedSaved, oldName, newName)
+    || !renameAccountRecordMap(migratedFailed, oldName, newName)) return false;
+  savedAccountRecords = migratedSaved;
+  failedAccountRecords.clear();
+  for (const [name, record] of migratedFailed) failedAccountRecords.set(name, record);
   if (timedRoomOverride?.accounts.includes(oldName)) {
     timedRoomOverride.accounts = timedRoomOverride.accounts.map((account) => account === oldName ? newName : account);
     for (const saved of timedRoomOverride.tasks) if (saved.account === oldName) saved.account = newName;
@@ -5035,18 +5123,19 @@ function renamePersistedAccount(oldName, newName) {
   persistSessions();
   persistAutomationTasks();
   persistPlayingSessions();
+  return true;
 }
 function normalizeConnectedAccountNames() {
   let changed = false;
   for (const [oldName, entry] of [...clients.entries()]) {
     if (!/^account-\d+$/i.test(oldName)) continue;
     const preferred = String(entry.client?.user?.globalName || entry.client?.user?.username || entry.client?.user?.tag || entry.client?.user?.id || '').trim().slice(0, 48);
-    if (!preferred || preferred === oldName || clients.has(preferred)) continue;
+    if (!preferred || preferred === oldName || [...clients.keys()].some((name) => name !== oldName && name.toLocaleLowerCase() === preferred.toLocaleLowerCase())) continue;
+    if (!renamePersistedAccount(oldName, preferred)) continue;
     clearConnectedAccountCache(oldName);
     clients.delete(oldName);
     clients.set(preferred, entry);
     invalidateVoiceGuildCatalog(preferred);
-    renamePersistedAccount(oldName, preferred);
     emitLive('account.renamed', { oldName, name: preferred });
     changed = true;
   }
@@ -5102,9 +5191,13 @@ async function connectOne(token, name) {
   if (!finalName || generatedAlias) {
     const discordName = client.user?.globalName || client.user?.username || client.user?.tag || client.user?.id;
     const previousName = finalName;
-    finalName = String(discordName || `account-${clients.size + 1}`).trim().slice(0, 48);
-    if (generatedAlias) renamePersistedAccount(previousName, finalName);
+    const preferredName = String(discordName || `account-${clients.size + 1}`).trim().slice(0, 48);
+    if (generatedAlias && !renamePersistedAccount(previousName, preferredName)) {
+      finalName = uniqueSavedAccountName(preferredName, normalizedToken);
+      renamePersistedAccount(previousName, finalName);
+    } else finalName = preferredName;
   }
+  finalName = uniqueSavedAccountName(finalName, normalizedToken);
   const duplicateName = [...clients.keys()].find((accountName) => accountName.toLowerCase() === finalName.toLowerCase());
   if (duplicateName) {
     try { await client.destroy(); } catch {}
@@ -5113,7 +5206,7 @@ async function connectOne(token, name) {
   const entry = { client, token: normalizedToken, savedAt: Date.now(), connectedAt: Date.now(), lastSeenAt: Date.now(), lastError: null };
   invalidateVoiceGuildCatalog(finalName);
   clients.set(finalName, entry);
-  failedAccountRecords.delete(finalName);
+  removeAccountRecordByName(failedAccountRecords, finalName);
   persistConnectedAccounts();
   const markError = (error) => {
     if (isInvalidCredentialError(error)) {
@@ -5333,7 +5426,7 @@ function runtimeResourceMetrics() {
     appCache: { voiceGuildCatalogAccounts: voiceGuildCatalogCache.size, pendingVoiceStateChecks: pendingVoiceStateChecks.size },
   };
 }
-app.get('/api/health', (_req, res) => ok(res, { service: 'voice-studio', connected: clients.size, savedAccounts: savedAccountRecords.size, dataDir: DATA_DIR, accountFile: path.basename(resolveDataFile('accounts.enc')), watchdog: { enabled: true, intervalMs: WATCHDOG_INTERVAL_MS, running: watchdogRunning, observations: watchdogObservations.size }, resources: runtimeResourceMetrics(), accounts: [...clients.entries()].map(([name, entry]) => accountHealth(name, entry)) }));
+app.get('/api/health', (_req, res) => ok(res, { service: 'voice-studio', connected: clients.size, savedAccounts: savedAccountRecords.size, dataDir: DATA_DIR, accountFile: path.basename(resolveDataFile('accounts.enc')), accountStorage: { status: !accountStoreChecked ? 'checking' : accountStoreUnreadable ? 'unreadable' : 'ready', writesBlocked: accountStoreUnreadable }, watchdog: { enabled: true, intervalMs: WATCHDOG_INTERVAL_MS, running: watchdogRunning, observations: watchdogObservations.size }, resources: runtimeResourceMetrics(), accounts: [...clients.entries()].map(([name, entry]) => accountHealth(name, entry)) }));
 let resourceCpuPrevious = process.cpuUsage();
 let resourceCpuAt = process.hrtime.bigint();
 function directoryBytes(root) {
@@ -6409,3 +6502,4 @@ Object.assign(module.exports, { connectedTimedRoomAccounts });
 Object.assign(module.exports, { isInvalidCredentialError, isInvalidCredentialClose });
 Object.assign(module.exports, { markTokenChanged });
 Object.assign(module.exports, { normalizeDiscordTokenInput, formatDiscordConnectionError });
+Object.assign(module.exports, { listDataFiles, renameAccountRecordMap, removeAccountRecordByName, uniqueSavedAccountName, renamePersistedAccount, forgetPersistedAccount, persistConnectedAccounts });

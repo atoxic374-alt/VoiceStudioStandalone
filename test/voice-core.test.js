@@ -2643,3 +2643,169 @@ test('Discord credential errors are normalized and show actionable safe messages
   assert.match(formatDiscordConnectionError(new Error('fetch failed: ETIMEDOUT')), /مشكلة اتصال مؤقتة/);
   assert.match(formatDiscordConnectionError(new Error('CAPTCHA required')), /تحققًا إضافيًا/);
 });
+
+test('renaming a saved generated account migrates its credential and self-removal clears the renamed record', () => {
+  const { markTokenChanged, renamePersistedAccount, forgetPersistedAccount, persistConnectedAccounts, loadAccounts } = require('../server');
+  const dataDir = path.resolve(process.env.DATA_DIR || path.join(__dirname, '..', 'data'));
+  const persistedNames = ['accounts.enc', 'accounts.json', 'active-tokens.json', 'failed-tokens.json', 'voice-sessions.json', 'automation-tasks.json', 'playing-sessions.json'];
+  const backups = new Map(persistedNames.map((file) => {
+    const fullPath = path.join(dataDir, file);
+    try { return [file, { contents: fs.readFileSync(fullPath), mode: fs.statSync(fullPath).mode & 0o777 }]; }
+    catch { return [file, null]; }
+  }));
+  const suffix = Date.now();
+  const alias = `account-${suffix}`;
+  const preferred = `renamed-account-${suffix}`;
+  const testCredential = `private-test-credential-${suffix}`;
+  clients.set(alias, { token: testCredential, client: { user: { id: `account-id-${suffix}` }, destroy() {} } });
+  try {
+    assert.equal(markTokenChanged(alias, testCredential, Object.assign(new Error('TOKEN_INVALID'), { code: 4004 })), true);
+    assert.equal(renamePersistedAccount(alias, preferred), true);
+    persistConnectedAccounts();
+    const records = loadAccounts();
+    const renamed = records.filter((item) => item.name === preferred);
+    assert.equal(renamed.length, 1, 'the renamed account should have one persisted record');
+    assert.equal(records.some((item) => item.name === alias), false, 'the obsolete generated alias should not remain');
+    assert.equal(renamed[0].token === testCredential, true, 'the credential should remain unchanged without being printed');
+
+    forgetPersistedAccount(preferred);
+    persistConnectedAccounts();
+    const afterRemoval = loadAccounts();
+    assert.equal(afterRemoval.some((item) => item.name === preferred || item.name === alias), false, 'explicit removal must not leave a stale alias to restore');
+  } finally {
+    clients.delete(alias);
+    clients.delete(preferred);
+    forgetPersistedAccount(alias);
+    forgetPersistedAccount(preferred);
+    for (const [file, backup] of backups) {
+      const fullPath = path.join(dataDir, file);
+      if (!backup) fs.rmSync(fullPath, { force: true });
+      else { fs.writeFileSync(fullPath, backup.contents); fs.chmodSync(fullPath, backup.mode); }
+    }
+  }
+});
+
+test('case-insensitive persisted-name migration rejects conflicts and removal clears case variants', () => {
+  const { renameAccountRecordMap, removeAccountRecordByName } = require('../server');
+  const conflicting = new Map([
+    ['account-1', { name: 'account-1', token: 'test-credential-a' }],
+    ['Alice', { name: 'Alice', token: 'test-credential-b' }],
+  ]);
+  assert.equal(renameAccountRecordMap(conflicting, 'account-1', 'alice'), false);
+  assert.deepEqual([...conflicting.keys()], ['account-1', 'Alice']);
+  assert.equal(conflicting.get('account-1')?.token === 'test-credential-a', true, 'the account being renamed must remain unchanged on conflict');
+  assert.equal(conflicting.get('Alice')?.token === 'test-credential-b', true, 'the existing account must not be replaced on conflict');
+  const sameAccount = new Map([['ALICE', { name: 'ALICE', token: 'test-credential-a' }]]);
+  assert.equal(renameAccountRecordMap(sameAccount, 'alice', 'Alice'), true);
+  assert.deepEqual([...sameAccount.keys()], ['Alice']);
+  assert.equal(removeAccountRecordByName(sameAccount, 'ALICE'), true);
+  assert.equal(sameAccount.size, 0);
+});
+
+test('newer duplicate account exports are considered before older copies', () => {
+  const { listDataFiles } = require('../server');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-studio-account-exports-'));
+  const canonical = path.join(directory, 'accounts.enc');
+  const duplicate = path.join(directory, 'accounts (1).enc');
+  try {
+    fs.writeFileSync(canonical, 'newer export');
+    fs.writeFileSync(duplicate, 'older export');
+    const now = Date.now();
+    fs.utimesSync(canonical, new Date(now), new Date(now));
+    fs.utimesSync(duplicate, new Date(now - 10_000), new Date(now - 10_000));
+    assert.deepEqual(listDataFiles('accounts.enc', directory).map((file) => file.name), ['accounts.enc', 'accounts (1).enc']);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('an unreadable encrypted account file is reported and never overwritten by persistence', async () => {
+  const { loadAccounts, saveAccounts, persistConnectedAccounts } = require('../server');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-studio-unreadable-accounts-'));
+  const accountFile = path.join(directory, 'accounts.enc');
+  const duplicateFile = path.join(directory, 'accounts (1).enc');
+  const original = Buffer.from('not a valid encrypted account payload\n');
+  fs.writeFileSync(accountFile, original, { mode: 0o600 });
+  const server = http.createServer(app);
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    assert.deepEqual(loadAccounts(directory), []);
+    const { port } = server.address();
+    const response = await fetch(`http://127.0.0.1:${port}/api/health`);
+    assert.equal(response.status, 200);
+    const health = await response.json();
+    assert.deepEqual(health.accountStorage, { status: 'unreadable', writesBlocked: true });
+    assert.equal(persistConnectedAccounts(directory), false, 'writes must be refused while the saved credential file is unreadable');
+    assert.deepEqual(fs.readFileSync(accountFile), original, 'the unreadable file must remain byte-for-byte unchanged');
+
+    saveAccounts([{ name: 'readable-test-account', token: 'private-test-credential' }], accountFile);
+    const invalidDuplicate = Buffer.from('another unreadable encrypted payload\n');
+    fs.writeFileSync(duplicateFile, invalidDuplicate, { mode: 0o600 });
+    const readableBefore = fs.readFileSync(accountFile);
+    const validRecords = loadAccounts(directory);
+    assert.equal(validRecords.some((record) => record.name === 'readable-test-account'), true, 'readable account entries remain available');
+    const mixedHealthResponse = await fetch(`http://127.0.0.1:${port}/api/health`);
+    const mixedHealth = await mixedHealthResponse.json();
+    assert.deepEqual(mixedHealth.accountStorage, { status: 'unreadable', writesBlocked: true }, 'a partially readable store must remain write-protected');
+    assert.equal(persistConnectedAccounts(directory), false, 'a readable copy must not cause another unreadable export to be silently ignored');
+    assert.deepEqual(fs.readFileSync(accountFile), readableBefore, 'the readable encrypted copy must also remain unchanged while the store is partial');
+    assert.deepEqual(fs.readFileSync(duplicateFile), invalidDuplicate, 'the undecipherable duplicate export must remain byte-for-byte unchanged');
+  } finally {
+    if (server.listening) await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(directory, { recursive: true, force: true });
+    // Restore the global storage-health flag from the real data directory so the
+    // temporary test fixture cannot affect later tests in this process.
+    loadAccounts();
+  }
+});
+
+test('a rejected connection attempt using a different credential cannot replace the live account credential', () => {
+  const { markTokenChanged } = require('../server');
+  const account = `credential-mismatch-${Date.now()}`;
+  const knownCredential = `private-known-${account}`;
+  const differentCredential = `private-different-${account}`;
+  const previous = clients.get(account);
+  let destroyCalls = 0;
+  clients.set(account, { token: knownCredential, client: { destroy() { destroyCalls += 1; } } });
+  try {
+    assert.equal(markTokenChanged(account, differentCredential, Object.assign(new Error('TOKEN_INVALID'), { code: 4004 })), false);
+    assert.equal(clients.has(account), true, 'a stale failure must not remove the active client');
+    assert.equal(clients.get(account).token === knownCredential, true, 'the active credential must remain unchanged without being printed');
+    assert.equal(destroyCalls, 0);
+  } finally {
+    clients.delete(account);
+    if (previous !== undefined) clients.set(account, previous);
+  }
+});
+
+test('a stalled processing reaction cannot block Discord command execution or the final reaction attempt', async () => {
+  const previousPrefix = process.env.DISCORD_COMMAND_PREFIX;
+  const previousChannel = process.env.DISCORD_COMMAND_CHANNEL_ID;
+  const savedClients = [...clients.entries()];
+  const account = `stalled-reaction-${Date.now()}`;
+  const client = { user: { id: `${account}-user` } };
+  const attempted = [];
+  clients.set(account, { client });
+  process.env.DISCORD_COMMAND_PREFIX = '!';
+  process.env.DISCORD_COMMAND_CHANNEL_ID = '';
+  const startedAt = Date.now();
+  try {
+    assert.equal(await handlePlayingDiscordCommand(client, {
+      id: `${account}-message`, content: '!off', author: { id: client.user.id }, channel: {},
+      react: async (emoji) => {
+        attempted.push(emoji);
+        if (emoji === '⏳') return new Promise(() => {});
+      },
+    }), true);
+    assert.ok(Date.now() - startedAt < 6000, 'a non-settling Discord reaction must time out');
+    assert.deepEqual(attempted, ['⏳', '✅']);
+  } finally {
+    clients.delete(account);
+    for (const [name, entry] of savedClients) clients.set(name, entry);
+    if (previousPrefix === undefined) delete process.env.DISCORD_COMMAND_PREFIX; else process.env.DISCORD_COMMAND_PREFIX = previousPrefix;
+    if (previousChannel === undefined) delete process.env.DISCORD_COMMAND_CHANNEL_ID; else process.env.DISCORD_COMMAND_CHANNEL_ID = previousChannel;
+  }
+});

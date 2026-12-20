@@ -785,13 +785,16 @@ async function bulkConnect() {
   $('#bulkConnectButton').disabled = true; feedback('#bulkFeedback', `جارٍ اتصال ${accounts.length} حساب بحد تزامن آمن…`);
   try {
     const result = await post('/api/discord/connect-bulk', { accounts });
-    const failed = result.results.filter((item) => !item.ok);
+    const results = Array.isArray(result.results) ? result.results : [];
+    const failed = results.filter((item) => !item.ok);
+    const tokensToRetry = lines.filter((_, index) => results[index]?.ok !== true);
     const failureDetails = failed.length ? ` ${failed.map((item) => `${item.name || 'token'}: ${item.error || 'فشل الاتصال'}`).join(' | ')}` : '';
-    feedback('#bulkFeedback', `اكتمل الاتصال: ${result.summary.ok} نجح، ${result.summary.failed} فشل.${failureDetails}`, failed.length ? 'error' : 'success');
-    addActivity('استيراد جماعي', `${result.summary.ok} حساب متصل`, failed.length ? 'error' : 'success');
-    toast(`تم اتصال ${result.summary.ok} حساب`, failed.length ? 'error' : 'success');
+    const retryNote = tokensToRetry.length ? ` تم الإبقاء على ${tokensToRetry.length} توكن لإعادة المحاولة.` : '';
+    feedback('#bulkFeedback', `اكتمل الاتصال: ${result.summary.ok} نجح، ${result.summary.failed} فشل.${failureDetails}${retryNote}`, failed.length || tokensToRetry.length ? 'error' : 'success');
+    addActivity('استيراد جماعي', `${result.summary.ok} حساب متصل`, failed.length || tokensToRetry.length ? 'error' : 'success');
+    toast(`تم اتصال ${result.summary.ok} حساب`, failed.length || tokensToRetry.length ? 'error' : 'success');
     if (result.limitReached && result.limitMessage) toast(result.limitMessage, 'error');
-    $('#bulkTokensInput').value = '';
+    $('#bulkTokensInput').value = tokensToRetry.join('\n');
     try { await loadClients(); await refreshSessions(); }
     catch (refreshError) { console.warn('[voice] bulk connection completed, but refresh failed', refreshError); }
   } catch (error) { feedback('#bulkFeedback', error.message, 'error'); toast(error.message, 'error'); }
