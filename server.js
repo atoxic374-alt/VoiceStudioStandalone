@@ -541,6 +541,7 @@ const failedAccountRecords = new Map();
 let accountStoreChecked = false;
 let accountStoreUnreadable = false;
 const connectingTokens = new Set();
+const connectingAccountNames = new Set();
 const voiceSessions = new Map();
 const pendingVoiceLeaves = new Map();
 const rotations = new Map();
@@ -5168,10 +5169,19 @@ async function connectOne(token, name) {
   if (typeof token !== 'string' || !token.trim()) throw new Error('A Discord token is required');
   let finalName = String(name || '').trim().slice(0, 48);
   const normalizedToken = token.trim();
+  const requestedNameKey = finalName.toLocaleLowerCase();
   const existing = [...clients.entries()].find(([, entry]) => String(entry.token || '').trim().toLowerCase() === normalizedToken.toLowerCase());
   if (existing) throw new Error(`Duplicate token: already connected as ${existing[0]}`);
   if (connectingTokens.has(normalizedToken)) throw new Error('Duplicate token: connection already in progress');
+  if (requestedNameKey && connectingAccountNames.has(requestedNameKey)) {
+    throw new Error(`Connection already in progress for account ${finalName}`);
+  }
+  if (requestedNameKey) {
+    const existingName = [...clients.keys()].find((accountName) => accountName.toLocaleLowerCase() === requestedNameKey);
+    if (existingName) throw new Error(`An account named ${existingName} is already connected`);
+  }
   connectingTokens.add(normalizedToken);
+  if (requestedNameKey) connectingAccountNames.add(requestedNameKey);
   const client = new Client({
     checkUpdate: false,
     fetchAllMembers: false,
@@ -5207,6 +5217,7 @@ async function connectOne(token, name) {
     throw error;
   } finally {
     connectingTokens.delete(normalizedToken);
+    if (requestedNameKey) connectingAccountNames.delete(requestedNameKey);
   }
   const generatedAlias = /^account-\d+$/i.test(finalName);
   if (!finalName || generatedAlias) {
