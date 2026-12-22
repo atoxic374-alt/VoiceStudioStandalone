@@ -698,7 +698,7 @@ function accountHealth(name, entry) {
   const status = client?.ws?.status;
   const ready = status === 0;
   const state = ready ? 'healthy' : status == null ? 'unknown' : 'degraded';
-  return { name, state, gatewayStatus: status ?? null, username: client?.user?.tag || client?.user?.username || name, lastError: entry?.lastError || null, connectedAt: entry?.connectedAt || null, lastSeenAt: entry?.lastSeenAt || null };
+  return { name, state, credentialState: entry?.credentialState || null, gatewayStatus: status ?? null, username: client?.user?.tag || client?.user?.username || name, lastError: entry?.lastError || null, connectedAt: entry?.connectedAt || null, lastSeenAt: entry?.lastSeenAt || null };
 }
 function sessionKey(name, guildId) { return `${name}__${guildId}`; }
 function clearPendingVoiceLeave(name, guildId) {
@@ -4351,7 +4351,7 @@ function markTokenChanged(name, token, error) {
     if (failedKey && failedKey !== name) failedAccountRecords.delete(failedKey);
     savedAccountRecords.set(name, { name, token: retainedToken, savedAt: previous?.savedAt || saved?.savedAt || Date.now() });
     failedAccountRecords.set(name, {
-      name, token: retainedToken, status: 'invalid-token',
+      name, token: retainedToken, status: 'reauth-required',
       error: redact(error?.message || String(error || 'Login failed')),
       savedAt: saved?.savedAt || Date.now(), lastAttemptAt: Date.now(),
     });
@@ -4729,7 +4729,7 @@ function buildClientSnapshots() {
     snapshots.push({
       name, username: name, displayName: name, nickname: name, id: null, avatar: null,
       status: 'offline',
-      health: { name, state: 'degraded', gatewayStatus: null, username: name, lastError: failure?.error || 'Not connected; saved account retained.' },
+      health: { name, state: 'degraded', credentialState: failure?.status || null, gatewayStatus: null, username: name, lastError: failure?.error || 'Not connected; saved account retained.' },
       voice: null,
     });
   }

@@ -2590,7 +2590,7 @@ test('token cleanup classification requires an explicit invalid-credential signa
   assert.equal(isInvalidCredentialClose({ status: 5 }), false);
 });
 
-test('confirmed invalid-token rejection retains the saved account and shows it offline', () => {
+test('confirmed invalid-token rejection retains the saved account and requires re-authentication', () => {
   const { liveEvents, markTokenChanged, loadAccounts, buildClientSnapshots } = require('../server');
   const dataDir = path.resolve(process.env.DATA_DIR || path.join(__dirname, '..', 'data'));
   const persistedNames = ['accounts.enc', 'accounts.json', 'active-tokens.json', 'failed-tokens.json', 'voice-sessions.json', 'automation-tasks.json', 'playing-sessions.json'];
@@ -2615,6 +2615,7 @@ test('confirmed invalid-token rejection retains the saved account and shows it o
     const snapshot = buildClientSnapshots().find((item) => item.name === account);
     assert.equal(snapshot?.status, 'offline');
     assert.equal(snapshot?.health?.state, 'degraded');
+    assert.equal(snapshot?.health?.credentialState, 'reauth-required');
     const accountJson = JSON.parse(fs.readFileSync(path.join(dataDir, 'accounts.json'), 'utf8'));
     assert.ok(accountJson.some((item) => item.name === account), 'readable account mirror must retain the record');
   } finally {
