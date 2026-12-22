@@ -2590,6 +2590,11 @@ test('token cleanup classification requires an explicit invalid-credential signa
   assert.equal(isInvalidCredentialClose({ status: 5 }), false);
 });
 
+test('connection token lock key is case-insensitive and strips surrounding quotes', () => {
+  const { connectionTokenKey } = require('../server');
+  assert.equal(connectionTokenKey('  AbC.Token.Value  '), connectionTokenKey('"abc.token.value"'));
+});
+
 test('confirmed invalid-token rejection retains the saved account and requires re-authentication', () => {
   const { liveEvents, markTokenChanged, loadAccounts, buildClientSnapshots } = require('../server');
   const dataDir = path.resolve(process.env.DATA_DIR || path.join(__dirname, '..', 'data'));

@@ -2570,6 +2570,9 @@ function normalizeDiscordTokenInput(value) {
   }
   return token;
 }
+function connectionTokenKey(value) {
+  return normalizeDiscordTokenInput(value).toLocaleLowerCase();
+}
 function formatDiscordConnectionError(error) {
   if (isInvalidCredentialError(error)) {
     return 'رفض Discord بيانات الاعتماد؛ قد تكون غير صحيحة أو أُبطلت. تحقق من نسخ القيمة كاملة دون علامات اقتباس أو مسافات زائدة، ولا تشاركها.';
@@ -5169,10 +5172,11 @@ async function connectOne(token, name) {
   if (typeof token !== 'string' || !token.trim()) throw new Error('A Discord token is required');
   let finalName = String(name || '').trim().slice(0, 48);
   const normalizedToken = token.trim();
+  const tokenConnectionKey = connectionTokenKey(normalizedToken);
   const requestedNameKey = finalName.toLocaleLowerCase();
   const existing = [...clients.entries()].find(([, entry]) => String(entry.token || '').trim().toLowerCase() === normalizedToken.toLowerCase());
   if (existing) throw new Error(`Duplicate token: already connected as ${existing[0]}`);
-  if (connectingTokens.has(normalizedToken)) throw new Error('Duplicate token: connection already in progress');
+  if (connectingTokens.has(tokenConnectionKey)) throw new Error('Duplicate token: connection already in progress');
   if (requestedNameKey && connectingAccountNames.has(requestedNameKey)) {
     throw new Error(`Connection already in progress for account ${finalName}`);
   }
@@ -5180,7 +5184,7 @@ async function connectOne(token, name) {
     const existingName = [...clients.keys()].find((accountName) => accountName.toLocaleLowerCase() === requestedNameKey);
     if (existingName) throw new Error(`An account named ${existingName} is already connected`);
   }
-  connectingTokens.add(normalizedToken);
+  connectingTokens.add(tokenConnectionKey);
   if (requestedNameKey) connectingAccountNames.add(requestedNameKey);
   const client = new Client({
     checkUpdate: false,
@@ -5216,7 +5220,7 @@ async function connectOne(token, name) {
     try { await client.destroy?.(); } catch {}
     throw error;
   } finally {
-    connectingTokens.delete(normalizedToken);
+    connectingTokens.delete(tokenConnectionKey);
     if (requestedNameKey) connectingAccountNames.delete(requestedNameKey);
   }
   const generatedAlias = /^account-\d+$/i.test(finalName);
@@ -6534,5 +6538,5 @@ Object.assign(module.exports, { timedRoomConflict, restoreTimedRoomOverride, cla
 Object.assign(module.exports, { connectedTimedRoomAccounts });
 Object.assign(module.exports, { isInvalidCredentialError, isInvalidCredentialClose });
 Object.assign(module.exports, { markTokenChanged });
-Object.assign(module.exports, { normalizeDiscordTokenInput, formatDiscordConnectionError });
+Object.assign(module.exports, { normalizeDiscordTokenInput, connectionTokenKey, formatDiscordConnectionError });
 Object.assign(module.exports, { listDataFiles, renameAccountRecordMap, removeAccountRecordByName, uniqueSavedAccountName, renamePersistedAccount, forgetPersistedAccount, persistConnectedAccounts });
