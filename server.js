@@ -4376,13 +4376,15 @@ async function connectOneWithRetry(token, name) {
       const kind = discordErrorKind(error);
       if (kind === 'invalid-credential' || isCaptchaChallengeError(error)) break;
       if (kind === 'rate-limit') {
-        const retryAfterMs = Math.max(5000, Number(error?.retryAfterMs || 0));
-        await new Promise((resolve) => setTimeout(resolve, Math.min(retryAfterMs, 60_000)));
+        // Retry-After is authoritative. Never retry before Discord's requested
+        // delay; when Discord omits it, use a conservative fallback delay.
+        const retryAfterMs = Math.max(1000, discordRetryAfterMs(error) || 5000);
+        console.warn(`[discord] rate limited during login; retrying after ${retryAfterMs}ms`);
+        await new Promise((resolve) => setTimeout(resolve, retryAfterMs));
         continue;
       }
       if (attempt < maxAttempts - 1) {
-        const base = Math.min(30_000, 1000 * (2 ** attempt));
-        const delay = base + Math.floor(Math.random() * 750);
+        const delay = retryDelayWithJitter(attempt, 1000, 30_000);
         console.warn(`[discord] temporary connection failure; retrying in ${delay}ms`);
         await new Promise((resolve) => setTimeout(resolve, delay));
       }
