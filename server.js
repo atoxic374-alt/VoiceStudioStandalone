@@ -87,6 +87,29 @@ const MEDIA_RETRY_STATE_FILE = path.join(DATA_DIR, 'media-retry-state.json');
 const PORTABLE_BACKUP_FILE = path.join(DATA_DIR, 'voice-studio-portable-backup.json');
 const PORTABLE_BACKUP_MARKER = path.join(DATA_DIR, '.voice-studio-portable-backup-applied');
 fs.mkdirSync(DATA_DIR, { recursive: true });
+const { createHumanBehaviorSuite } = require('./humanBehaviorModule');
+const humanSuite = createHumanBehaviorSuite({
+  dataDir: DATA_DIR,
+  profileSecret: process.env.DATA_ENCRYPTION_KEY || process.env.APP_PASSWORD || 'voice-studio-profiles',
+  loginQueue: {
+    minGapMs: 1400,
+    maxGapMs: 3800,
+    maxAttempts: 4,
+    baseBackoffMs: 1500,
+    maxBackoffMs: 45_000,
+  },
+});
+const humanSimulator = humanSuite?.simulator || null;
+
+async function applyHumanStepPause(accountKey, kind, fallbackMs, isStillValid = () => true) {
+  if (!isStillValid()) return false;
+  const waitMs = humanSimulator && typeof humanSimulator.stepDelayMs === 'function'
+    ? humanSimulator.stepDelayMs(accountKey, kind, fallbackMs)
+    : Math.max(150, Number(fallbackMs) || 600);
+  await new Promise((resolve) => setTimeout(resolve, waitMs));
+  return isStillValid();
+}
+
 const BUILD_FILES = ['server.js', 'package.json', 'public/app.js', 'public/index.html', 'public/styles.css', 'public/playing.css'];
 function getBuildVersion() {
   return crypto.createHash('sha256').update(BUILD_FILES.map((file) => {
@@ -1943,6 +1966,15 @@ async function startDiscordAccountRotation(client, message, account, rawIds) {
   persistAutomationTasks();
   emitLive('task.started', { id: rotation.id, taskType: 'rotation', accounts: [account], guildId, channels: rooms });
   try {
+    const canProceedFirstMove = await applyHumanStepPause(
+      account,
+      'rotStep',
+      1200,
+      () => !abandonIfSuperseded() && isRotationCurrent()
+    );
+    if (!canProceedFirstMove) {
+      return { ok: false, error: 'تم استبدال هذه المهمة بأمر rot أحدث' };
+    }
     const current = voiceSessions.get(sessionKey(account, guildId));
     const preferred = rotationPreferredChannel(account, rotation, 0);
     let roomResult = await moveRotationAccount(account, rotation, preferred, normalizeVoiceState(current || {}));
@@ -2028,6 +2060,13 @@ async function startDiscordAccountRotation(client, message, account, rawIds) {
         try {
           const results = await mapWithConcurrency(dueAccounts, 1, async (name) => {
             if (rotationAccountPaused(rotation, name)) return { name, ok: true, skipped: true, paused: true };
+            const proceedTick = await applyHumanStepPause(
+              name,
+              'rotStep',
+              1100,
+              () => Boolean(rotation.active) && rotations.get(rotation.id) === rotation && !rotationAccountPaused(rotation, name)
+            );
+            if (!proceedTick) return { name, ok: true, skipped: true, paused: rotationAccountPaused(rotation, name) };
             const latest = voiceSessions.get(sessionKey(name, guildId));
             const target = rotationPreferredChannel(name, rotation, 0);
             const moved = await moveRotationAccount(name, rotation, target, normalizeVoiceState(latest || {}));
@@ -2067,6 +2106,17 @@ async function startDiscordAccountRotation(client, message, account, rawIds) {
       }
       cycle.running = true;
       try {
+        const proceedCycle = await applyHumanStepPause(
+          account,
+          'rotStep',
+          950,
+          () => Boolean(cycle.active) && stateCycles.get(cycle.id) === cycle && !rotationAccountPaused(cycle, account)
+        );
+        if (!proceedCycle) {
+          cycle.nextAt = Date.now() + cycle.intervalMs;
+          persistAutomationTasks();
+          return;
+        }
         const history = cycle.stateHistory[account] || [];
         const index = nextStateIndex(cycle.states, history);
         const result = await withResultRetry(() => withAccountLock(account, () => executeStateForAccount(account, cycle, cycle.states[index], cycle.runToken)));
@@ -2260,6 +2310,18 @@ async function handlePlayingDiscordCommand(client, message) {
         accepted = pauseResults.every((result) => result.ok);
         if (!accepted) resultReason = 'one_or_more_automation_tasks_failed_to_pause';
         if (accepted) {
+          const stillOff = await applyHumanStepPause(
+            rotationAccount,
+            'offStep',
+            500,
+            () => automationTasks.every((task) => task.active === false || rotationAccountPaused(task, rotationAccount))
+          );
+          if (!stillOff) {
+            accepted = false;
+            resultReason = 'off_cancelled_by_state_change';
+          }
+        }
+        if (accepted) {
           const guildIds = new Set(automationTasks.map((task) => String(task.guildId || '')).filter(Boolean));
           for (const session of voiceSessions.values()) {
             if (session.name === rotationAccount && session.guildId) guildIds.add(String(session.guildId));
@@ -2330,6 +2392,16 @@ async function handlePlayingDiscordCommand(client, message) {
             resultReason = 'no_saved_voice_room_for_resume';
             console.log(`[playing-command] on rejected account=${rotationAccount} no voice room saved for state-cycle resume`);
           } else {
+            const canResumeCycleOnly = await applyHumanStepPause(
+              rotationAccount,
+              'onStep',
+              750,
+              () => !timedRoomAccountLocked(rotationAccount) && cycleTasks.some((task) => task.active !== false && stateCycles.get(task.id) === task)
+            );
+            if (!canResumeCycleOnly) {
+              accepted = false;
+              resultReason = 'on_aborted_during_human_delay';
+            } else {
             const moved = await moveAccount(rotationAccount, guildId, target.channelId, {
               ...normalizeVoiceState(target.voiceState || current || {}),
               operationType: 'cycle',
@@ -2345,6 +2417,7 @@ async function handlePlayingDiscordCommand(client, message) {
               }
               persistAutomationTasks();
             }
+            }
           }
         }
       } else {
@@ -2357,7 +2430,19 @@ async function handlePlayingDiscordCommand(client, message) {
             result = { ok: false, error: 'Rotation did not finish its current move before the resume timeout' };
           }
         }
-        if (wasRotationPaused && result.ok) result = await resumeRotationAccount(rotationTask, rotationAccount);
+        if (wasRotationPaused && result.ok) {
+          const canResumeRotation = await applyHumanStepPause(
+            rotationAccount,
+            'onStep',
+            750,
+            () => !timedRoomAccountLocked(rotationAccount) && (!rotationTask || rotations.get(rotationTask.id) === rotationTask)
+          );
+          if (!canResumeRotation) {
+            result = { ok: false, error: 'on_aborted_during_human_delay' };
+          } else {
+            result = await resumeRotationAccount(rotationTask, rotationAccount);
+          }
+        }
         const rotationStillCurrent = !rotationTask || rotations.get(rotationTask.id) === rotationTask;
         const rotationRemainsResumed = !rotationTask || !rotationAccountPaused(rotationTask, rotationAccount);
         accepted = rotationStillCurrent && rotationRemainsResumed && result.ok && (!result.move || result.move.ok === true);
@@ -5188,33 +5273,51 @@ async function connectOne(token, name) {
   }
   connectingTokens.add(tokenConnectionKey);
   if (requestedNameKey) connectingAccountNames.add(requestedNameKey);
-  const client = new Client({
-    checkUpdate: false,
-    fetchAllMembers: false,
-    // Playing scans at most the newest 50 messages per channel. Bound this
-    // reconstructible cache to that same window and expire old cache entries;
-    // this never deletes Discord messages or persisted accounts/sessions.
-    makeCache: Options.cacheWithLimits({ ...Options.defaultMakeCacheSettings, MessageManager: 50 }),
-    sweepers: { ...Options.defaultSweeperSettings, messages: { interval: 300, lifetime: 1800 } },
-  });
+  const profileAccountName = finalName || tokenConnectionKey;
+  const clientOptions = humanSuite.profiles.makeClientOptions(
+    profileAccountName,
+    {
+      checkUpdate: false,
+      fetchAllMembers: false,
+      // Playing scans at most the newest 50 messages per channel. Bound this
+      // reconstructible cache to that same window and expire old cache entries;
+      // this never deletes Discord messages or persisted accounts/sessions.
+      makeCache: Options.cacheWithLimits({ ...Options.defaultMakeCacheSettings, MessageManager: 50 }),
+      sweepers: { ...Options.defaultSweeperSettings, messages: { interval: 300, lifetime: 1800 } },
+    },
+    { token: normalizedToken }
+  );
+  const client = new Client(clientOptions);
   try {
-    // Validate through REST first. Revoked tokens fail here without allocating
-    // a Gateway/WebSocket session, which is much cheaper during bulk restore.
-    const response = await fetch('https://discord.com/api/v10/users/@me', {
-      headers: { Authorization: normalizedToken },
-      signal: AbortSignal.timeout(DISCORD_PREFLIGHT_TIMEOUT_MS),
-    });
-    if (!response.ok) {
-      const error = new Error(response.status === 401
-        ? 'Invalid Discord token: Discord rejected the token or it was revoked'
-        : `Discord token preflight failed (HTTP ${response.status})`);
-      error.status = response.status;
-      const retryAfterSeconds = Number(response.headers?.get?.('retry-after') || 0);
-      if (response.status === 429 && retryAfterSeconds > 0) error.retryAfterMs = retryAfterSeconds * 1000;
-      if (response.status === 401) error.code = 40001;
-      throw error;
-    }
-    await client.login(normalizedToken);
+    await humanSuite.loginQueue.enqueue(
+      async () => {
+        // Validate through REST first. Revoked tokens fail here without allocating
+        // a Gateway/WebSocket session, which is much cheaper during bulk restore.
+        const response = await fetch('https://discord.com/api/v10/users/@me', {
+          headers: {
+            Authorization: normalizedToken,
+            ...(clientOptions.http?.headers || {}),
+          },
+          signal: AbortSignal.timeout(DISCORD_PREFLIGHT_TIMEOUT_MS),
+        });
+        if (!response.ok) {
+          const error = new Error(response.status === 401
+            ? 'Invalid Discord token: Discord rejected the token or it was revoked'
+            : `Discord token preflight failed (HTTP ${response.status})`);
+          error.status = response.status;
+          const retryAfterSeconds = Number(response.headers?.get?.('retry-after') || 0);
+          if (response.status === 429 && retryAfterSeconds > 0) error.retryAfterMs = retryAfterSeconds * 1000;
+          if (response.status === 401) {
+            error.code = 40001;
+            error.nonRetryable = true;
+          }
+          throw error;
+        }
+        await client.login(normalizedToken);
+        await humanSuite.behavior.pauseAfterReady(client);
+      },
+      { accountName: profileAccountName }
+    );
   } catch (error) {
     // login() can fail before the client reaches the ready state. Always
     // destroy that partially-created client so failed attempts do not retain
@@ -5236,6 +5339,9 @@ async function connectOne(token, name) {
     } else finalName = preferredName;
   }
   finalName = uniqueSavedAccountName(finalName, normalizedToken);
+  if (finalName && finalName !== profileAccountName) {
+    humanSuite.profiles.migrateAccountName(profileAccountName, finalName);
+  }
   const duplicateName = [...clients.keys()].find((accountName) => accountName.toLowerCase() === finalName.toLowerCase());
   if (duplicateName) {
     try { await client.destroy(); } catch {}
