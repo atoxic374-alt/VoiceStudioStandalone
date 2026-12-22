@@ -2545,6 +2545,15 @@ function isInvalidCredentialError(error) {
   const text = String(error?.error || error?.message || error || '').toLowerCase();
   return status === 401 || code === 40001 || code === 4004 || /invalid token|token[_ -]invalid|improper token|token is invalid|incorrect login details/.test(text);
 }
+function discordErrorKind(error) {
+  const status = Number(error?.status || error?.statusCode || error?.httpStatus || error?.response?.status || 0);
+  const code = Number(error?.code || error?.rawError?.code || error?.closeCode || 0);
+  const text = String(error?.error || error?.message || error || '').toLowerCase();
+  if (status === 401 || code === 40001 || code === 4004 || /invalid token|token[_ -]invalid|improper token|token is invalid|incorrect login details/.test(text)) return 'invalid-credential';
+  if (status === 429 || code === 4008 || /rate.?limit|too many requests|http.?429/.test(text)) return 'rate-limit';
+  if (status >= 500 || /timeout|timed out|aborted|fetch failed|econnreset|enotfound|network|socket|gateway/.test(text)) return 'temporary';
+  return 'unknown';
+}
 function isInvalidCredentialClose(event) {
   return Number(event?.code ?? event?.closeCode ?? 0) === 4004;
 }
@@ -4354,30 +4363,42 @@ async function connectOneWithRetry(token, name) {
   const normalizedToken = normalizeDiscordTokenInput(token);
   if (!normalizedToken) throw new Error('أدخل بيانات اعتماد Discord للمتابعة.');
   if (/[\r\n\t]/.test(normalizedToken)) throw new Error('أزل فواصل الأسطر أو علامات الاقتباس الزائدة وأدخل بيانات اعتماد واحدة فقط.');
-  let lastError;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  const maxAttempts = 4;
+  let lastError = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try { return await connectOne(normalizedToken, name); }
     catch (error) {
       lastError = error;
-      // A temporary gateway/network/rate-limit failure is not evidence that
-      // Discord rotated or revoked the token. Do not label or destroy the
-      // account for that case; the caller can retry it later.
-      if (isInvalidCredentialError(error) || isCaptchaChallengeError(error) || isRateLimitFailure(error)) break;
-      if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 500));
+      const kind = discordErrorKind(error);
+      if (kind === 'invalid-credential' || isCaptchaChallengeError(error)) break;
+      if (kind === 'rate-limit') {
+        const retryAfterMs = Math.max(5000, Number(error?.retryAfterMs || 0));
+        await new Promise((resolve) => setTimeout(resolve, Math.min(retryAfterMs, 60_000)));
+        continue;
+      }
+      if (attempt < maxAttempts - 1) {
+        const base = Math.min(30_000, 1000 * (2 ** attempt));
+        const delay = base + Math.floor(Math.random() * 750);
+        console.warn(`[discord] temporary connection failure; retrying in ${delay}ms`);
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
     }
   }
   const finalName = String(name || '').trim().slice(0, 48) || `account-${clients.size + 1}`;
-  if (isInvalidCredentialError(lastError)) {
+  const kind = discordErrorKind(lastError);
+  if (kind === 'invalid-credential') {
     markTokenChanged(finalName, normalizedToken, lastError);
-    throw new Error(formatDiscordConnectionError(lastError));
+    throw new Error('رفض Discord بيانات الاعتماد أو تم إبطال التوكن. لن تتم إعادة المحاولة تلقائيًا.');
   }
   if (isCaptchaChallengeError(lastError)) {
     const verificationError = new Error(formatDiscordConnectionError(lastError));
     recordFailedAccount(finalName, normalizedToken, verificationError, 'verification-required');
     throw verificationError;
   }
-  recordFailedAccount(finalName, normalizedToken, lastError, isRateLimitFailure(lastError) ? 'rate-limited' : 'connection-failed');
-  throw new Error(formatDiscordConnectionError(lastError));
+  recordFailedAccount(finalName, normalizedToken, lastError, kind === 'rate-limit' ? 'rate-limited' : 'connection-failed');
+  throw new Error(kind === 'rate-limit'
+    ? 'Discord يحد من محاولات الاتصال حاليًا. تم الاحتفاظ بالتوكن دون حذفه؛ انتظر ثم أعد المحاولة.'
+    : 'فشل اتصال مؤقت مع Discord. تم الاحتفاظ بالحساب والتوكن دون اعتباره ملغى.');
 }
 function rotationControlledAccounts(guildId) {
   const controlled = new Set();
@@ -5233,10 +5254,11 @@ async function connectOne(token, name) {
   client.on?.('shardResume', onGatewayReady);
   const onShardDisconnect = (event) => {
     if (isInvalidCredentialClose(event)) {
-      const error = Object.assign(new Error('Discord closed the Gateway because the account token is invalid'), { code: 4004 });
+      const error = Object.assign(new Error('Discord rejected the account credentials'), { code: 4004, discordCloseCode: 4004 });
       markTokenChanged(finalName, normalizedToken, error);
       return;
     }
+    entry.lastError = `Gateway disconnected with code ${Number(event?.code ?? event?.closeCode ?? 0) || 'unknown'}`;
     reportGatewayHealth();
   };
   client.on?.('shardDisconnect', onShardDisconnect);
