@@ -1194,3 +1194,13 @@ body:has(.side-nav-item[data-section="playing"].is-active) .playing-card {
 
 .operation-account.is-pending { border-color: rgba(255, 196, 99, .45); background: rgba(255, 196, 99, .06); }
 .operation-loader.is-pending { border-color: rgba(255, 196, 99, .55); border-top-color: #ffc463; animation: none; }
+
+/* English copy inside the RTL layout: keep its punctuation in place, aligned to the page side. */
+.hero-block p, .join-server-note, .membership-check-head small, .resource-note, .resource-platform-note span { unicode-bidi: plaintext; }
+[dir="rtl"] :is(.hero-block p, .join-server-note, .membership-check-head small, .resource-note, .resource-platform-note span) { text-align: right; }
+.setup-card { padding-bottom: 24px; }
+/* The "SERVER" tag is wrong for an account picker and squeezes the account name. */
+.join-server-form .custom-select-trigger::before { content: none; }
+.join-server-form { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
+.join-server-form .custom-select-trigger > span { unicode-bidi: plaintext; }
+@media (max-width: 690px) { .join-server-form { grid-template-columns: 1fr; } }
