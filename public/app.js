@@ -489,6 +489,72 @@ async function loadClients(preferred = '') {
   await loadAutomationCatalog();
   state.dashboardInitialized = true;
 }
+
+async function loadAccountSessionContext(accountName = '') {
+  const targetAccount = String(accountName || $('#joinServerAccount')?.value || state.selectedAccount || '').trim();
+  if (!targetAccount) return;
+  try {
+    const data = await api(`/api/accounts/${encodeURIComponent(targetAccount)}/session-context`);
+    const ctx = data.context || {};
+    if ($('#sessionContextSessionId')) $('#sessionContextSessionId').value = ctx.sessionId || '';
+    const cookieStr = ctx.cookies?.rawHeader || (ctx.cookieKeys && ctx.cookieKeys.length ? ctx.cookieKeys.map((k) => `${k}=<set>`).join('; ') : '');
+    if ($('#sessionContextCookies')) $('#sessionContextCookies').value = cookieStr;
+    if ($('#sessionContextProps')) $('#sessionContextProps').value = ctx.contextProperties ? JSON.stringify(ctx.contextProperties) : '{}';
+    const proxyLabel = ctx.proxyContext?.label || ctx.proxyContext?.endpointHost || ctx.proxyContext?.ipHint || '';
+    if ($('#sessionContextProxy')) $('#sessionContextProxy').value = proxyLabel;
+    const summaryText = `Session: ${ctx.sessionId || '—'} · Cookies: ${ctx.hasCookies ? (ctx.cookieKeys || []).join(', ') || 'set' : 'none'} · Proxy: ${ctx.proxyContext?.enabled ? (proxyLabel || 'enabled') : 'direct'}`;
+    feedback('#sessionContextSummary', summaryText, 'success');
+  } catch (error) {
+    feedback('#sessionContextSummary', error.message || 'Unable to load session context.', 'error');
+  }
+}
+
+async function saveAccountSessionContext() {
+  const targetAccount = String($('#joinServerAccount')?.value || state.selectedAccount || '').trim();
+  if (!targetAccount) {
+    feedback('#sessionContextSummary', 'Select an account first.', 'error');
+    return;
+  }
+  const sessionId = String($('#sessionContextSessionId')?.value || '').trim();
+  const rawCookies = String($('#sessionContextCookies')?.value || '').trim();
+  const rawProps = String($('#sessionContextProps')?.value || '').trim();
+  const rawProxy = String($('#sessionContextProxy')?.value || '').trim();
+
+  let contextProperties = undefined;
+  if (rawProps) {
+    try {
+      contextProperties = JSON.parse(rawProps);
+    } catch {
+      feedback('#sessionContextSummary', 'Context properties must be valid JSON.', 'error');
+      return;
+    }
+  }
+
+  let cookies = undefined;
+  if (rawCookies) {
+    if (rawCookies.startsWith('{')) {
+      try { cookies = JSON.parse(rawCookies); } catch { cookies = { rawHeader: rawCookies }; }
+    } else {
+      cookies = { rawHeader: rawCookies };
+    }
+  }
+
+  const proxyContext = rawProxy
+    ? { enabled: true, label: rawProxy, endpointHost: rawProxy }
+    : { enabled: false, label: '', endpointHost: '' };
+
+  try {
+    const data = await api(`/api/accounts/${encodeURIComponent(targetAccount)}/session-context`, {
+      method: 'PUT',
+      body: JSON.stringify({ sessionId, cookies, contextProperties, proxyContext }),
+    });
+    const ctx = data.context || {};
+    feedback('#sessionContextSummary', `Saved context for ${targetAccount} (session: ${ctx.sessionId || '—'}).`, 'success');
+  } catch (error) {
+    feedback('#sessionContextSummary', error.message || 'Failed to save session context.', 'error');
+  }
+}
+
 async function joinDiscordServer(event) {
   event.preventDefault();
   if (state.busy.has('join-server')) return;
@@ -1451,6 +1517,10 @@ function init() {
 }
 init();
 $('#joinServerForm')?.addEventListener('submit', joinDiscordServer);
+$('#joinServerAccount')?.addEventListener('change', (e) => loadAccountSessionContext(e.target?.value));
+$('#refreshSessionContextButton')?.addEventListener('click', () => loadAccountSessionContext());
+$('#saveSessionContextButton')?.addEventListener('click', saveAccountSessionContext);
+setTimeout(() => loadAccountSessionContext(), 300);
 $('#checkMembershipButton')?.addEventListener('click', checkServerMembership);
 $('#joinSelectedServerButton')?.addEventListener('click', joinSelectedAccountsToServer);
 $('#selectAllMembershipAccounts')?.addEventListener('click', () => { document.querySelectorAll('#membershipAccountList input[type="checkbox"]').forEach((input) => { input.checked = true; }); updateMembershipControls(); });
