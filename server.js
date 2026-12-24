@@ -5271,8 +5271,6 @@ async function connectOne(token, name) {
     const existingName = [...clients.keys()].find((accountName) => accountName.toLocaleLowerCase() === requestedNameKey);
     if (existingName) throw new Error(`An account named ${existingName} is already connected`);
   }
-  connectingTokens.add(tokenConnectionKey);
-  if (requestedNameKey) connectingAccountNames.add(requestedNameKey);
   const profileAccountName = finalName || tokenConnectionKey;
   const clientOptions = humanSuite.profiles.makeClientOptions(
     profileAccountName,
@@ -5288,6 +5286,10 @@ async function connectOne(token, name) {
     { token: normalizedToken }
   );
   const client = new Client(clientOptions);
+  // Reserve only once nothing before the try can throw, or a failure would leave
+  // the account stuck as "in progress" until the server restarts.
+  connectingTokens.add(tokenConnectionKey);
+  if (requestedNameKey) connectingAccountNames.add(requestedNameKey);
   try {
     await humanSuite.loginQueue.enqueue(
       async () => {
@@ -5770,16 +5772,11 @@ app.post('/api/ts/check-membership', async (req, res) => {
   const guildId = String(invite?.guild?.id || '').trim();
   if (!guildId) return fail(res, new Error('This invite does not point to a Discord server'), 400);
 
-  const results = [];
-  for (const name of accountNames) {
+  const results = await mapWithConcurrency(accountNames, 6, async (name) => {
     const client = getClient(name);
-    if (!client) {
-      results.push({ name, ok: false, error: 'Account is not connected' });
-      continue;
-    }
+    if (!client) return { name, ok: false, error: 'Account is not connected' };
     if (pendingServerJoins.has(name.toLocaleLowerCase())) {
-      results.push({ name, ok: false, error: 'A server join is currently running for this account' });
-      continue;
+      return { name, ok: false, error: 'A server join is currently running for this account' };
     }
     try {
       let guild = client.guilds?.cache?.get?.(guildId) || null;
@@ -5788,7 +5785,7 @@ app.post('/api/ts/check-membership', async (req, res) => {
         guild = guilds?.get?.(guildId) || client.guilds?.cache?.get?.(guildId) || null;
       }
       const member = Boolean(guild);
-      results.push({
+      return {
         name,
         ok: true,
         member,
@@ -5796,11 +5793,11 @@ app.post('/api/ts/check-membership', async (req, res) => {
         status: member ? 'already_member' : 'not_member',
         guild: { id: guildId, name: String(guild?.name || invite.guild?.name || 'Discord server') },
         message: member ? 'Already a member — skipped' : 'Not a member — no join was attempted',
-      });
+      };
     } catch (error) {
-      results.push({ name, ok: false, error: discordErrorDetails(error, 'Membership check failed') });
+      return { name, ok: false, error: discordErrorDetails(error, 'Membership check failed') };
     }
-  }
+  });
   const summary = {
     total: results.length,
     members: results.filter((item) => item.ok && item.member).length,

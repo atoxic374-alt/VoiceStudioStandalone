@@ -540,6 +540,15 @@ function createHumanBehaviorSuite(options = {}) {
   const simulator = new HumanBehaviorSimulator({ profileStore, loginQueue, ...options });
 
   return {
+    // server.js calls these while connecting. Accounts connect with the options
+    // they are given and no made-up device identity, so a rename moves nothing.
+    profiles: {
+      makeClientOptions: (accountName, baseOptions = {}) => ({ ...baseOptions }),
+      migrateAccountName: () => {},
+    },
+    behavior: {
+      pauseAfterReady: () => sleep(1000),
+    },
     profileStore,
     loginQueue,
     simulator,
