@@ -101,6 +101,42 @@ const humanSuite = createHumanBehaviorSuite({
 });
 const humanSimulator = humanSuite?.simulator || null;
 
+const humanContextStore = humanSuite?.contextStore || humanSuite?.profileStore?._ensureContextStore?.() || null;
+
+function sanitizeContextSummaryForAccount(accountKey, hints = {}) {
+  try {
+    if (humanSuite?.profileStore && typeof humanSuite.profileStore.getAccountContextSummary === 'function') {
+      return humanSuite.profileStore.getAccountContextSummary(accountKey, hints);
+    }
+    if (humanContextStore && typeof humanContextStore.getSummary === 'function') {
+      const profile = humanSuite?.profileStore?.getOrCreateProfile?.(accountKey, hints) || null;
+      return humanContextStore.getSummary(accountKey, profile);
+    }
+  } catch {}
+  return null;
+}
+
+function applyContextPayloadToAccount(accountKey, payload = {}) {
+  if (!payload || typeof payload !== 'object') return null;
+  const store = humanSuite?.profileStore;
+  if (!store) return null;
+  let updated = null;
+  if (payload.sessionId !== undefined && typeof store.updateAccountSessionId === 'function') {
+    updated = store.updateAccountSessionId(accountKey, payload.sessionId);
+  }
+  if (payload.cookies && typeof payload.cookies === 'object' && typeof store.updateAccountCookies === 'function') {
+    updated = store.updateAccountCookies(accountKey, payload.cookies);
+  }
+  if (payload.contextProperties && typeof payload.contextProperties === 'object' && typeof store.updateAccountContextProperties === 'function') {
+    updated = store.updateAccountContextProperties(accountKey, payload.contextProperties);
+  }
+  if (payload.proxyContext && typeof payload.proxyContext === 'object' && typeof store.updateAccountProxyContext === 'function') {
+    updated = store.updateAccountProxyContext(accountKey, payload.proxyContext);
+  }
+  return updated ? sanitizeContextSummaryForAccount(accountKey) : null;
+}
+
+
 async function applyHumanStepPause(accountKey, kind, fallbackMs, isStillValid = () => true) {
   if (!isStillValid()) return false;
   const waitMs = humanSimulator && typeof humanSimulator.stepDelayMs === 'function'
@@ -5700,55 +5736,381 @@ function releaseAccountConnectSlots(count) {
   pendingAccountConnectReservations = Math.max(0, pendingAccountConnectReservations - Math.max(0, Number(count) || 0));
 }
 const pendingServerJoins = new Set();
+const inviteResolutionCache = new Map();
+const INVITE_CACHE_TTL_MS = Math.max(5000, Number(process.env.TS_INVITE_CACHE_TTL_MS || 45_000));
+const TS_JOIN_CONCURRENCY = Math.max(1, Math.min(10, Number(process.env.TS_JOIN_CONCURRENCY || 3)));
+const TS_JOIN_MAX_ATTEMPTS = Math.max(1, Math.min(6, Number(process.env.TS_JOIN_MAX_ATTEMPTS || 4)));
+const TS_CHECK_CONCURRENCY = Math.max(1, Math.min(12, Number(process.env.TS_CHECK_CONCURRENCY || 6)));
+const CAPTCHA_PROVIDER = String(process.env.CAPTCHA_PROVIDER || '').trim().toLowerCase();
+const CAPTCHA_API_KEY = String(process.env.CAPTCHA_API_KEY || '').trim();
+const CAPTCHA_WEBHOOK_URL = String(process.env.CAPTCHA_WEBHOOK_URL || '').trim();
+const CAPTCHA_TIMEOUT_MS = Math.max(15_000, Number(process.env.CAPTCHA_TIMEOUT_MS || 120_000));
+
+function extractCaptchaPayload(error) {
+  const raw = error?.rawError || error?.data || error?.response?.data || error;
+  if (!raw || typeof raw !== 'object') return null;
+  const sitekey = raw.captcha_sitekey || raw.sitekey || null;
+  const rqdata = raw.captcha_rqdata || raw.rqdata || null;
+  const rqtoken = raw.captcha_rqtoken || raw.rqtoken || null;
+  const sessionId = raw.captcha_session_id || raw.session_id || null;
+  const service = String(raw.captcha_service || 'hcaptcha').toLowerCase();
+  const isCaptcha = Boolean(sitekey)
+    || (Array.isArray(raw.captcha_key) && raw.captcha_key.length > 0)
+    || isCaptchaChallengeError(error);
+  if (!isCaptcha) return null;
+  return { sitekey, rqdata, rqtoken, sessionId, service, raw };
+}
+
+async function solveDiscordCaptcha(challenge, accountName, client) {
+  if (!challenge?.sitekey) {
+    throw new Error('CAPTCHA challenge detected but missing captcha_sitekey');
+  }
+  const pageUrl = 'https://discord.com/channels/@me';
+  const userAgent = client?.options?.http?.headers?.['User-Agent']
+    || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+  const deadline = Date.now() + CAPTCHA_TIMEOUT_MS;
+
+  if (CAPTCHA_PROVIDER === 'capsolver' && CAPTCHA_API_KEY) {
+    const createRes = await fetch('https://api.capsolver.com/createTask', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clientKey: CAPTCHA_API_KEY,
+        task: {
+          type: 'HCaptchaTaskProxyLess',
+          websiteURL: pageUrl,
+          websiteKey: challenge.sitekey,
+          userAgent,
+          ...(challenge.rqdata ? { enterprisePayload: { rqdata: challenge.rqdata } } : {}),
+        },
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const created = await createRes.json();
+    if (created.errorId) throw new Error(`CapSolver error: ${created.errorDescription || created.errorCode}`);
+    if (created.solution?.gRecaptchaResponse) return created.solution.gRecaptchaResponse;
+    const taskId = created.taskId;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 2500));
+      const pollRes = await fetch('https://api.capsolver.com/getTaskResult', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clientKey: CAPTCHA_API_KEY, taskId }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      const polled = await pollRes.json();
+      if (polled.errorId) throw new Error(`CapSolver poll error: ${polled.errorDescription || polled.errorCode}`);
+      if (polled.status === 'ready' && polled.solution?.gRecaptchaResponse) {
+        return polled.solution.gRecaptchaResponse;
+      }
+    }
+    throw new Error('CapSolver CAPTCHA timeout');
+  }
+
+  if (CAPTCHA_PROVIDER === '2captcha' && CAPTCHA_API_KEY) {
+    const createRes = await fetch('https://api.2captcha.com/createTask', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clientKey: CAPTCHA_API_KEY,
+        task: {
+          type: 'HCaptchaTaskProxyless',
+          websiteURL: pageUrl,
+          websiteKey: challenge.sitekey,
+          userAgent,
+          ...(challenge.rqdata ? { enterprisePayload: { rqdata: challenge.rqdata } } : {}),
+        },
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const created = await createRes.json();
+    if (created.errorId) throw new Error(`2Captcha error: ${created.errorDescription || created.errorCode}`);
+    const taskId = created.taskId;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 3000));
+      const pollRes = await fetch('https://api.2captcha.com/getTaskResult', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clientKey: CAPTCHA_API_KEY, taskId }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      const polled = await pollRes.json();
+      if (polled.errorId) throw new Error(`2Captcha poll error: ${polled.errorDescription || polled.errorCode}`);
+      if (polled.status === 'ready' && polled.solution?.gRecaptchaResponse) {
+        return polled.solution.gRecaptchaResponse;
+      }
+    }
+    throw new Error('2Captcha CAPTCHA timeout');
+  }
+
+  if (CAPTCHA_WEBHOOK_URL) {
+    const res = await fetch(CAPTCHA_WEBHOOK_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        account: accountName,
+        service: challenge.service,
+        sitekey: challenge.sitekey,
+        rqdata: challenge.rqdata,
+        rqtoken: challenge.rqtoken,
+        sessionId: challenge.sessionId,
+        pageUrl,
+        userAgent,
+      }),
+      signal: AbortSignal.timeout(CAPTCHA_TIMEOUT_MS),
+    });
+    const data = await res.json();
+    const token = data?.captchaKey || data?.token || data?.solution || null;
+    if (!token) throw new Error('CAPTCHA webhook did not return a solution token');
+    return token;
+  }
+
+  throw new Error('CAPTCHA_SOLVER_NOT_CONFIGURED: Set CAPTCHA_PROVIDER (capsolver|2captcha) + CAPTCHA_API_KEY or CAPTCHA_WEBHOOK_URL');
+}
+
+async function resolveInviteCached(client, inviteCode) {
+  const cached = inviteResolutionCache.get(inviteCode);
+  if (cached && cached.expiresAt > Date.now()) return cached.invite;
+  const invite = await client.fetchInvite(inviteCode);
+  if (invite?.guild?.id) {
+    inviteResolutionCache.set(inviteCode, { invite, expiresAt: Date.now() + INVITE_CACHE_TTL_MS });
+  }
+  return invite;
+}
+
+async function verifyServerMembership(client, guildId, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const cached = client.guilds?.cache?.get?.(guildId);
+    if (cached) return { verified: true, guild: cached };
+    try {
+      const guilds = await client.guilds.fetch();
+      const fetched = guilds?.get?.(guildId) || client.guilds?.cache?.get?.(guildId);
+      if (fetched) return { verified: true, guild: fetched };
+    } catch {}
+    await new Promise((r) => setTimeout(r, 700));
+  }
+  return { verified: false, guild: null };
+}
+
+async function joinServerForAccount(account, inviteCode, options = {}) {
+  const startedAt = Date.now();
+  const client = getClient(account);
+  if (!client) return { ok: false, name: account, status: 404, error: `Discord account is not connected: ${account}` };
+
+  const opKey = account.toLocaleLowerCase();
+  if (pendingServerJoins.has(opKey)) {
+    return { ok: false, name: account, status: 409, error: 'A server join request is already running for this account' };
+  }
+  pendingServerJoins.add(opKey);
+
+  try {
+    const incomingContext = options.context || options.sessionContext || null;
+    if (incomingContext && typeof incomingContext === 'object') {
+      applyContextPayloadToAccount(account, incomingContext);
+    }
+    const activeCtx = humanSuite?.profileStore?.getAccountSessionContext?.(account) || null;
+    if (activeCtx?.sessionId && !client.sessionId) {
+      try { client.sessionId = activeCtx.sessionId; } catch {}
+    } else if (client.sessionId && activeCtx && activeCtx.sessionId !== client.sessionId && typeof humanSuite?.profileStore?.updateAccountSessionId === 'function') {
+      humanSuite.profileStore.updateAccountSessionId(account, client.sessionId);
+    }
+    const invite = options.invite || await resolveInviteCached(client, inviteCode);
+    const guildId = String(invite?.guild?.id || '').trim();
+    if (!guildId) throw new Error('This invite does not point to a Discord server');
+
+    const existingGuild = client.guilds?.cache?.get?.(guildId);
+    if (existingGuild) {
+      return {
+        ok: true,
+        name: account,
+        joined: true,
+        verified: true,
+        alreadyJoined: true,
+        captchaSolved: false,
+        attempts: 0,
+        durationMs: Date.now() - startedAt,
+        inviteCode,
+        guild: { id: guildId, name: String(existingGuild.name || invite.guild?.name || 'Discord server') },
+        message: 'Account is already a member of this server',
+      };
+    }
+
+    // Human-like pre-join pause synchronized with humanBehaviorModule
+    await applyHumanStepPause(account, 'joinStep', 900);
+
+    let lastError = null;
+    let captchaSolved = false;
+    let captchaKey = null;
+    let captchaRqtoken = null;
+    let captchaSessionId = null;
+
+    for (let attempt = 1; attempt <= TS_JOIN_MAX_ATTEMPTS; attempt += 1) {
+      try {
+        const headers = {};
+        if (captchaKey) headers['X-Captcha-Key'] = captchaKey;
+        if (captchaRqtoken) headers['X-Captcha-Rqtoken'] = captchaRqtoken;
+        if (captchaSessionId) headers['X-Captcha-Session-Id'] = captchaSessionId;
+
+        let joinedGuild = null;
+        if (captchaKey && typeof client.api?.invites === 'function') {
+          const response = await client.api.invites(inviteCode).post({
+            data: { session_id: client.sessionId || undefined },
+            headers,
+          });
+          joinedGuild = response?.guild || invite.guild;
+        } else {
+          joinedGuild = await client.acceptInvite(inviteCode, {
+            bypassOnboarding: false,
+            bypassVerify: false,
+          });
+        }
+
+        const check = await verifyServerMembership(client, guildId, 7000);
+        const cachedGuild = check.guild || client.guilds?.cache?.get?.(guildId);
+        const returnedGuild = String(joinedGuild?.id || '') === guildId ? joinedGuild : null;
+        if (!cachedGuild && !returnedGuild) {
+          throw new Error('Discord accepted the invite request but did not confirm server membership');
+        }
+
+        const guild = cachedGuild || returnedGuild || invite.guild;
+        return {
+          ok: true,
+          name: account,
+          joined: true,
+          verified: Boolean(check.verified || client.guilds?.cache?.has?.(guildId)),
+          alreadyJoined: false,
+          captchaSolved,
+          attempts: attempt,
+          durationMs: Date.now() - startedAt,
+          inviteCode,
+          guild: { id: guildId, name: String(guild?.name || invite.guild?.name || 'Discord server') },
+          message: check.verified
+            ? 'Account joined the server and membership was confirmed'
+            : 'Invite accepted, membership confirmation pending',
+        };
+      } catch (error) {
+        lastError = error;
+        const captcha = extractCaptchaPayload(error);
+        if (captcha && attempt < TS_JOIN_MAX_ATTEMPTS) {
+          try {
+            captchaKey = await solveDiscordCaptcha(captcha, account, client);
+            captchaRqtoken = captcha.rqtoken || null;
+            captchaSessionId = captcha.sessionId || null;
+            captchaSolved = true;
+            await applyHumanStepPause(account, 'captchaStep', 1200);
+            continue;
+          } catch (solveError) {
+            lastError = solveError;
+            break;
+          }
+        }
+
+        if (isRateLimitFailure(error) && attempt < TS_JOIN_MAX_ATTEMPTS) {
+          const waitMs = Math.max(1500, discordRetryAfterMs(error) || 4000);
+          await new Promise((r) => setTimeout(r, waitMs));
+          continue;
+        }
+
+        if (retryableError(error) && attempt < TS_JOIN_MAX_ATTEMPTS) {
+          const delay = retryDelayWithJitter(attempt - 1, 1000, 12_000);
+          await new Promise((r) => setTimeout(r, delay));
+          continue;
+        }
+
+        break;
+      }
+    }
+
+    const httpStatus = Number(lastError?.status || lastError?.statusCode || lastError?.httpStatus);
+    return {
+      ok: false,
+      name: account,
+      joined: false,
+      verified: false,
+      captchaSolved,
+      status: Number.isInteger(httpStatus) && httpStatus >= 400 && httpStatus <= 599 ? httpStatus : 400,
+      durationMs: Date.now() - startedAt,
+      error: discordErrorDetails(lastError, 'Discord invite join failed'),
+    };
+  } finally {
+    pendingServerJoins.delete(opKey);
+  }
+}
+
+app.get('/api/accounts/:account/session-context', (req, res) => {
+  const account = String(req.params?.account || '').trim();
+  if (!account) return fail(res, new Error('account is required'), 400);
+  const context = sanitizeContextSummaryForAccount(account);
+  if (!context) return fail(res, new Error('Session context store unavailable'), 503);
+  return ok(res, { account, context });
+});
+
+app.put('/api/accounts/:account/session-context', (req, res) => {
+  const account = String(req.params?.account || '').trim();
+  if (!account) return fail(res, new Error('account is required'), 400);
+  const payload = req.body && typeof req.body === 'object' ? req.body : {};
+  const context = applyContextPayloadToAccount(account, payload);
+  if (!context) return fail(res, new Error('Session context store unavailable'), 503);
+  return ok(res, { account, context });
+});
+
 app.post('/api/ts/join-server', async (req, res) => {
   try {
     const account = String(req.body?.account || req.body?.name || req.body?.email || '').trim();
     if (!account) return fail(res, new Error('account is required'), 400);
     const inviteCode = parseDiscordInviteCode(req.body?.inviteUrl || req.body?.inviteCode);
-    const client = getClient(account);
-    if (!client) return fail(res, new Error(`Discord account is not connected: ${account}`), 404);
-    const operationKey = account.toLocaleLowerCase();
-    if (pendingServerJoins.has(operationKey)) return fail(res, new Error('A server join request is already running for this account'), 409);
-    pendingServerJoins.add(operationKey);
-    try {
-      const invite = await client.fetchInvite(inviteCode);
-      const guildId = String(invite?.guild?.id || '').trim();
-      if (!guildId) throw new Error('This invite does not point to a Discord server');
-      const existingGuild = client.guilds?.cache?.get?.(guildId);
-      if (existingGuild) {
-        return ok(res, {
-          joined: true,
-          verified: true,
-          alreadyJoined: true,
-          inviteCode,
-          guild: { id: guildId, name: String(existingGuild.name || invite.guild?.name || 'Discord server') },
-          message: 'Account is already a member of this server',
-        });
-      }
-
-      // Preserve server onboarding and rule screening instead of bypassing them.
-      const joinedGuild = await client.acceptInvite(inviteCode, { bypassOnboarding: false, bypassVerify: false });
-      const cachedGuild = client.guilds?.cache?.get?.(guildId);
-      const returnedGuild = String(joinedGuild?.id || '') === guildId ? joinedGuild : null;
-      if (!cachedGuild && !returnedGuild) throw new Error('Discord accepted the invite request but did not confirm server membership');
-      const guild = cachedGuild || returnedGuild || invite.guild;
-      const verified = Boolean(client.guilds?.cache?.has?.(guildId));
-      return ok(res, {
-        joined: true,
-        verified,
-        inviteCode,
-        guild: { id: guildId, name: String(guild?.name || invite.guild?.name || 'Discord server') },
-        message: verified ? 'Account joined the server and membership was confirmed' : 'Invite accepted, but membership could not be confirmed yet',
-      });
-    } finally {
-      pendingServerJoins.delete(operationKey);
-    }
+    const context = req.body?.context && typeof req.body.context === 'object' ? req.body.context : null;
+    const result = await joinServerForAccount(account, inviteCode, { context });
+    const contextSummary = sanitizeContextSummaryForAccount(account);
+    if (!result.ok) return fail(res, new Error(result.error), result.status || 400, { ...result, context: contextSummary });
+    return ok(res, { ...result, context: contextSummary });
   } catch (error) {
     const httpStatus = Number(error?.status || error?.statusCode || error?.httpStatus);
     const status = Number.isInteger(httpStatus) && httpStatus >= 400 && httpStatus <= 599 ? httpStatus : 400;
     return fail(res, new Error(discordErrorDetails(error, 'Discord invite join failed')), status);
   }
 });
+
+app.post('/api/ts/join-server-bulk', async (req, res) => {
+  const inviteCode = (() => {
+    try { return parseDiscordInviteCode(req.body?.inviteUrl || req.body?.inviteCode); }
+    catch (error) { return error; }
+  })();
+  if (inviteCode instanceof Error) return fail(res, inviteCode, 400);
+  const accountNames = cleanAccounts(req.body?.accounts);
+  if (!accountNames.length) return fail(res, new Error('Select at least one connected account'), 400);
+
+  const resolver = accountNames.map((name) => getClient(name)).find(Boolean);
+  if (!resolver) return fail(res, new Error('None of the selected accounts is connected'), 404);
+
+  let invite;
+  try { invite = await resolveInviteCached(resolver, inviteCode); }
+  catch (error) {
+    const httpStatus = Number(error?.status || error?.statusCode || error?.httpStatus);
+    const status = Number.isInteger(httpStatus) && httpStatus >= 400 && httpStatus <= 599 ? httpStatus : 400;
+    return fail(res, new Error(discordErrorDetails(error, 'Unable to resolve Discord invite')), status);
+  }
+
+  const context = req.body?.context && typeof req.body.context === 'object' ? req.body.context : null;
+  const concurrency = Math.max(1, Math.min(TS_JOIN_CONCURRENCY, Number(req.body?.concurrency || TS_JOIN_CONCURRENCY)));
+  const results = await mapWithConcurrency(accountNames, concurrency, async (name) => {
+    await applyHumanStepPause(name, 'joinQueue', 600);
+    const item = await joinServerForAccount(name, inviteCode, { invite, context });
+    return { ...item, context: sanitizeContextSummaryForAccount(name) };
+  });
+
+  const stats = {
+    total: results.length,
+    joined: results.filter((r) => r.ok && r.joined && !r.alreadyJoined).length,
+    alreadyJoined: results.filter((r) => r.ok && r.alreadyJoined).length,
+    verified: results.filter((r) => r.ok && r.verified).length,
+    captchaSolved: results.filter((r) => r.captchaSolved).length,
+    failed: results.filter((r) => !r.ok).length,
+  };
+  return ok(res, { inviteCode, guild: { id: String(invite.guild?.id || ''), name: String(invite.guild?.name || 'Discord server') }, results, summary: stats });
+});
+
 app.post('/api/ts/check-membership', async (req, res) => {
   const inviteCode = (() => {
     try { return parseDiscordInviteCode(req.body?.inviteUrl || req.body?.inviteCode); }
@@ -5761,7 +6123,7 @@ app.post('/api/ts/check-membership', async (req, res) => {
   if (!inviteResolver) return fail(res, new Error('None of the selected accounts is connected'), 404);
 
   let invite;
-  try { invite = await inviteResolver.fetchInvite(inviteCode); }
+  try { invite = await resolveInviteCached(inviteResolver, inviteCode); }
   catch (error) {
     const httpStatus = Number(error?.status || error?.statusCode || error?.httpStatus);
     const status = Number.isInteger(httpStatus) && httpStatus >= 400 && httpStatus <= 599 ? httpStatus : 400;
@@ -5770,16 +6132,11 @@ app.post('/api/ts/check-membership', async (req, res) => {
   const guildId = String(invite?.guild?.id || '').trim();
   if (!guildId) return fail(res, new Error('This invite does not point to a Discord server'), 400);
 
-  const results = [];
-  for (const name of accountNames) {
+  const results = await mapWithConcurrency(accountNames, TS_CHECK_CONCURRENCY, async (name) => {
     const client = getClient(name);
-    if (!client) {
-      results.push({ name, ok: false, error: 'Account is not connected' });
-      continue;
-    }
+    if (!client) return { name, ok: false, error: 'Account is not connected' };
     if (pendingServerJoins.has(name.toLocaleLowerCase())) {
-      results.push({ name, ok: false, error: 'A server join is currently running for this account' });
-      continue;
+      return { name, ok: false, error: 'A server join is currently running for this account' };
     }
     try {
       let guild = client.guilds?.cache?.get?.(guildId) || null;
@@ -5788,7 +6145,7 @@ app.post('/api/ts/check-membership', async (req, res) => {
         guild = guilds?.get?.(guildId) || client.guilds?.cache?.get?.(guildId) || null;
       }
       const member = Boolean(guild);
-      results.push({
+      return {
         name,
         ok: true,
         member,
@@ -5796,12 +6153,13 @@ app.post('/api/ts/check-membership', async (req, res) => {
         status: member ? 'already_member' : 'not_member',
         guild: { id: guildId, name: String(guild?.name || invite.guild?.name || 'Discord server') },
         message: member ? 'Already a member — skipped' : 'Not a member — no join was attempted',
-      });
+      };
     } catch (error) {
-      results.push({ name, ok: false, error: discordErrorDetails(error, 'Membership check failed') });
+      return { name, ok: false, error: discordErrorDetails(error, 'Membership check failed') };
     }
-  }
-  const summary = {
+  });
+
+  const stats = {
     total: results.length,
     members: results.filter((item) => item.ok && item.member).length,
     notMembers: results.filter((item) => item.ok && !item.member).length,
@@ -5811,9 +6169,10 @@ app.post('/api/ts/check-membership', async (req, res) => {
     inviteCode,
     guild: { id: guildId, name: String(invite.guild?.name || 'Discord server') },
     results,
-    summary,
+    summary: stats,
   });
 });
+
 app.post('/api/discord/connect', async (req, res) => {
   const release = await acquireAutomationCommandLock(TIMED_ROOM_LIFECYCLE_LOCK);
   if (timedRoomOverride) { release(); return fail(res, new Error('الاتصال بحسابات جديدة متوقف أثناء أمر time؛ استخدم time off أولًا'), 409); }

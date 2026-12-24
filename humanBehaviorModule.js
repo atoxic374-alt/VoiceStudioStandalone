@@ -108,6 +108,13 @@ function hashKey(input) {
   return crypto.createHash('sha256').update(String(input || '')).digest('hex');
 }
 
+function normalizeAccountKey(accountKey) {
+  const raw = String(accountKey || '').trim();
+  if (!raw) return '';
+  if (/^[a-f0-9]{16}$/i.test(raw)) return raw.toLowerCase();
+  return hashKey(raw).slice(0, 16);
+}
+
 function uniformJitterDelay(baseMs, jitterRatio = 0.25, minMs = 150, maxMs = 600000) {
   const base = Math.max(0, Number(baseMs) || 0);
   const ratio = clamp(Number(jitterRatio) || 0, 0, 0.9);
@@ -191,12 +198,224 @@ function buildHeadersForProfile(profile, extraHeaders = {}) {
   return headers;
 }
 
+class AccountSessionContextStore {
+  constructor(options = {}) {
+    this.filePath =
+      options.contextFilePath ||
+      path.join(path.dirname(options.filePath || DEFAULT_PROFILE_STORE_PATH), 'account-session-contexts.json');
+    this.contexts = {};
+    this._load();
+  }
+
+  _normalizeKey(accountKey) {
+    return normalizeAccountKey(accountKey) || 'default-account';
+  }
+
+  _load() {
+    try {
+      if (!fs.existsSync(this.filePath)) {
+        this.contexts = {};
+        return;
+      }
+      const raw = fs.readFileSync(this.filePath, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && parsed.contexts && typeof parsed.contexts === 'object') {
+        this.contexts = parsed.contexts;
+      } else if (parsed && typeof parsed === 'object') {
+        this.contexts = parsed;
+      }
+    } catch {
+      this.contexts = {};
+    }
+  }
+
+  _save() {
+    try {
+      const dir = path.dirname(this.filePath);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      const tmpPath = `${this.filePath}.tmp`;
+      fs.writeFileSync(
+        tmpPath,
+        JSON.stringify({ updatedAt: new Date().toISOString(), contexts: this.contexts }, null, 2),
+        'utf8'
+      );
+      fs.renameSync(tmpPath, this.filePath);
+    } catch {
+      // Ignore non-critical persistence errors
+    }
+  }
+
+  migrate(oldAccountKey, newAccountKey) {
+    const fromKey = this._normalizeKey(oldAccountKey);
+    const toKey = this._normalizeKey(newAccountKey);
+    if (!fromKey || !toKey || fromKey === toKey) return null;
+
+    const oldCtx = this.contexts[fromKey];
+    if (!oldCtx) return null;
+
+    const existingNewCtx = this.contexts[toKey] || {};
+    const mergedCtx = {
+      ...existingNewCtx,
+      ...oldCtx,
+      keyHash: toKey,
+      accountLabel: String(newAccountKey || existingNewCtx.accountLabel || oldCtx.accountLabel || toKey).slice(0, 64),
+      cookies: {
+        __dcfduid: oldCtx.cookies?.__dcfduid || existingNewCtx.cookies?.__dcfduid || null,
+        __sdcfduid: oldCtx.cookies?.__sdcfduid || existingNewCtx.cookies?.__sdcfduid || null,
+        extra: {
+          ...(existingNewCtx.cookies?.extra || {}),
+          ...(oldCtx.cookies?.extra || {}),
+        },
+        rawHeader: oldCtx.cookies?.rawHeader || existingNewCtx.cookies?.rawHeader || '',
+      },
+      contextProperties: {
+        ...(existingNewCtx.contextProperties || {}),
+        ...(oldCtx.contextProperties || {}),
+      },
+      proxyContext: {
+        ...(existingNewCtx.proxyContext || {}),
+        ...(oldCtx.proxyContext || {}),
+      },
+      migratedFrom: fromKey,
+      migratedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    this.contexts[toKey] = mergedCtx;
+    delete this.contexts[fromKey];
+    this._save();
+    return mergedCtx;
+  }
+
+  getOrCreateContext(accountKey, profile = null, seed = {}) {
+    const k = this._normalizeKey(accountKey);
+    const nowIso = new Date().toISOString();
+    if (!this.contexts[k]) {
+      const generatedSessionId = seed.sessionId || crypto.randomUUID().replace(/-/g, '');
+      this.contexts[k] = {
+        keyHash: k,
+        accountLabel: String(accountKey || 'default-account').slice(0, 64),
+        profileId: profile?.profileId || null,
+        sessionId: generatedSessionId,
+        cookies: {
+          __dcfduid: seed.cookies?.__dcfduid || null,
+          __sdcfduid: seed.cookies?.__sdcfduid || null,
+          extra: seed.cookies?.extra && typeof seed.cookies.extra === 'object' ? { ...seed.cookies.extra } : {},
+          rawHeader: seed.cookies?.rawHeader || '',
+        },
+        contextProperties: {
+          location: seed.contextProperties?.location || 'Join Guild',
+          locale: profile?.locale || seed.contextProperties?.locale || 'en-US',
+          timezone: profile?.timezone || seed.contextProperties?.timezone || 'UTC',
+          source: seed.contextProperties?.source || 'invite',
+          ...(seed.contextProperties && typeof seed.contextProperties === 'object' ? seed.contextProperties : {}),
+        },
+        proxyContext: {
+          enabled: Boolean(seed.proxyContext?.enabled),
+          label: seed.proxyContext?.label || '',
+          region: seed.proxyContext?.region || '',
+          ipHint: seed.proxyContext?.ipHint || '',
+          endpointHost: seed.proxyContext?.endpointHost || '',
+        },
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      this._save();
+    } else {
+      const ctx = this.contexts[k];
+      if (profile?.profileId && !ctx.profileId) {
+        ctx.profileId = profile.profileId;
+      }
+      if (profile?.locale) ctx.contextProperties.locale = profile.locale;
+      if (profile?.timezone) ctx.contextProperties.timezone = profile.timezone;
+      if (seed.sessionId) ctx.sessionId = String(seed.sessionId);
+      ctx.updatedAt = nowIso;
+      this._save();
+    }
+    return this.contexts[k];
+  }
+
+  updateContext(accountKey, patch = {}, profile = null) {
+    const ctx = this.getOrCreateContext(accountKey, profile);
+    const nowIso = new Date().toISOString();
+    if (patch.sessionId !== undefined && patch.sessionId !== null && String(patch.sessionId).trim()) {
+      ctx.sessionId = String(patch.sessionId).trim();
+    }
+    if (patch.cookies && typeof patch.cookies === 'object') {
+      ctx.cookies = {
+        __dcfduid: patch.cookies.__dcfduid !== undefined ? patch.cookies.__dcfduid : ctx.cookies.__dcfduid,
+        __sdcfduid: patch.cookies.__sdcfduid !== undefined ? patch.cookies.__sdcfduid : ctx.cookies.__sdcfduid,
+        extra: {
+          ...(ctx.cookies.extra || {}),
+          ...(patch.cookies.extra && typeof patch.cookies.extra === 'object' ? patch.cookies.extra : {}),
+        },
+        rawHeader: patch.cookies.rawHeader !== undefined ? String(patch.cookies.rawHeader) : (ctx.cookies.rawHeader || ''),
+      };
+    }
+    if (patch.contextProperties && typeof patch.contextProperties === 'object') {
+      ctx.contextProperties = {
+        ...(ctx.contextProperties || {}),
+        ...patch.contextProperties,
+      };
+    }
+    if (patch.proxyContext && typeof patch.proxyContext === 'object') {
+      ctx.proxyContext = {
+        ...(ctx.proxyContext || {}),
+        ...patch.proxyContext,
+        enabled:
+          patch.proxyContext.enabled !== undefined
+            ? Boolean(patch.proxyContext.enabled)
+            : Boolean(patch.proxyContext.label || patch.proxyContext.endpointHost || patch.proxyContext.ipHint || ctx.proxyContext?.enabled),
+      };
+    }
+    if (profile?.profileId && !ctx.profileId) {
+      ctx.profileId = profile.profileId;
+    }
+    ctx.updatedAt = nowIso;
+    this._save();
+    return ctx;
+  }
+
+  getSummary(accountKey, profile = null) {
+    const ctx = this.getOrCreateContext(accountKey, profile);
+    const hasCookies = Boolean(
+      ctx.cookies?.rawHeader ||
+      ctx.cookies?.__dcfduid ||
+      ctx.cookies?.__sdcfduid ||
+      (ctx.cookies?.extra && Object.keys(ctx.cookies.extra).length > 0)
+    );
+    return {
+      profileId: ctx.profileId || profile?.profileId || null,
+      sessionId: ctx.sessionId,
+      hasCookies,
+      cookieKeys: [
+        ...(ctx.cookies?.__dcfduid ? ['__dcfduid'] : []),
+        ...(ctx.cookies?.__sdcfduid ? ['__sdcfduid'] : []),
+        ...Object.keys(ctx.cookies?.extra || {}),
+      ],
+      contextProperties: { ...(ctx.contextProperties || {}) },
+      proxyContext: {
+        enabled: Boolean(ctx.proxyContext?.enabled),
+        label: ctx.proxyContext?.label || '',
+        region: ctx.proxyContext?.region || '',
+        ipHint: ctx.proxyContext?.ipHint || '',
+        endpointHost: ctx.proxyContext?.endpointHost || '',
+      },
+      createdAt: ctx.createdAt,
+      updatedAt: ctx.updatedAt,
+    };
+  }
+}
+
 class ClientProfileStore {
   constructor(options = {}) {
     this.filePath = options.filePath || DEFAULT_PROFILE_STORE_PATH;
-    this.catalog = Array.isArray(options.catalog) && options.catalog.length > 0
-      ? options.catalog
-      : PROFILE_CATALOG;
+    this.catalog =
+      Array.isArray(options.catalog) && options.catalog.length > 0
+        ? options.catalog
+        : PROFILE_CATALOG;
     this.profiles = {};
     this._load();
   }
@@ -243,7 +462,7 @@ class ClientProfileStore {
     const idx = num % this.catalog.length;
     const base = { ...this.catalog[idx] };
     // إزاحة بسيطة في رقم البناء لكل حساب لإضفاء تباين طفيف ومتسق
-    const buildOffset = (parseInt(digest.slice(8, 12), 16) % 250);
+    const buildOffset = parseInt(digest.slice(8, 12), 16) % 250;
     base.clientBuildNumber = (Number(base.clientBuildNumber) || 348920) + buildOffset;
     return base;
   }
@@ -293,9 +512,62 @@ class ClientProfileStore {
     return profile;
   }
 
+  _ensureContextStore() {
+    if (!this._contextStore) {
+      this._contextStore = new AccountSessionContextStore({ filePath: this.filePath });
+    }
+    return this._contextStore;
+  }
+
+  getAccountSessionContext(accountKey, hints = {}) {
+    const profile = this.getOrCreateProfile(accountKey, hints);
+    return this._ensureContextStore().getOrCreateContext(accountKey, profile, hints);
+  }
+
+  getAccountContextSummary(accountKey, hints = {}) {
+    const profile = this.getOrCreateProfile(accountKey, hints);
+    return this._ensureContextStore().getSummary(accountKey, profile);
+  }
+
+  updateAccountSessionId(accountKey, sessionId, hints = {}) {
+    const profile = this.getOrCreateProfile(accountKey, hints);
+    return this._ensureContextStore().updateContext(accountKey, { sessionId }, profile);
+  }
+
+  updateAccountCookies(accountKey, cookiesPatch = {}, hints = {}) {
+    const profile = this.getOrCreateProfile(accountKey, hints);
+    return this._ensureContextStore().updateContext(accountKey, { cookies: cookiesPatch }, profile);
+  }
+
+  updateAccountProxyContext(accountKey, proxyPatch = {}, hints = {}) {
+    const profile = this.getOrCreateProfile(accountKey, hints);
+    return this._ensureContextStore().updateContext(accountKey, { proxyContext: proxyPatch }, profile);
+  }
+
+  updateAccountContextProperties(accountKey, propsPatch = {}, hints = {}) {
+    const profile = this.getOrCreateProfile(accountKey, hints);
+    return this._ensureContextStore().updateContext(accountKey, { contextProperties: propsPatch }, profile);
+  }
+
   makeClientOptions(accountKey, baseOptions = {}, hints = {}) {
     const profile = this.getOrCreateProfile(accountKey, hints);
+    const sessionCtx = this._ensureContextStore().getOrCreateContext(accountKey, profile, hints);
+    const cookieParts = [];
+    if (sessionCtx.cookies?.__dcfduid) cookieParts.push(`__dcfduid=${sessionCtx.cookies.__dcfduid}`);
+    if (sessionCtx.cookies?.__sdcfduid) cookieParts.push(`__sdcfduid=${sessionCtx.cookies.__sdcfduid}`);
+    if (sessionCtx.cookies?.extra && typeof sessionCtx.cookies.extra === 'object') {
+      for (const [k, v] of Object.entries(sessionCtx.cookies.extra)) {
+        if (k && v !== undefined && v !== null && String(v) !== '') {
+          cookieParts.push(`${k}=${v}`);
+        }
+      }
+    }
+    const cookieHeader = cookieParts.length > 0 ? cookieParts.join('; ') : (sessionCtx.cookies?.rawHeader || '');
+    const contextHeader = Buffer.from(JSON.stringify(sessionCtx.contextProperties || {}), 'utf8').toString('base64');
+
     const mergedHeaders = buildHeadersForProfile(profile, {
+      ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+      ...(contextHeader ? { 'X-Context-Properties': contextHeader } : {}),
       ...(baseOptions.http && baseOptions.http.headers ? baseOptions.http.headers : {}),
       ...(baseOptions.headers || {}),
     });
@@ -316,7 +588,39 @@ class ClientProfileStore {
         },
       },
       __humanProfile: profile,
+      __sessionContext: sessionCtx,
     };
+  }
+
+  migrateAccountName(oldAccountKey, newAccountKey) {
+    const fromKey = normalizeAccountKey(oldAccountKey);
+    const toKey = normalizeAccountKey(newAccountKey);
+    if (!fromKey || !toKey || fromKey === toKey) return false;
+
+    let changed = false;
+    if (this.profiles && Object.prototype.hasOwnProperty.call(this.profiles, fromKey)) {
+      if (!Object.prototype.hasOwnProperty.call(this.profiles, toKey)) {
+        this.profiles[toKey] = {
+          ...this.profiles[fromKey],
+          keyHash: toKey,
+          accountKey: String(newAccountKey || '').trim(),
+          updatedAt: new Date().toISOString(),
+        };
+      }
+      delete this.profiles[fromKey];
+      changed = true;
+    }
+
+    const ctxStore = this._ensureContextStore();
+    if (ctxStore && typeof ctxStore.migrate === 'function') {
+      ctxStore.migrate(fromKey, toKey);
+      changed = true;
+    }
+
+    if (changed) {
+      this._save();
+    }
+    return changed;
   }
 }
 
@@ -425,9 +729,21 @@ class HumanBehaviorSimulator {
         activityFactor,
         breakUntil: 0,
         lastActionAt: 0,
+        recentActions: [],
+        sessionStartedAt: Date.now(),
       });
     }
     return this.accountStates.get(key);
+  }
+
+  gaussianRandom(mean, stdDev, min = 0, max = Infinity) {
+    const m = Number(mean) || 0;
+    const sd = Math.max(0.001, Number(stdDev) || 1);
+    let u1 = Math.random();
+    let u2 = Math.random();
+    if (u1 <= 1e-12) u1 = 1e-12;
+    const z = Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math.PI * u2);
+    return clamp(Math.round(m + z * sd), min, max);
   }
 
   getCircadianMultiplier(accountKey, date = new Date()) {
@@ -450,12 +766,97 @@ class HumanBehaviorSimulator {
     return clamp(timeFactor / state.activityFactor, 0.65, 2.2);
   }
 
+  getSessionFatigueMultiplier(accountKey, sessionStartedAt = null) {
+    const state = this._getAccountState(accountKey);
+    const startTs = sessionStartedAt || state.sessionStartedAt || Date.now();
+    const minutesActive = Math.max(0, (Date.now() - startTs) / 60000);
+    if (minutesActive <= 30) return 1.0;
+    const extra = Math.min(0.45, ((minutesActive - 30) / 120) * 0.45);
+    return Number((1 + extra).toFixed(2));
+  }
+
+  recordAction(accountKey, timestamp = Date.now()) {
+    const state = this._getAccountState(accountKey);
+    const cutoff = timestamp - 60000;
+    state.recentActions = (state.recentActions || []).filter((ts) => ts >= cutoff);
+    state.recentActions.push(timestamp);
+    state.lastActionAt = timestamp;
+    return state.recentActions.length;
+  }
+
+  getBurstCooldownMs(accountKey, actionsInLastMinute = null) {
+    const state = this._getAccountState(accountKey);
+    const now = Date.now();
+    const cutoff = now - 60000;
+    state.recentActions = (state.recentActions || []).filter((ts) => ts >= cutoff);
+    const count =
+      typeof actionsInLastMinute === 'number'
+        ? actionsInLastMinute
+        : state.recentActions.length;
+
+    if (count < 5) return 0;
+    if (count < 10) return this.gaussianRandom(4500, 1200, 2500, 8500);
+    return this.gaussianRandom(14000, 3500, 9000, 25000);
+  }
+
+  calculateReadingDelayMs(text = '', accountKey = 'default') {
+    const len = String(text || '').trim().length;
+    const baseRead = (len / 20) * 1000;
+    const perception = this.gaussianRandom(900, 350, 400, 2200);
+    const circ = this.getCircadianMultiplier(accountKey);
+    const fatigue = this.getSessionFatigueMultiplier(accountKey);
+    return clamp(Math.round((baseRead + perception) * circ * fatigue), 400, 20000);
+  }
+
+  calculateTypingDurationMs(text = '', accountKey = 'default') {
+    const len = String(text || '').trim().length;
+    if (len === 0) return 0;
+    const perChar = this.gaussianRandom(72, 18, 42, 130);
+    let total = len * perChar;
+    const thinkingPauses = Math.floor(len / 45);
+    for (let i = 0; i < thinkingPauses; i++) {
+      total += this.gaussianRandom(650, 250, 250, 1500);
+    }
+    const circ = this.getCircadianMultiplier(accountKey);
+    const fatigue = this.getSessionFatigueMultiplier(accountKey);
+    return clamp(Math.round(total * circ * fatigue), 300, 15000);
+  }
+
+  async simulateHumanReply(accountKeyOrText, maybeTextOrOpts = {}, maybeOpts = {}) {
+    let accountKey = 'default';
+    let text = '';
+    let opts = {};
+
+    if (typeof accountKeyOrText === 'string' && typeof maybeTextOrOpts === 'string') {
+      accountKey = accountKeyOrText || 'default';
+      text = maybeTextOrOpts;
+      opts = maybeOpts || {};
+    } else {
+      text = accountKeyOrText || '';
+      opts = maybeTextOrOpts || {};
+      accountKey = opts.accountKey || 'default';
+    }
+
+    const sleepFn = opts.sleepFn || sleep;
+    const readMs = this.calculateReadingDelayMs(text, accountKey);
+    await sleepFn(readMs);
+
+    const typeMs = this.calculateTypingDurationMs(text, accountKey);
+    if (typeof opts.onTypingStart === 'function') await opts.onTypingStart();
+    await sleepFn(typeMs);
+    if (typeof opts.onTypingStop === 'function') await opts.onTypingStop();
+
+    this.recordAction(accountKey);
+    return { readMs, typeMs, totalMs: readMs + typeMs };
+  }
+
   nextIntervalMs(accountKey, baseIntervalMs, options = {}) {
     const minMs = Math.max(1000, Number(options.minMs) || 5000);
     const maxMs = Math.max(minMs, Number(options.maxMs) || 3600000);
     const sigma = clamp(Number(options.sigma) || 0.32, 0.08, 0.9);
     const circ = options.useCircadian === false ? 1 : this.getCircadianMultiplier(accountKey);
-    const scaledBase = Math.max(minMs, (Number(baseIntervalMs) || minMs) * circ);
+    const fatigue = options.useFatigue === false ? 1 : this.getSessionFatigueMultiplier(accountKey);
+    const scaledBase = Math.max(minMs, (Number(baseIntervalMs) || minMs) * circ * fatigue);
     return logNormalDelay(scaledBase, sigma, minMs, maxMs);
   }
 
@@ -483,6 +884,8 @@ class HumanBehaviorSimulator {
    */
   humanActionDelay(accountKey, kind = 'click') {
     const circ = this.getCircadianMultiplier(accountKey);
+    const fatigue = this.getSessionFatigueMultiplier(accountKey);
+    const cooldown = this.getBurstCooldownMs(accountKey);
     const presets = {
       read: { base: 1800, sigma: 0.4, min: 700, max: 7000 },
       click: { base: 1400, sigma: 0.35, min: 650, max: 5500 },
@@ -490,11 +893,12 @@ class HumanBehaviorSimulator {
       voiceSwitch: { base: 1900, sigma: 0.35, min: 800, max: 6500 },
     };
     const cfg = presets[kind] || presets.click;
-    return logNormalDelay(cfg.base * circ, cfg.sigma, cfg.min, cfg.max);
+    return logNormalDelay(cfg.base * circ * fatigue, cfg.sigma, cfg.min, cfg.max) + cooldown;
   }
 
   stepDelayMs(accountKey, kind = 'voiceSwitch', fallbackMs = 900) {
     const circ = this.getCircadianMultiplier(accountKey);
+    const fatigue = this.getSessionFatigueMultiplier(accountKey);
     const presets = {
       offStep: { base: 550, sigma: 0.3, min: 250, max: 1400 },
       onStep: { base: 850, sigma: 0.32, min: 350, max: 2200 },
@@ -502,7 +906,7 @@ class HumanBehaviorSimulator {
       voiceSwitch: { base: 1900, sigma: 0.35, min: 800, max: 6500 },
     };
     const cfg = presets[kind] || { base: fallbackMs, sigma: 0.3, min: 200, max: 5000 };
-    return logNormalDelay(cfg.base * circ, cfg.sigma, cfg.min, cfg.max);
+    return logNormalDelay(cfg.base * circ * fatigue, cfg.sigma, cfg.min, cfg.max);
   }
 
   async runWithRetry(accountKey, fn, options = {}) {
@@ -532,6 +936,18 @@ class HumanBehaviorSimulator {
     }
     throw lastError;
   }
+
+  async pauseAfterReady(client, fallbackMs = 900) {
+    const accountId =
+      client?.user?.username ||
+      client?.user?.globalName ||
+      client?.user?.tag ||
+      client?.user?.id ||
+      'account';
+    const waitMs = this.stepDelayMs(accountId, 'onStep', fallbackMs);
+    await sleep(waitMs);
+    return waitMs;
+  }
 }
 
 function createHumanBehaviorSuite(options = {}) {
@@ -541,11 +957,15 @@ function createHumanBehaviorSuite(options = {}) {
 
   return {
     profileStore,
+    profiles: profileStore,
+    contextStore: profileStore._ensureContextStore(),
     loginQueue,
     simulator,
+    behavior: simulator,
     PROFILE_CATALOG,
     sleep,
     clamp,
+    normalizeAccountKey,
     uniformJitterDelay,
     normalJitterDelay,
     logNormalDelay,
@@ -560,11 +980,13 @@ module.exports = {
   DEFAULT_PROFILE_STORE_PATH,
   PROFILE_CATALOG,
   ClientProfileStore,
+  AccountSessionContextStore,
   StaggeredLoginQueue,
   HumanBehaviorSimulator,
   createHumanBehaviorSuite,
   sleep,
   clamp,
+  normalizeAccountKey,
   uniformJitterDelay,
   normalJitterDelay,
   logNormalDelay,
