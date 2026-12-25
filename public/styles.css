@@ -1194,5 +1194,5 @@ body:has(.side-nav-item[data-section="playing"].is-active) .playing-card {
 
 .operation-account.is-pending { border-color: rgba(255, 196, 99, .45); background: rgba(255, 196, 99, .06); }
 .operation-loader.is-pending { border-color: rgba(255, 196, 99, .55); border-top-color: #ffc463; animation: none; }
-.join-post-options { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-top: 12px; }
+.join-post-options { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 12px 25px 0; }
 .join-post-options .random-toggle { margin: 0; font-size: 11px; }
