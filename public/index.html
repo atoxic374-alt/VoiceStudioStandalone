@@ -147,6 +147,10 @@
                 <label class="field"><span>Invite link or code</span><input id="joinServerInvite" type="text" maxlength="2048" placeholder="https://discord.gg/..." autocomplete="off" required /></label>
                 <button id="joinServerButton" class="primary-button" type="submit" disabled>Join server</button>
               </form>
+              <div class="join-post-options">
+                <label class="random-toggle"><input id="postJoinTag" type="checkbox" /><span>وضع تاق السيرفر بعد الدخول</span></label>
+                <label class="random-toggle"><input id="postJoinRotation" type="checkbox" /><span>إضافة الحساب لتدوير الصور (إذا كان يعمل)</span></label>
+              </div>
               <p class="join-server-note">استخدم رابط الدعوة لإدخال الحساب المحدد أو الحسابات المختارة. يتم حل الكابتشا تلقائياً عند تفعيل مزود الخدمة (مثل 2Captcha)، ومتابعة حالة كل حساب بالخطوات في لوحة التتبع أدناه.</p>
               <div id="joinServerFeedback" class="inline-feedback" role="status" aria-live="polite"></div>
               <section class="membership-check-panel" aria-labelledby="membershipCheckTitle">

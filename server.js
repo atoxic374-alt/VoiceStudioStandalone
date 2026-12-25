@@ -6201,7 +6201,8 @@ app.post('/api/ts/join-server', async (req, res) => {
     const result = await joinServerForAccount(account, inviteCode, { context });
     const contextSummary = sanitizeContextSummaryForAccount(account);
     if (!result.ok) return fail(res, new Error(result.error), result.status || 400, { ...result, context: contextSummary });
-    return ok(res, { ...result, context: contextSummary });
+    const postJoin = await runPostJoinSteps(account, result, req.body?.postJoin);
+    return ok(res, { ...result, postJoin, context: contextSummary });
   } catch (error) {
     const httpStatus = Number(error?.status || error?.statusCode || error?.httpStatus);
     const status = Number.isInteger(httpStatus) && httpStatus >= 400 && httpStatus <= 599 ? httpStatus : 400;
@@ -6234,7 +6235,8 @@ app.post('/api/ts/join-server-bulk', async (req, res) => {
   const results = await mapWithConcurrency(accountNames, concurrency, async (name) => {
     await applyHumanStepPause(name, 'joinQueue', 600);
     const item = await joinServerForAccount(name, inviteCode, { invite, context });
-    return { ...item, context: sanitizeContextSummaryForAccount(name) };
+    const postJoin = await runPostJoinSteps(name, item, req.body?.postJoin);
+    return { ...item, postJoin, context: sanitizeContextSummaryForAccount(name) };
   });
 
   const stats = {
@@ -7722,6 +7724,76 @@ app.post('/api/profile/tags/shared', async (req, res) => {
   });
 });
 
+async function setAccountGuildTag(name, guildId, enabled = true) {
+  const base = { account: name, guildId, enabled };
+  emitLive('profile.tag.progress', { ...base, status: 'running', message: enabled ? 'جاري وضع التاق...' : 'جاري إزالة التاق...', at: Date.now() });
+  try {
+    const response = await discordUserRest(name, '/users/@me/clan', {
+      method: 'PUT',
+      body: { identity_guild_id: enabled ? guildId : null, identity_enabled: Boolean(enabled && guildId) },
+    });
+    const pg = formatPrimaryGuild(response?.primary_guild || response?.clan || (enabled ? { identity_guild_id: guildId, identity_enabled: true } : null));
+    const cacheKey = name.toLocaleLowerCase();
+    if (profileNitroCache.has(cacheKey)) {
+      profileNitroCache.set(cacheKey, { ...profileNitroCache.get(cacheKey), primaryGuild: pg });
+    }
+    const result = { ok: true, ...base, primaryGuild: pg, message: enabled ? 'تم وضع التاق بنجاح' : 'تمت إزالة التاق' };
+    emitLive('profile.tag.progress', { ...result, status: 'done', at: Date.now() });
+    return result;
+  } catch (error) {
+    const errMsg = discordErrorDetails(error, 'فشل تغيير التاق');
+    const result = { ok: false, ...base, error: errMsg, message: errMsg };
+    emitLive('profile.tag.progress', { ...result, status: 'failed', at: Date.now() });
+    return result;
+  }
+}
+
+function addAccountToActiveProfileRotation(name) {
+  if (!profileRotationState.active) return { status: 'skipped', message: 'التدوير متوقف؛ ابدأه أولًا من قسم Profile' };
+  const key = name.toLocaleLowerCase();
+  if (profileRotationState.accounts.some((item) => String(item).toLocaleLowerCase() === key)) {
+    return { status: 'done', message: 'الحساب موجود في التدوير' };
+  }
+  profileRotationState.accounts = [...profileRotationState.accounts, name];
+  saveProfileRotationState();
+  emitProfileRotation();
+  return { status: 'done', message: 'أضيف الحساب إلى التدوير، ويتغير في الموعد القادم' };
+}
+
+// Optional steps after a confirmed join. Their failure never changes the join result.
+async function runPostJoinSteps(name, joinResult, requested) {
+  const wantsTag = requested?.applyTag === true;
+  const wantsRotation = requested?.addToRotation === true;
+  if (!wantsTag && !wantsRotation) return null;
+  const outcome = {};
+  if (joinResult?.ok !== true || joinResult.verified !== true) {
+    const pending = { status: 'skipped', message: 'لم تتأكد العضوية بعد' };
+    if (wantsTag) outcome.tag = pending;
+    if (wantsRotation) outcome.rotation = pending;
+  } else {
+    if (wantsTag) {
+      try {
+        const guildId = String(joinResult.guild?.id || '');
+        const guild = getClient(name)?.guilds?.cache?.get?.(guildId) || joinResult.guild;
+        const info = await resolveGuildTagInfo(name, guild);
+        if (!info) outcome.tag = { status: 'skipped', message: 'السيرفر ليس له تاق' };
+        else {
+          const result = await setAccountGuildTag(name, guildId, true);
+          outcome.tag = { status: result.ok ? 'done' : 'failed', message: result.message };
+        }
+      } catch (error) {
+        outcome.tag = { status: 'failed', message: discordErrorDetails(error, 'فشل وضع التاق') };
+      }
+    }
+    if (wantsRotation) {
+      try { outcome.rotation = addAccountToActiveProfileRotation(name); }
+      catch (error) { outcome.rotation = { status: 'failed', message: redact(error?.message || error) }; }
+    }
+  }
+  emitLive('join.post_steps', { account: name, postJoin: outcome });
+  return outcome;
+}
+
 app.post('/api/profile/tags/apply', async (req, res) => {
   const accounts = cleanAccounts(req.body?.accounts);
   if (!accounts.length) return fail(res, new Error('حدد حساباً واحداً على الأقل'), 400);
@@ -7732,36 +7804,7 @@ app.post('/api/profile/tags/apply', async (req, res) => {
   const results = [];
   for (let i = 0; i < accounts.length; i += 1) {
     const name = accounts[i];
-    emitLive('profile.tag.progress', {
-      account: name,
-      guildId,
-      enabled,
-      status: 'running',
-      message: enabled ? 'جاري وضع التاق...' : 'جاري إزالة التاق...',
-      at: Date.now(),
-    });
-    try {
-      const response = await discordUserRest(name, '/users/@me/clan', {
-        method: 'PUT',
-        body: {
-          identity_guild_id: enabled ? guildId : null,
-          identity_enabled: Boolean(enabled && guildId),
-        },
-      });
-      const pg = formatPrimaryGuild(response?.primary_guild || response?.clan || (enabled ? { identity_guild_id: guildId, identity_enabled: true } : null));
-      const cacheKey = name.toLocaleLowerCase();
-      if (profileNitroCache.has(cacheKey)) {
-        profileNitroCache.set(cacheKey, { ...profileNitroCache.get(cacheKey), primaryGuild: pg });
-      }
-      const result = { ok: true, account: name, guildId, enabled, primaryGuild: pg, message: enabled ? 'تم وضع التاق بنجاح' : 'تمت إزالة التاق' };
-      results.push(result);
-      emitLive('profile.tag.progress', { ...result, status: 'done', at: Date.now() });
-    } catch (error) {
-      const errMsg = discordErrorDetails(error, 'فشل تغيير التاق');
-      const result = { ok: false, account: name, guildId, enabled, error: errMsg, message: errMsg };
-      results.push(result);
-      emitLive('profile.tag.progress', { ...result, status: 'failed', at: Date.now() });
-    }
+    results.push(await setAccountGuildTag(name, guildId, enabled));
     if (i < accounts.length - 1) {
       await applyHumanStepPause(name, 'profileStep', 550);
     }
@@ -7981,7 +8024,7 @@ if (require.main === module) {
   process.once('SIGINT', () => { persistBeforeExit(); process.exit(0); });
 }
 
-module.exports = { discordPreflightError, isPermanentConnectionError, connectionFailureMessage, connectOneWithRetry, app, clients, accountLimit: limit, parseAccountLimit, voiceSessions, rotations, stateCycles, stateCycleStateForAccount, nextStateIndex, compactStateHistory, recordSuccessfulCycleState, getRateLimitBucket, pruneRateLimitBuckets, reserveAccountConnectSlots, releaseAccountConnectSlots, playingSessions, stopPlayingSession, schedulePlaying, startAllPlayingSessions, addPlayingAccounts, stopAllPlayingSessions, handlePlayingDiscordCommand, parseRotationChannelIds, startDiscordAccountRotation, removeAccountFromAutomationTasks, rotationTasksForAccount, rotationAccountPaused, rotationAccountDeadline, dueRotationAccounts, scheduleRotationTask, setRotationAccountPaused, resumeRotationAccount, rotationControlledAccounts, isAccountManagedByActiveStateCycle, expectedMediaStateIsPresent, taskConflict, operationKey, beginAccountOperation, operationIsCurrent, endAccountOperation, sendVoiceOp, sendVoiceOpConfirmed, validateTarget, validateMediaTarget, voiceFailureHints, mediaJoinDiagnostics, installVoiceEventFilter, confirmLiveMediaTarget, voiceConnectionChannelId, compactPrimaryVoiceClosingListeners, hardenVoiceConnection, cleanupPrimaryStreamAttempt, guardVoiceWebSocketTeardown, safeErrorSummary, buildAccountSnapshot, primaryMediaRetryError, recordPrimaryMediaFailure, primaryMediaFailures, startSyntheticStream, stopSyntheticStream, registerAccountStreamer, mediaStreamers, mediaQueueSnapshot, enqueueGlobalMediaStart, ensureSyntheticVideo, normalizeExclusiveVoiceState, voiceRecoveryState, retryableError, isCaptchaChallengeError, retryMediaTransportImmediately, primaryMediaTransportIsActive, mediaWatchdogReadiness, mediaTransportReadyForTarget, syntheticStreams, waitForPrimaryVideoReady, waitForWebRtcReady, waitForMediaReadiness, withTimeout, clearVoiceFlags, cleanAccountRecords, saveReadableAccountJson, saveAccounts, loadAccounts, cleanPlayingSteps, sendPlayingPhrase, randomRotationTargets, playPrimaryMediaAndWait, taskHasAccountElsewhere, automationAccountCheck, projectGatewayVoiceState, buildClientSnapshots, buildVoiceGuildCatalog, buildPlayingChannelCatalog, invalidateVoiceGuildCatalog, scheduleCatalogEvent, liveEvents, isRecoverableDiscordInteractionError };
+module.exports = { runPostJoinSteps, discordPreflightError, isPermanentConnectionError, connectionFailureMessage, connectOneWithRetry, app, clients, accountLimit: limit, parseAccountLimit, voiceSessions, rotations, stateCycles, stateCycleStateForAccount, nextStateIndex, compactStateHistory, recordSuccessfulCycleState, getRateLimitBucket, pruneRateLimitBuckets, reserveAccountConnectSlots, releaseAccountConnectSlots, playingSessions, stopPlayingSession, schedulePlaying, startAllPlayingSessions, addPlayingAccounts, stopAllPlayingSessions, handlePlayingDiscordCommand, parseRotationChannelIds, startDiscordAccountRotation, removeAccountFromAutomationTasks, rotationTasksForAccount, rotationAccountPaused, rotationAccountDeadline, dueRotationAccounts, scheduleRotationTask, setRotationAccountPaused, resumeRotationAccount, rotationControlledAccounts, isAccountManagedByActiveStateCycle, expectedMediaStateIsPresent, taskConflict, operationKey, beginAccountOperation, operationIsCurrent, endAccountOperation, sendVoiceOp, sendVoiceOpConfirmed, validateTarget, validateMediaTarget, voiceFailureHints, mediaJoinDiagnostics, installVoiceEventFilter, confirmLiveMediaTarget, voiceConnectionChannelId, compactPrimaryVoiceClosingListeners, hardenVoiceConnection, cleanupPrimaryStreamAttempt, guardVoiceWebSocketTeardown, safeErrorSummary, buildAccountSnapshot, primaryMediaRetryError, recordPrimaryMediaFailure, primaryMediaFailures, startSyntheticStream, stopSyntheticStream, registerAccountStreamer, mediaStreamers, mediaQueueSnapshot, enqueueGlobalMediaStart, ensureSyntheticVideo, normalizeExclusiveVoiceState, voiceRecoveryState, retryableError, isCaptchaChallengeError, retryMediaTransportImmediately, primaryMediaTransportIsActive, mediaWatchdogReadiness, mediaTransportReadyForTarget, syntheticStreams, waitForPrimaryVideoReady, waitForWebRtcReady, waitForMediaReadiness, withTimeout, clearVoiceFlags, cleanAccountRecords, saveReadableAccountJson, saveAccounts, loadAccounts, cleanPlayingSteps, sendPlayingPhrase, randomRotationTargets, playPrimaryMediaAndWait, taskHasAccountElsewhere, automationAccountCheck, projectGatewayVoiceState, buildClientSnapshots, buildVoiceGuildCatalog, buildPlayingChannelCatalog, invalidateVoiceGuildCatalog, scheduleCatalogEvent, liveEvents, isRecoverableDiscordInteractionError };
 Object.assign(module.exports, { clearPrimaryMediaFailure, discordRetryAfterMs, failureResultFromError, isHardMediaFailure, isRateLimitFailure, resetFailedCameraState, retryDelayWithJitter, pendingVoiceLeaves, queuePendingVoiceLeave, clearPendingVoiceLeave, flushPendingVoiceLeavesForAccount, requestVoiceLeave, primaryVoiceTransportReady, cleanupTimedOutPrimaryVoice, ensurePrimaryVoiceConnectionReady });
 Object.assign(module.exports, { primaryMediaTransportCheck });
 Object.assign(module.exports, { dedicatedMediaFallbackAllowed });

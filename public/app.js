@@ -418,6 +418,9 @@ async function checkServerMembership() {
     renderMembershipAccounts();
   }
 }
+function postJoinOptions() {
+  return { applyTag: $('#postJoinTag')?.checked === true, addToRotation: $('#postJoinRotation')?.checked === true };
+}
 async function joinSelectedAccountsToServer() {
   const accounts = selectedMembershipAccounts();
   const inviteUrl = String($('#joinServerInvite')?.value || '').trim();
@@ -431,13 +434,14 @@ async function joinSelectedAccountsToServer() {
   $('#membershipCheckResults').innerHTML = '';
   const results = [];
   let guild = null;
+  const postJoin = postJoinOptions();
   try {
     for (let index = 0; index < accounts.length; index += 1) {
       const name = accounts[index];
       feedback('#membershipCheckSummary', `Joining account ${index + 1} of ${accounts.length}: ${name}…`);
       upsertJoinProcess({ account: name, step: 'start', status: 'running', message: 'جاري بدء محاولة الدخول...' });
       try {
-        const result = await api('/api/ts/join-server', { method: 'POST', body: JSON.stringify({ account: name, inviteUrl }) });
+        const result = await api('/api/ts/join-server', { method: 'POST', body: JSON.stringify({ account: name, inviteUrl, postJoin }) });
         guild = result.guild || guild;
         const member = result.alreadyJoined === true || result.verified === true;
         upsertJoinProcess({
@@ -448,6 +452,7 @@ async function joinSelectedAccountsToServer() {
           alreadyJoined: result.alreadyJoined === true,
           verified: member,
           captchaSolved: result.captchaSolved === true,
+          postJoin: result.postJoin,
           message: result.message || (member ? 'تم تأكيد الدخول والعضوية' : 'تم قبول الدعوة — بانتظار التأكيد'),
         });
         results.push({ name, ok: true, member, alreadyJoined: result.alreadyJoined === true, status: member ? 'joined' : 'pending', message: result.message || (member ? 'Membership confirmed' : 'Invite accepted; membership confirmation is pending') });
@@ -605,7 +610,7 @@ async function joinDiscordServer(event) {
   try {
     const result = await api('/api/ts/join-server', {
       method: 'POST',
-      body: JSON.stringify({ account, inviteUrl }),
+      body: JSON.stringify({ account, inviteUrl, postJoin: postJoinOptions() }),
     });
     const guildName = result.guild?.name || 'the Discord server';
     upsertJoinProcess({
@@ -616,6 +621,7 @@ async function joinDiscordServer(event) {
       alreadyJoined: result.alreadyJoined === true,
       verified: result.verified === true || result.alreadyJoined === true,
       captchaSolved: result.captchaSolved === true,
+      postJoin: result.postJoin,
       message: result.alreadyJoined ? 'الحساب موجود مسبقاً في السيرفر' : result.verified === true ? `تم الدخول الفعلي إلى ${guildName}` : 'تم قبول الدعوة — بانتظار تأكيد العضوية',
     });
     const status = result.alreadyJoined
@@ -1441,6 +1447,10 @@ function connectLiveEvents() {
       if (event.type === 'operation.completed' && event.operation === 'state' && event.operationId) pendingVoiceStateOperations.get(event.operationId)?.({ results: event.results || [], summary: event.summary || null });
       if (event.type === 'operation.completed' && event.summary?.failed) toast(`${event.operation}: ${event.summary.failed} failed`, 'error');
       if (event.type === 'join.process') upsertJoinProcess(event);
+      if (event.type === 'join.post_steps') {
+        const item = state.joinProcesses.get(String(event.account || '').toLocaleLowerCase());
+        if (item) { item.postJoin = event.postJoin; renderJoinProcessList(); }
+      }
       if (event.type === 'profile.tag.progress') upsertProfileTagProcess(event);
       if (event.type === 'profile.rotation.updated') applyProfileSnapshot(event);
       if (event.type?.startsWith('playing.')) schedulePlayingRefresh();
@@ -1600,7 +1610,10 @@ function upsertJoinProcess(event = {}) {
   if (event.message) existing.message = String(event.message);
   if (event.error && !event.message) existing.message = String(event.error);
 
+  if (event.postJoin) existing.postJoin = event.postJoin;
+
   if (step === 'start') {
+    existing.postJoin = null;
     existing.status = 'running';
     existing.inviteDone = true;
     existing.captchaState = 'none';
@@ -1653,6 +1666,15 @@ function upsertJoinProcess(event = {}) {
 
   state.joinProcesses.set(key, existing);
   renderJoinProcessList();
+}
+
+function postJoinChips(postJoin) {
+  const labels = { tag: 'التاق', rotation: 'التدوير' };
+  const styles = { done: ['is-done', '✓'], failed: ['is-failed', '✗'], skipped: ['is-skipped', '—'] };
+  return Object.entries(postJoin || {}).filter(([key]) => labels[key]).map(([key, item]) => {
+    const [tone, icon] = styles[item?.status] || styles.skipped;
+    return `<span class="join-step-chip ${tone}">${icon} ${labels[key]}: ${escapeHTML(item?.message || '')}</span>`;
+  }).join('');
 }
 
 function renderJoinProcessList() {
@@ -1712,7 +1734,7 @@ function renderJoinProcessList() {
         <strong>${escapeHTML(accountNickname(item.account))} <small style="opacity:.7;font-weight:400;">(${escapeHTML(item.account)})${item.guildName ? ` · ${escapeHTML(item.guildName)}` : ''}</small></strong>
         <span style="font-size:11px;font-weight:700;">${statusBadge}</span>
       </div>
-      <div class="join-process-steps">${inviteChip}${captchaChip}${joinChip}</div>
+      <div class="join-process-steps">${inviteChip}${captchaChip}${joinChip}${postJoinChips(item.postJoin)}</div>
       ${item.message ? `<div class="join-process-msg">${escapeHTML(item.message)}</div>` : ''}
     </div>`;
   }).join('');

@@ -2891,3 +2891,32 @@ test('connection failures show the Discord reason and honor the longest rate-lim
   assert.equal(result.calls, 1, 'a permanent refusal must not be retried');
   assert.match(result.message, /رفض Discord الاتصال.*verify your account.*40002.*HTTP 403/);
 });
+
+test('post-join steps tag confirmed members only and never throw', async (t) => {
+  const { clients, runPostJoinSteps } = require('../server');
+  const name = `post-join-${Date.now()}`;
+  const guild = { id: '900', name: 'Tagged', features: ['GUILD_TAGS'], clan: { tag: 'TEST' } };
+  const plain = { id: '901', name: 'Plain', features: [] };
+  clients.set(name, { token: 'test-token', client: { guilds: { cache: new Map([['900', guild], ['901', plain]]) } } });
+  const realFetch = global.fetch;
+  t.after(() => { global.fetch = realFetch; clients.delete(name); });
+  const calls = [];
+  let status = 200;
+  global.fetch = async (url, options) => { calls.push([options.method, String(url)]); return new Response(JSON.stringify(status === 200 ? {} : { message: 'Denied' }), { status }); };
+  const joined = (id) => ({ ok: true, verified: true, guild: { id } });
+
+  assert.equal(await runPostJoinSteps(name, joined('900'), undefined), null);
+  assert.equal((await runPostJoinSteps(name, { ok: true, verified: false, guild: { id: '900' } }, { applyTag: true })).tag.status, 'skipped');
+  assert.equal((await runPostJoinSteps(name, joined('901'), { applyTag: true })).tag.status, 'skipped');
+  assert.equal(calls.length, 0);
+
+  const done = await runPostJoinSteps(name, joined('900'), { applyTag: true, addToRotation: true });
+  assert.equal(done.tag.status, 'done');
+  assert.equal(done.rotation.status, 'skipped', 'an inactive rotation is not started');
+  assert.deepEqual(calls, [['PUT', 'https://discord.com/api/v9/users/@me/clan']]);
+
+  status = 403;
+  const denied = await runPostJoinSteps(name, joined('900'), { applyTag: true });
+  assert.equal(denied.tag.status, 'failed');
+  assert.match(denied.tag.message, /Denied/);
+});
