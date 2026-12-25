@@ -4486,6 +4486,45 @@ function markTokenChanged(name, token, error) {
   emitLive('account.retained', { name, client: buildClientSnapshots().find((item) => item.name === name) || null });
   return true;
 }
+async function discordPreflightError(response) {
+  const status = response.status;
+  let body = null;
+  try { body = await response.json(); } catch {}
+  const error = new Error(status === 401
+    ? 'Invalid Discord token: Discord rejected the token or it was revoked'
+    : (typeof body?.message === 'string' && body.message) || `Discord token preflight failed (HTTP ${status})`);
+  error.status = status;
+  if (body && typeof body === 'object') error.rawError = body;
+  if (status === 401) {
+    error.code = 40001;
+    error.nonRetryable = true;
+  } else if (Number(body?.code) > 0) {
+    error.code = Number(body.code);
+  }
+  if (status === 429) {
+    // Header and body can disagree; honoring the longer one never retries early.
+    const seconds = [response.headers?.get?.('retry-after'), body?.retry_after].map(Number).filter((value) => value > 0);
+    if (seconds.length) error.retryAfterMs = Math.ceil(Math.max(...seconds) * 1000);
+  }
+  return error;
+}
+function isPermanentConnectionError(error) {
+  const status = Number(error?.status || error?.statusCode || error?.httpStatus || 0);
+  return status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
+function connectionFailureMessage(error) {
+  if (discordErrorKind(error) === 'rate-limit') {
+    const waitMs = discordRetryAfterMs(error);
+    return `Discord يحد من محاولات الاتصال حاليًا. تم الاحتفاظ بالتوكن دون حذفه؛ ${waitMs > 0 ? `انتظر نحو ${Math.ceil(waitMs / 1000)} ثانية` : 'انتظر قليلًا'} ثم أعد المحاولة.`;
+  }
+  const detail = discordErrorDetails(error, 'Unknown connection error').slice(0, 400);
+  return `${isPermanentConnectionError(error) ? 'رفض Discord الاتصال' : 'فشل اتصال مؤقت مع Discord'}: ${detail}. تم الاحتفاظ بالحساب والتوكن دون اعتباره ملغى.`;
+}
+function rememberGatewaySession(accountName, client) {
+  if (!client?.sessionId) return;
+  try { humanSuite?.profileStore?.updateAccountSessionId?.(accountName, client.sessionId); }
+  catch (error) { console.warn('[discord] unable to save session id:', redact(error?.message || error)); }
+}
 async function connectOneWithRetry(token, name) {
   const normalizedToken = normalizeDiscordTokenInput(token);
   if (!normalizedToken) throw new Error('أدخل بيانات اعتماد Discord للمتابعة.');
@@ -4497,7 +4536,8 @@ async function connectOneWithRetry(token, name) {
     catch (error) {
       lastError = error;
       const kind = discordErrorKind(error);
-      if (kind === 'invalid-credential' || isCaptchaChallengeError(error)) break;
+      if (kind === 'invalid-credential' || isCaptchaChallengeError(error) || isPermanentConnectionError(error)) break;
+      if (attempt === maxAttempts - 1) break;
       if (kind === 'rate-limit') {
         // Retry-After is authoritative. Never retry before Discord's requested
         // delay; when Discord omits it, use a conservative fallback delay.
@@ -4506,11 +4546,9 @@ async function connectOneWithRetry(token, name) {
         await new Promise((resolve) => setTimeout(resolve, retryAfterMs));
         continue;
       }
-      if (attempt < maxAttempts - 1) {
-        const delay = retryDelayWithJitter(attempt, 1000, 30_000);
-        console.warn(`[discord] temporary connection failure; retrying in ${delay}ms`);
-        await new Promise((resolve) => setTimeout(resolve, delay));
-      }
+      const delay = retryDelayWithJitter(attempt, 1000, 30_000);
+      console.warn(`[discord] temporary connection failure; retrying in ${delay}ms`);
+      await new Promise((resolve) => setTimeout(resolve, delay));
     }
   }
   const finalName = String(name || '').trim().slice(0, 48) || `account-${clients.size + 1}`;
@@ -4525,9 +4563,7 @@ async function connectOneWithRetry(token, name) {
     throw verificationError;
   }
   recordFailedAccount(finalName, normalizedToken, lastError, kind === 'rate-limit' ? 'rate-limited' : 'connection-failed');
-  throw new Error(kind === 'rate-limit'
-    ? 'Discord يحد من محاولات الاتصال حاليًا. تم الاحتفاظ بالتوكن دون حذفه؛ انتظر ثم أعد المحاولة.'
-    : 'فشل اتصال مؤقت مع Discord. تم الاحتفاظ بالحساب والتوكن دون اعتباره ملغى.');
+  throw new Error(connectionFailureMessage(lastError));
 }
 function rotationControlledAccounts(guildId) {
   const controlled = new Set();
@@ -5338,19 +5374,7 @@ async function connectOne(token, name) {
           },
           signal: AbortSignal.timeout(DISCORD_PREFLIGHT_TIMEOUT_MS),
         });
-        if (!response.ok) {
-          const error = new Error(response.status === 401
-            ? 'Invalid Discord token: Discord rejected the token or it was revoked'
-            : `Discord token preflight failed (HTTP ${response.status})`);
-          error.status = response.status;
-          const retryAfterSeconds = Number(response.headers?.get?.('retry-after') || 0);
-          if (response.status === 429 && retryAfterSeconds > 0) error.retryAfterMs = retryAfterSeconds * 1000;
-          if (response.status === 401) {
-            error.code = 40001;
-            error.nonRetryable = true;
-          }
-          throw error;
-        }
+        if (!response.ok) throw await discordPreflightError(response);
         await client.login(normalizedToken);
         await humanSuite.behavior.pauseAfterReady(client);
       },
@@ -5388,6 +5412,7 @@ async function connectOne(token, name) {
   const entry = { client, token: normalizedToken, savedAt: Date.now(), connectedAt: Date.now(), lastSeenAt: Date.now(), lastError: null };
   invalidateVoiceGuildCatalog(finalName);
   clients.set(finalName, entry);
+  rememberGatewaySession(finalName, client);
   removeAccountRecordByName(failedAccountRecords, finalName);
   persistConnectedAccounts();
   const markError = (error) => {
@@ -5409,6 +5434,7 @@ async function connectOne(token, name) {
   const reportGatewayHealth = () => { entry.lastSeenAt = Date.now(); emitLive('account.health.changed', { account: accountHealth(finalName, entry) }); };
   const onGatewayReady = () => {
     reportGatewayHealth();
+    rememberGatewaySession(finalName, client);
     flushPendingVoiceLeavesForAccount(finalName).catch((error) => logMediaEvent('warn', 'voice.leave_retry_failed', { account: finalName, error: error?.message || String(error) }));
   };
   client.on?.('shardReady', onGatewayReady);
@@ -7955,7 +7981,7 @@ if (require.main === module) {
   process.once('SIGINT', () => { persistBeforeExit(); process.exit(0); });
 }
 
-module.exports = { app, clients, accountLimit: limit, parseAccountLimit, voiceSessions, rotations, stateCycles, stateCycleStateForAccount, nextStateIndex, compactStateHistory, recordSuccessfulCycleState, getRateLimitBucket, pruneRateLimitBuckets, reserveAccountConnectSlots, releaseAccountConnectSlots, playingSessions, stopPlayingSession, schedulePlaying, startAllPlayingSessions, addPlayingAccounts, stopAllPlayingSessions, handlePlayingDiscordCommand, parseRotationChannelIds, startDiscordAccountRotation, removeAccountFromAutomationTasks, rotationTasksForAccount, rotationAccountPaused, rotationAccountDeadline, dueRotationAccounts, scheduleRotationTask, setRotationAccountPaused, resumeRotationAccount, rotationControlledAccounts, isAccountManagedByActiveStateCycle, expectedMediaStateIsPresent, taskConflict, operationKey, beginAccountOperation, operationIsCurrent, endAccountOperation, sendVoiceOp, sendVoiceOpConfirmed, validateTarget, validateMediaTarget, voiceFailureHints, mediaJoinDiagnostics, installVoiceEventFilter, confirmLiveMediaTarget, voiceConnectionChannelId, compactPrimaryVoiceClosingListeners, hardenVoiceConnection, cleanupPrimaryStreamAttempt, guardVoiceWebSocketTeardown, safeErrorSummary, buildAccountSnapshot, primaryMediaRetryError, recordPrimaryMediaFailure, primaryMediaFailures, startSyntheticStream, stopSyntheticStream, registerAccountStreamer, mediaStreamers, mediaQueueSnapshot, enqueueGlobalMediaStart, ensureSyntheticVideo, normalizeExclusiveVoiceState, voiceRecoveryState, retryableError, isCaptchaChallengeError, retryMediaTransportImmediately, primaryMediaTransportIsActive, mediaWatchdogReadiness, mediaTransportReadyForTarget, syntheticStreams, waitForPrimaryVideoReady, waitForWebRtcReady, waitForMediaReadiness, withTimeout, clearVoiceFlags, cleanAccountRecords, saveReadableAccountJson, saveAccounts, loadAccounts, cleanPlayingSteps, sendPlayingPhrase, randomRotationTargets, playPrimaryMediaAndWait, taskHasAccountElsewhere, automationAccountCheck, projectGatewayVoiceState, buildClientSnapshots, buildVoiceGuildCatalog, buildPlayingChannelCatalog, invalidateVoiceGuildCatalog, scheduleCatalogEvent, liveEvents, isRecoverableDiscordInteractionError };
+module.exports = { discordPreflightError, isPermanentConnectionError, connectionFailureMessage, connectOneWithRetry, app, clients, accountLimit: limit, parseAccountLimit, voiceSessions, rotations, stateCycles, stateCycleStateForAccount, nextStateIndex, compactStateHistory, recordSuccessfulCycleState, getRateLimitBucket, pruneRateLimitBuckets, reserveAccountConnectSlots, releaseAccountConnectSlots, playingSessions, stopPlayingSession, schedulePlaying, startAllPlayingSessions, addPlayingAccounts, stopAllPlayingSessions, handlePlayingDiscordCommand, parseRotationChannelIds, startDiscordAccountRotation, removeAccountFromAutomationTasks, rotationTasksForAccount, rotationAccountPaused, rotationAccountDeadline, dueRotationAccounts, scheduleRotationTask, setRotationAccountPaused, resumeRotationAccount, rotationControlledAccounts, isAccountManagedByActiveStateCycle, expectedMediaStateIsPresent, taskConflict, operationKey, beginAccountOperation, operationIsCurrent, endAccountOperation, sendVoiceOp, sendVoiceOpConfirmed, validateTarget, validateMediaTarget, voiceFailureHints, mediaJoinDiagnostics, installVoiceEventFilter, confirmLiveMediaTarget, voiceConnectionChannelId, compactPrimaryVoiceClosingListeners, hardenVoiceConnection, cleanupPrimaryStreamAttempt, guardVoiceWebSocketTeardown, safeErrorSummary, buildAccountSnapshot, primaryMediaRetryError, recordPrimaryMediaFailure, primaryMediaFailures, startSyntheticStream, stopSyntheticStream, registerAccountStreamer, mediaStreamers, mediaQueueSnapshot, enqueueGlobalMediaStart, ensureSyntheticVideo, normalizeExclusiveVoiceState, voiceRecoveryState, retryableError, isCaptchaChallengeError, retryMediaTransportImmediately, primaryMediaTransportIsActive, mediaWatchdogReadiness, mediaTransportReadyForTarget, syntheticStreams, waitForPrimaryVideoReady, waitForWebRtcReady, waitForMediaReadiness, withTimeout, clearVoiceFlags, cleanAccountRecords, saveReadableAccountJson, saveAccounts, loadAccounts, cleanPlayingSteps, sendPlayingPhrase, randomRotationTargets, playPrimaryMediaAndWait, taskHasAccountElsewhere, automationAccountCheck, projectGatewayVoiceState, buildClientSnapshots, buildVoiceGuildCatalog, buildPlayingChannelCatalog, invalidateVoiceGuildCatalog, scheduleCatalogEvent, liveEvents, isRecoverableDiscordInteractionError };
 Object.assign(module.exports, { clearPrimaryMediaFailure, discordRetryAfterMs, failureResultFromError, isHardMediaFailure, isRateLimitFailure, resetFailedCameraState, retryDelayWithJitter, pendingVoiceLeaves, queuePendingVoiceLeave, clearPendingVoiceLeave, flushPendingVoiceLeavesForAccount, requestVoiceLeave, primaryVoiceTransportReady, cleanupTimedOutPrimaryVoice, ensurePrimaryVoiceConnectionReady });
 Object.assign(module.exports, { primaryMediaTransportCheck });
 Object.assign(module.exports, { dedicatedMediaFallbackAllowed });

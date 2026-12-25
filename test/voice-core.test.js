@@ -2856,3 +2856,38 @@ test('applies and clears the server tag with PUT and reports expired invites cle
   assert.equal(invite.status, 404);
   assert.match((await invite.json()).error, /منتهي الصلاحية.*10006/);
 });
+
+test('connection failures show the Discord reason and honor the longest rate-limit wait', async (t) => {
+  const { discordPreflightError, isPermanentConnectionError, connectionFailureMessage } = require('../server');
+  const reply = (status, body, headers) => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers });
+
+  const limited = await discordPreflightError(reply(429, { message: 'You are being rate limited.', retry_after: 7.5 }, { 'retry-after': '3' }));
+  assert.equal(limited.retryAfterMs, 7500);
+  assert.equal(isPermanentConnectionError(limited), false);
+  assert.match(connectionFailureMessage(limited), /8 ثانية/);
+
+  const outage = await discordPreflightError(reply(502, '<html>bad gateway</html>'));
+  assert.equal(isPermanentConnectionError(outage), false);
+  assert.match(connectionFailureMessage(outage), /مؤقت.*HTTP 502/);
+
+  const revoked = await discordPreflightError(reply(401, { message: '401: Unauthorized', code: 0 }));
+  assert.equal(revoked.code, 40001);
+  assert.equal(revoked.nonRetryable, true);
+
+  // Run in a child with its own DATA_DIR: the retry path persists failed accounts.
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'preflight-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const script = `
+    let calls = 0;
+    global.fetch = async () => { calls += 1; return new Response(JSON.stringify({ message: 'You need to verify your account', code: 40002 }), { status: 403 }); };
+    require('./server').connectOneWithRetry('fake-token-for-test', 'preflight').then(() => process.exit(1), (error) => {
+      require('fs').writeFileSync(process.env.DATA_DIR + '/result.json', JSON.stringify({ calls, message: error.message }));
+      process.exit(0);
+    });`;
+  await require('node:util').promisify(require('node:child_process').execFile)(process.execPath, ['-e', script], {
+    cwd: path.join(__dirname, '..'), env: { ...process.env, DATA_DIR: dataDir }, timeout: 20_000,
+  });
+  const result = JSON.parse(fs.readFileSync(path.join(dataDir, 'result.json'), 'utf8'));
+  assert.equal(result.calls, 1, 'a permanent refusal must not be retried');
+  assert.match(result.message, /رفض Discord الاتصال.*verify your account.*40002.*HTTP 403/);
+});
