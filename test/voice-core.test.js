@@ -2920,3 +2920,88 @@ test('post-join steps tag confirmed members only and never throw', async (t) => 
   assert.equal(denied.tag.status, 'failed');
   assert.match(denied.tag.message, /Denied/);
 });
+
+test('an account keeps its identity when it is renamed or replaced mid-operation', async (t) => {
+  const server = require('../server');
+  const { clients, normalizeConnectedAccountNames, setAccountGuildTag, captureAccountIdentity, currentIdentityName, withProfileWriteLock, pendingServerJoins } = server;
+  const dataDir = path.resolve(process.env.DATA_DIR || path.join(__dirname, '..', 'data'));
+  const files = ['accounts.enc', 'accounts.json', 'active-tokens.json', 'failed-tokens.json', 'voice-sessions.json', 'automation-tasks.json', 'playing-sessions.json'];
+  const backups = files.map((file) => { try { return [file, fs.readFileSync(path.join(dataDir, file))]; } catch { return [file, null]; } });
+  const suffix = Date.now();
+  const alias = `account-${suffix}`;
+  const preferred = `identity-${suffix}`;
+  const makeEntry = (id, token) => ({ token, client: { user: { id, username: preferred }, guilds: { cache: new Map() } } });
+  const original = makeEntry('user-1', 'token-one');
+  let renamedTo = null;
+  original.renameTo = (name) => { renamedTo = name; };
+  const task = {
+    id: `identity-${suffix}`, accounts: [alias], guildId: 'g', states: [{}, {}], pausedAccounts: [],
+    accountNextAt: { [alias]: 42 }, pausedRemainingMs: { [alias]: 7 }, accountStateIdx: { [alias]: 1 }, stateHistory: { [alias]: [0, 1] },
+  };
+  const playing = { account: alias, active: false, steps: [] };
+  const realFetch = global.fetch;
+  t.after(() => {
+    global.fetch = realFetch;
+    for (const name of [alias, preferred]) { clients.delete(name); server.playingSessions.delete(name); server.forgetPersistedAccount(name); pendingServerJoins.delete(name); }
+    stateCycles.delete(task.id);
+    for (const [file, contents] of backups) contents ? fs.writeFileSync(path.join(dataDir, file), contents) : fs.rmSync(path.join(dataDir, file), { force: true });
+  });
+  clients.set(alias, original);
+  stateCycles.set(task.id, task);
+  server.playingSessions.set(alias, playing);
+  const identity = captureAccountIdentity(alias);
+
+  pendingServerJoins.add(alias);
+  normalizeConnectedAccountNames();
+  assert.equal(clients.get(alias), original, 'a busy account must not be renamed');
+  pendingServerJoins.delete(alias);
+
+  normalizeConnectedAccountNames();
+  assert.equal(clients.get(preferred), original);
+  assert.equal(renamedTo, preferred, 'event handlers follow the new name');
+  assert.equal(currentIdentityName(identity), preferred);
+  assert.equal(server.playingSessions.get(preferred), playing);
+  assert.equal(playing.account, preferred);
+  for (const [field, value] of [['accountNextAt', 42], ['pausedRemainingMs', 7], ['accountStateIdx', 1]]) assert.deepEqual(task[field], { [preferred]: value });
+  assert.deepEqual(task.stateHistory, { [preferred]: [0, 1] });
+
+  const sent = [];
+  global.fetch = async (_url, options) => { sent.push(options.headers.Authorization); return new Response('{}', { status: 200 }); };
+  assert.equal((await setAccountGuildTag(preferred, '1', true, identity)).ok, true);
+
+  // Another Discord user takes the same name while a tag request waits its turn.
+  let release;
+  const blocker = withProfileWriteLock(preferred, () => new Promise((resolve) => { release = resolve; }));
+  const queued = setAccountGuildTag(preferred, '1', true, captureAccountIdentity(preferred));
+  await new Promise((resolve) => setImmediate(resolve));
+  clients.set(preferred, makeEntry('user-2', 'token-two'));
+  release();
+  await blocker;
+  const stopped = await queued;
+  assert.equal(stopped.ok, false);
+  assert.match(stopped.error, /تغيّر اتصال الحساب/);
+  assert.deepEqual(sent, ['token-one'], 'the other account must never be written to');
+
+  clients.set(preferred, makeEntry('user-1', 'token-three'));
+  assert.equal(currentIdentityName(identity), null, 'an identity captured under an old name does not match by name alone');
+  assert.equal(currentIdentityName({ ...identity, name: preferred }), preferred, 'the same user may reconnect');
+});
+
+test('profile rotation retries when its accounts are offline instead of stopping', async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rotation-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dataDir, 'profile-assets'), { recursive: true });
+  fs.writeFileSync(path.join(dataDir, 'profile-assets', 'rotation-state.json'), JSON.stringify({ active: true, accounts: ['offline'], nextAt: 1 }));
+  const script = `
+    const server = require('./server');
+    server.runProfileRotationTick({ manual: false }).then((result) => {
+      require('fs').writeFileSync(process.env.DATA_DIR + '/result.json', JSON.stringify({ ok: result.ok, waitMs: server.getProfileSnapshot().rotation.nextAt - Date.now() }));
+      process.exit(0);
+    });`;
+  await require('node:util').promisify(require('node:child_process').execFile)(process.execPath, ['-e', script], {
+    cwd: path.join(__dirname, '..'), env: { ...process.env, DATA_DIR: dataDir }, timeout: 20_000,
+  });
+  const result = JSON.parse(fs.readFileSync(path.join(dataDir, 'result.json'), 'utf8'));
+  assert.equal(result.ok, false);
+  assert.ok(result.waitMs > 50_000 && result.waitMs <= 60_000, `unexpected retry delay ${result.waitMs}`);
+});

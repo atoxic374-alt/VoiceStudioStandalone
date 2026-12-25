@@ -728,6 +728,7 @@ function invalidateVoiceGuildCatalog(name) {
 }
 function clearConnectedAccountCache(name) {
   invalidateVoiceGuildCatalog(name);
+  profileNitroCache.delete(String(name).toLocaleLowerCase());
   for (const [key, timer] of pendingVoiceStateChecks) {
     if (key.startsWith(`${name}__`)) { clearTimeout(timer); pendingVoiceStateChecks.delete(key); }
   }
@@ -1367,7 +1368,8 @@ function schedulePlaying(session, restoreDelayMs = null) {
     if (session.running) { session.timer = setTimeout(run, 250); return; }
     session.timer = null;
     const runToken = Number(session.runToken || 0);
-    const canContinue = () => session.active && Number(session.runToken || 0) === runToken;
+    const startedWith = clients.get(session.account);
+    const canContinue = () => session.active && Number(session.runToken || 0) === runToken && clients.get(session.account) === startedWith;
     session.running = true;
     try { session.status = 'running'; session.lastResult = await withAccountLock(session.account, () => sendPlayingPhrase(session, canContinue)); if (session.lastResult?.stopped) return; logPlayingEvent(session.lastResult.skipped ? 'action.skipped' : session.lastResult.ok ? 'action.completed' : session.lastResult.waiting ? 'action.waiting' : 'action.failed', { account: session.account, result: session.lastResult, step: session.steps[session.currentIndex % session.steps.length]?.button }); }
     catch (error) { session.lastResult = { ok: false, error: error.message || String(error) }; }
@@ -1421,6 +1423,8 @@ async function addPlayingAccounts(sessionAccount, accounts) {
     if (!entry) { results.push({ account, ok: false, error: 'Account is not connected' }); continue; }
     const channel = await entry.client.channels?.fetch?.(source.channelId).catch?.(() => null);
     if (!channel?.messages?.fetch) { results.push({ account, ok: false, error: `Account "${account}" cannot access the selected text room` }); continue; }
+    if (clients.get(account) !== entry) { results.push({ account, ok: false, error: identityChangedError(account).message }); continue; }
+    if (playingSessions.has(account)) { results.push({ account, ok: false, error: 'Account already has a Playing session' }); continue; }
     const session = { ...source, account, active: !!source.active, status: source.active ? 'running' : 'saved', runToken: 1, currentIndex: 0, createdAt: Date.now(), updatedAt: Date.now(), timer: null, lastAction: null, lastResult: null };
     playingSessions.set(account, session);
     if (session.active) schedulePlaying(session);
@@ -4460,6 +4464,7 @@ function markTokenChanged(name, token, error) {
   const failedKey = findCaseInsensitiveKey(failedAccountRecords, name);
   if (previous?.token && previous.token !== token) return false;
   if (!previous && !savedKey && !failedKey) return false;
+  cancelAccountOperation(name);
   stopTasksForAccount(name);
   detachTimedRoomAccount(name);
   playingSessions.delete(name);
@@ -4579,6 +4584,47 @@ function rotationControlledAccounts(guildId) {
 // account elsewhere as well. Keeping guildId in the operation is still useful
 // for diagnostics and callers.
 function operationKey(name) { return String(name); }
+// Long-running work must stay bound to the Discord account it started with, even
+// if the display name is migrated or another login takes the same name meanwhile.
+function captureAccountIdentity(name) {
+  const key = findCaseInsensitiveKey(clients, name);
+  if (!key) return null;
+  const entry = clients.get(key);
+  return { name: key, entry, userId: String(entry?.client?.user?.id || '') };
+}
+function currentIdentityName(identity) {
+  if (!identity) return null;
+  for (const [name, entry] of clients.entries()) if (entry === identity.entry) return name;
+  // The same Discord user may have reconnected with a new client.
+  const replacement = clients.get(identity.name);
+  return identity.userId && String(replacement?.client?.user?.id || '') === identity.userId ? identity.name : null;
+}
+function identityChangedError(name) {
+  return Object.assign(new Error(`توقفت العملية: تغيّر اتصال الحساب ${name} أثناء التنفيذ`), { code: 'ACCOUNT_IDENTITY_CHANGED', status: 409, nonRetryable: true });
+}
+const profileWriteLocks = new Map();
+async function withProfileWriteLock(name, worker) {
+  const key = String(name).toLocaleLowerCase();
+  const previous = profileWriteLocks.get(key) || Promise.resolve();
+  const run = previous.then(worker, worker);
+  const settled = run.catch(() => {});
+  profileWriteLocks.set(key, settled);
+  try { return await run; }
+  finally { if (profileWriteLocks.get(key) === settled) profileWriteLocks.delete(key); }
+}
+function accountHasWorkInProgress(name) {
+  const lower = String(name).toLocaleLowerCase();
+  const prefix = `${name}__`;
+  return accountLocks.has(name) || accountOperations.has(operationKey(name))
+    || pendingServerJoins.has(lower) || profileWriteLocks.has(lower)
+    || syntheticStreams.has(name) || mediaStreamers.has(name)
+    || pendingMediaRestarts.has(name) || pendingRoomMoves.has(name) || timedRoomRejoinTimers.has(name)
+    || [...pendingVoiceLeaves.keys()].some((key) => String(key).startsWith(prefix));
+}
+function cancelAccountOperation(name) {
+  const operation = accountOperations.get(operationKey(name));
+  if (operation) operation.cancelled = true;
+}
 function beginAccountOperation(name, guildId, kind) {
   const key = operationKey(name, guildId);
   const previous = accountOperations.get(key);
@@ -5014,9 +5060,11 @@ function watchGuildCatalogEvents(name, entry) {
   if (!client?.on || client.__voiceStudioCatalogHandlersInstalled) return;
   client.__voiceStudioCatalogHandlersInstalled = true;
   const changed = (guildOrChannel) => {
+    const accountName = typeof name === 'function' ? name() : name;
+    if (clients.get(accountName) !== entry) return;
     const guildId = guildOrChannel?.guild?.id || guildOrChannel?.guildId || guildOrChannel?.id || null;
-    invalidateVoiceGuildCatalog(name);
-    scheduleCatalogEvent(guildId, name);
+    invalidateVoiceGuildCatalog(accountName);
+    scheduleCatalogEvent(guildId, accountName);
   };
   for (const event of ['guildCreate', 'guildDelete', 'guildUpdate', 'channelCreate', 'channelDelete', 'channelUpdate', 'roleCreate', 'roleDelete', 'roleUpdate']) {
     client.on(event, (...args) => changed(args[1] || args[0]));
@@ -5284,28 +5332,28 @@ function renamePersistedAccount(oldName, newName) {
   for (const task of [...rotations.values(), ...stateCycles.values()]) {
     task.accounts = (task.accounts || []).map((account) => account === oldName ? newName : account);
     if (Array.isArray(task.pausedAccounts)) task.pausedAccounts = task.pausedAccounts.map((account) => account === oldName ? newName : account);
-    if (task.accountPauseState?.[oldName] !== undefined) {
-      task.accountPauseState[newName] = task.accountPauseState[oldName];
-      delete task.accountPauseState[oldName];
+    for (const field of ['accountPauseState', 'accountNextAt', 'pausedRemainingMs', 'accountTargets', 'accountStatus', 'accountStateIdx', 'accountPendingStateIdx', 'stateHistory']) {
+      if (task[field]?.[oldName] === undefined) continue;
+      task[field][newName] = task[field][oldName];
+      delete task[field][oldName];
     }
-    if (task.accountTargets?.[oldName]) {
-      task.accountTargets[newName] = task.accountTargets[oldName];
-      delete task.accountTargets[oldName];
-    }
-    if (task.accountStatus?.[oldName]) {
-      task.accountStatus[newName] = task.accountStatus[oldName];
-      delete task.accountStatus[oldName];
-    }
-    if (task.accountPendingStateIdx?.[oldName] !== undefined) {
-      task.accountPendingStateIdx[newName] = task.accountPendingStateIdx[oldName];
-      delete task.accountPendingStateIdx[oldName];
-    }
+    if (task.accountStatus?.[newName]) task.accountStatus[newName].name = newName;
+    for (const result of task.lastResults || []) if (result?.name === oldName) result.name = newName;
   }
   const playing = playingSessions.get(oldName);
   if (playing) {
     playingSessions.delete(oldName);
-    playingSessions.set(newName, { ...playing, account: newName });
+    // Keep the same object: a scheduled run holds a reference to it.
+    playing.account = newName;
+    playingSessions.set(newName, playing);
   }
+  if (playingSafety.has(oldName)) {
+    playingSafety.set(newName, playingSafety.get(oldName));
+    playingSafety.delete(oldName);
+  }
+  replaceProfileRotationAccount(oldName, newName);
+  profileNitroCache.delete(oldName.toLocaleLowerCase());
+  profileNitroCache.delete(newName.toLocaleLowerCase());
   persistSessions();
   persistAutomationTasks();
   persistPlayingSessions();
@@ -5317,7 +5365,11 @@ function normalizeConnectedAccountNames() {
     if (!/^account-\d+$/i.test(oldName)) continue;
     const preferred = String(entry.client?.user?.globalName || entry.client?.user?.username || entry.client?.user?.tag || entry.client?.user?.id || '').trim().slice(0, 48);
     if (!preferred || preferred === oldName || [...clients.keys()].some((name) => name !== oldName && name.toLocaleLowerCase() === preferred.toLocaleLowerCase())) continue;
+    // The rename is cosmetic, so wait until nothing is running under the old name.
+    if (accountHasWorkInProgress(oldName)) continue;
     if (!renamePersistedAccount(oldName, preferred)) continue;
+    humanSuite.profiles.migrateAccountName(oldName, preferred);
+    entry.renameTo?.(preferred);
     clearConnectedAccountCache(oldName);
     clients.delete(oldName);
     clients.set(preferred, entry);
@@ -5410,12 +5462,16 @@ async function connectOne(token, name) {
     throw new Error(`An account named ${duplicateName} is already connected; disconnect it with the Discord self-command before reconnecting`);
   }
   const entry = { client, token: normalizedToken, savedAt: Date.now(), connectedAt: Date.now(), lastSeenAt: Date.now(), lastError: null };
-  invalidateVoiceGuildCatalog(finalName);
+  // Event handlers below read finalName, so a later rename must reach them.
+  entry.renameTo = (nextName) => { finalName = nextName; };
+  const isCurrentClient = () => clients.get(finalName) === entry;
+  clearConnectedAccountCache(finalName);
   clients.set(finalName, entry);
   rememberGatewaySession(finalName, client);
   removeAccountRecordByName(failedAccountRecords, finalName);
   persistConnectedAccounts();
   const markError = (error) => {
+    if (!isCurrentClient()) return;
     if (isInvalidCredentialError(error)) {
       markTokenChanged(finalName, normalizedToken, error);
       return;
@@ -5425,14 +5481,16 @@ async function connectOne(token, name) {
     emitLive('account.health.changed', { account: accountHealth(finalName, entry) });
   };
   client.on?.('error', markError);
-  client.on?.('ready', () => { entry.lastError = null; entry.lastSeenAt = Date.now(); emitLive('account.health.changed', { account: accountHealth(finalName, entry) }); });
-  client.on?.('disconnect', () => { entry.lastSeenAt = Date.now(); emitLive('account.health.changed', { account: accountHealth(finalName, entry) }); });
+  client.on?.('ready', () => { if (!isCurrentClient()) return; entry.lastError = null; entry.lastSeenAt = Date.now(); emitLive('account.health.changed', { account: accountHealth(finalName, entry) }); });
+  client.on?.('disconnect', () => { if (!isCurrentClient()) return; entry.lastSeenAt = Date.now(); emitLive('account.health.changed', { account: accountHealth(finalName, entry) }); });
   client.on?.('voiceStateUpdate', (oldState, newState) => {
+    if (!isCurrentClient()) return;
     handleGatewayVoiceState(finalName, entry, oldState, newState);
     refreshCachedVoiceRoomCounts(finalName, client, oldState, newState);
   });
-  const reportGatewayHealth = () => { entry.lastSeenAt = Date.now(); emitLive('account.health.changed', { account: accountHealth(finalName, entry) }); };
+  const reportGatewayHealth = () => { if (!isCurrentClient()) return; entry.lastSeenAt = Date.now(); emitLive('account.health.changed', { account: accountHealth(finalName, entry) }); };
   const onGatewayReady = () => {
+    if (!isCurrentClient()) return;
     reportGatewayHealth();
     rememberGatewaySession(finalName, client);
     flushPendingVoiceLeavesForAccount(finalName).catch((error) => logMediaEvent('warn', 'voice.leave_retry_failed', { account: finalName, error: error?.message || String(error) }));
@@ -5440,6 +5498,7 @@ async function connectOne(token, name) {
   client.on?.('shardReady', onGatewayReady);
   client.on?.('shardResume', onGatewayReady);
   const onShardDisconnect = (event) => {
+    if (!isCurrentClient()) return;
     if (isInvalidCredentialClose(event)) {
       const error = Object.assign(new Error('Discord rejected the account credentials'), { code: 4004, discordCloseCode: 4004 });
       markTokenChanged(finalName, normalizedToken, error);
@@ -5450,8 +5509,8 @@ async function connectOne(token, name) {
   };
   client.on?.('shardDisconnect', onShardDisconnect);
   for (const event of ['shardReconnecting', 'shardError']) client.on?.(event, reportGatewayHealth);
-  watchGuildCatalogEvents(finalName, entry);
-  queueMicrotask(() => syncInitialGatewayVoiceState(finalName, entry));
+  watchGuildCatalogEvents(() => finalName, entry);
+  queueMicrotask(() => { if (isCurrentClient()) syncInitialGatewayVoiceState(finalName, entry); });
   if (!client.__voiceStudioHandlersInstalled) {
     client.__voiceStudioHandlersInstalled = true;
     client.on?.('messageCreate', (message) => {
@@ -5478,6 +5537,7 @@ async function connectOne(token, name) {
   // create client.voice.connection, which would force the next media start into
   // the competing dedicated Streamer fallback.
   setTimeout(() => {
+    if (!isCurrentClient()) return;
     for (const session of voiceSessions.values()) {
       if (session.name !== finalName) continue;
       const channel = client.guilds?.cache?.get?.(session.guildId)?.channels?.cache?.get?.(session.channelId);
@@ -6001,6 +6061,8 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
     let captchaSessionId = null;
 
     for (let attempt = 1; attempt <= TS_JOIN_MAX_ATTEMPTS; attempt += 1) {
+      // Pauses and retries can outlive the connection this request started with.
+      if (getClient(account) !== client) { lastError = identityChangedError(account); break; }
       try {
         emitJoinProcess('joining', 'running', attempt === 1 ? `جاري الدخول إلى ${inviteGuildName}...` : `إعادة محاولة الدخول (${attempt}/${TS_JOIN_MAX_ATTEMPTS})...`, {
           guild: { id: guildId, name: inviteGuildName },
@@ -6186,6 +6248,7 @@ app.get('/api/accounts/:account/session-context', (req, res) => {
 app.put('/api/accounts/:account/session-context', (req, res) => {
   const account = String(req.params?.account || '').trim();
   if (!account) return fail(res, new Error('account is required'), 400);
+  if (pendingServerJoins.has(account.toLocaleLowerCase())) return fail(res, new Error('الحساب ينفذ عملية دخول الآن؛ عدّل بيانات الجلسة بعد انتهائها'), 409);
   const payload = req.body && typeof req.body === 'object' ? req.body : {};
   const context = applyContextPayloadToAccount(account, payload);
   if (!context) return fail(res, new Error('Session context store unavailable'), 503);
@@ -6198,10 +6261,11 @@ app.post('/api/ts/join-server', async (req, res) => {
     if (!account) return fail(res, new Error('account is required'), 400);
     const inviteCode = parseDiscordInviteCode(req.body?.inviteUrl || req.body?.inviteCode);
     const context = req.body?.context && typeof req.body.context === 'object' ? req.body.context : null;
+    const identity = captureAccountIdentity(account);
     const result = await joinServerForAccount(account, inviteCode, { context });
     const contextSummary = sanitizeContextSummaryForAccount(account);
     if (!result.ok) return fail(res, new Error(result.error), result.status || 400, { ...result, context: contextSummary });
-    const postJoin = await runPostJoinSteps(account, result, req.body?.postJoin);
+    const postJoin = await runPostJoinSteps(account, result, req.body?.postJoin, identity);
     return ok(res, { ...result, postJoin, context: contextSummary });
   } catch (error) {
     const httpStatus = Number(error?.status || error?.statusCode || error?.httpStatus);
@@ -6234,8 +6298,9 @@ app.post('/api/ts/join-server-bulk', async (req, res) => {
   const concurrency = Math.max(1, Math.min(TS_JOIN_CONCURRENCY, Number(req.body?.concurrency || TS_JOIN_CONCURRENCY)));
   const results = await mapWithConcurrency(accountNames, concurrency, async (name) => {
     await applyHumanStepPause(name, 'joinQueue', 600);
+    const identity = captureAccountIdentity(name);
     const item = await joinServerForAccount(name, inviteCode, { invite, context });
-    const postJoin = await runPostJoinSteps(name, item, req.body?.postJoin);
+    const postJoin = await runPostJoinSteps(name, item, req.body?.postJoin, identity);
     return { ...item, postJoin, context: sanitizeContextSummaryForAccount(name) };
   });
 
@@ -6383,7 +6448,9 @@ async function disconnectAccountFromSelfCommand(name, requesterId) {
     logPlayingCommand('self_disconnect_destroy_failed', { account: accountName, accountId, error: message }, 'error');
     return { ok: false, error: `Could not close this account connection: ${message}` };
   }
+  cancelAccountOperation(accountName);
   stopTasksForAccount(accountName);
+  replaceProfileRotationAccount(accountName, null);
   stopSyntheticStream(accountName, { leaveVoice: true });
   removeSessionsForAccount(accountName);
   clearConnectedAccountCache(accountName);
@@ -7352,7 +7419,9 @@ function getAccountTokenEntry(accountName) {
 }
 
 async function discordUserRest(accountName, endpoint, options = {}) {
-  const found = getAccountTokenEntry(accountName);
+  const boundName = options.identity ? currentIdentityName(options.identity) : accountName;
+  if (!boundName) throw identityChangedError(accountName);
+  const found = getAccountTokenEntry(boundName);
   if (!found || !found.entry?.token) {
     throw new Error(`Account is not connected: ${accountName}`);
   }
@@ -7412,7 +7481,9 @@ async function checkAccountNitro(accountName, { force = false } = {}) {
     return { ok: true, name: found.name, ...cached };
   }
   try {
-    const me = await discordUserRest(found.name, '/users/@me');
+    const identity = captureAccountIdentity(found.name);
+    const me = await discordUserRest(found.name, '/users/@me', { identity });
+    if (!currentIdentityName(identity)) throw identityChangedError(found.name);
     const info = describeNitroTier(me?.premium_type);
     const primaryGuild = formatPrimaryGuild(me?.primary_guild || me?.clan);
     const avatarUrl = me?.avatar && me?.id
@@ -7515,11 +7586,15 @@ function scheduleNextProfileRotation(delayMs = null) {
 }
 
 async function runProfileRotationTick({ manual = false, accountsOverride = null, orderModeOverride = null, applyAvatarOverride = null, applyBannerOverride = null } = {}) {
+  // An automatic turn that cannot run now must be retried, not silently lost.
+  const retrySoon = () => { if (!manual && profileRotationState.active) scheduleNextProfileRotation(60_000); };
   if (profileRotationRunning) {
+    retrySoon();
     return { ok: false, error: 'يوجد تدوير جارٍ حالياً، انتظر حتى ينتهي.' };
   }
-  const targetAccounts = cleanAccounts(accountsOverride || profileRotationState.accounts || []).filter((name) => Boolean(getAccountTokenEntry(name)));
+  const targetAccounts = cleanAccounts(accountsOverride || profileRotationState.accounts || []).map((name) => captureAccountIdentity(name)).filter(Boolean);
   if (!targetAccounts.length) {
+    retrySoon();
     return { ok: false, error: 'لا توجد حسابات متصلة محددة للتدوير.' };
   }
   const prevOrderMode = profileRotationState.orderMode;
@@ -7545,7 +7620,8 @@ async function runProfileRotationTick({ manual = false, accountsOverride = null,
 
   try {
     for (let i = 0; i < targetAccounts.length; i += 1) {
-      const accountName = targetAccounts[i];
+      const identity = targetAccounts[i];
+      const accountName = currentIdentityName(identity) || identity.name;
       const itemResult = {
         account: accountName,
         at: Date.now(),
@@ -7564,6 +7640,8 @@ async function runProfileRotationTick({ manual = false, accountsOverride = null,
       let pickedBanner = null;
 
       try {
+        // Check first so a disconnected account does not use up an image.
+        if (!currentIdentityName(identity)) throw identityChangedError(accountName);
         if (shouldAvatar && hasAvatars) {
           pickedAvatar = drawNextProfileAsset('avatars', batchUsedAvatars);
           if (pickedAvatar) {
@@ -7589,7 +7667,7 @@ async function runProfileRotationTick({ manual = false, accountsOverride = null,
         }
 
         if (Object.keys(patchPayload).length > 0) {
-          await discordUserRest(accountName, '/users/@me', { method: 'PATCH', body: patchPayload, timeoutMs: 25_000 });
+          await withProfileWriteLock(accountName, () => discordUserRest(accountName, '/users/@me', { identity, method: 'PATCH', body: patchPayload, timeoutMs: 25_000 }));
           if (patchPayload.avatar) itemResult.avatarChanged = true;
           if (patchPayload.banner) itemResult.bannerChanged = true;
           // Refresh cached avatar/banner metadata after successful update
@@ -7724,17 +7802,19 @@ app.post('/api/profile/tags/shared', async (req, res) => {
   });
 });
 
-async function setAccountGuildTag(name, guildId, enabled = true) {
+async function setAccountGuildTag(name, guildId, enabled = true, identity = captureAccountIdentity(name)) {
   const base = { account: name, guildId, enabled };
   emitLive('profile.tag.progress', { ...base, status: 'running', message: enabled ? 'جاري وضع التاق...' : 'جاري إزالة التاق...', at: Date.now() });
   try {
-    const response = await discordUserRest(name, '/users/@me/clan', {
+    if (!identity) throw new Error(`Account is not connected: ${name}`);
+    const response = await withProfileWriteLock(identity.name, () => discordUserRest(name, '/users/@me/clan', {
+      identity,
       method: 'PUT',
       body: { identity_guild_id: enabled ? guildId : null, identity_enabled: Boolean(enabled && guildId) },
-    });
+    }));
     const pg = formatPrimaryGuild(response?.primary_guild || response?.clan || (enabled ? { identity_guild_id: guildId, identity_enabled: true } : null));
     const cacheKey = name.toLocaleLowerCase();
-    if (profileNitroCache.has(cacheKey)) {
+    if (profileNitroCache.has(cacheKey) && currentIdentityName(identity)) {
       profileNitroCache.set(cacheKey, { ...profileNitroCache.get(cacheKey), primaryGuild: pg });
     }
     const result = { ok: true, ...base, primaryGuild: pg, message: enabled ? 'تم وضع التاق بنجاح' : 'تمت إزالة التاق' };
@@ -7746,6 +7826,15 @@ async function setAccountGuildTag(name, guildId, enabled = true) {
     emitLive('profile.tag.progress', { ...result, status: 'failed', at: Date.now() });
     return result;
   }
+}
+
+function replaceProfileRotationAccount(oldName, newName) {
+  const lower = String(oldName).toLocaleLowerCase();
+  const accounts = profileRotationState.accounts || [];
+  if (!accounts.some((name) => String(name).toLocaleLowerCase() === lower)) return;
+  profileRotationState.accounts = cleanAccounts(accounts.map((name) => String(name).toLocaleLowerCase() === lower ? newName : name));
+  saveProfileRotationState();
+  emitProfileRotation();
 }
 
 function addAccountToActiveProfileRotation(name) {
@@ -7761,12 +7850,17 @@ function addAccountToActiveProfileRotation(name) {
 }
 
 // Optional steps after a confirmed join. Their failure never changes the join result.
-async function runPostJoinSteps(name, joinResult, requested) {
+async function runPostJoinSteps(requestedName, joinResult, requested, identity = captureAccountIdentity(requestedName)) {
   const wantsTag = requested?.applyTag === true;
   const wantsRotation = requested?.addToRotation === true;
   if (!wantsTag && !wantsRotation) return null;
   const outcome = {};
-  if (joinResult?.ok !== true || joinResult.verified !== true) {
+  const name = currentIdentityName(identity);
+  if (!name) {
+    const stopped = { status: 'failed', message: identityChangedError(requestedName).message };
+    if (wantsTag) outcome.tag = stopped;
+    if (wantsRotation) outcome.rotation = stopped;
+  } else if (joinResult?.ok !== true || joinResult.verified !== true) {
     const pending = { status: 'skipped', message: 'لم تتأكد العضوية بعد' };
     if (wantsTag) outcome.tag = pending;
     if (wantsRotation) outcome.rotation = pending;
@@ -7778,7 +7872,7 @@ async function runPostJoinSteps(name, joinResult, requested) {
         const info = await resolveGuildTagInfo(name, guild);
         if (!info) outcome.tag = { status: 'skipped', message: 'السيرفر ليس له تاق' };
         else {
-          const result = await setAccountGuildTag(name, guildId, true);
+          const result = await setAccountGuildTag(name, guildId, true, identity);
           outcome.tag = { status: result.ok ? 'done' : 'failed', message: result.message };
         }
       } catch (error) {
@@ -7790,7 +7884,7 @@ async function runPostJoinSteps(name, joinResult, requested) {
       catch (error) { outcome.rotation = { status: 'failed', message: redact(error?.message || error) }; }
     }
   }
-  emitLive('join.post_steps', { account: name, postJoin: outcome });
+  emitLive('join.post_steps', { account: requestedName, postJoin: outcome });
   return outcome;
 }
 
@@ -7802,9 +7896,10 @@ app.post('/api/profile/tags/apply', async (req, res) => {
   if (enabled && !guildId) return fail(res, new Error('guildId مطلوب'), 400);
 
   const results = [];
+  const identities = accounts.map((name) => captureAccountIdentity(name));
   for (let i = 0; i < accounts.length; i += 1) {
     const name = accounts[i];
-    results.push(await setAccountGuildTag(name, guildId, enabled));
+    results.push(await setAccountGuildTag(name, guildId, enabled, identities[i]));
     if (i < accounts.length - 1) {
       await applyHumanStepPause(name, 'profileStep', 550);
     }
@@ -8024,7 +8119,7 @@ if (require.main === module) {
   process.once('SIGINT', () => { persistBeforeExit(); process.exit(0); });
 }
 
-module.exports = { runPostJoinSteps, discordPreflightError, isPermanentConnectionError, connectionFailureMessage, connectOneWithRetry, app, clients, accountLimit: limit, parseAccountLimit, voiceSessions, rotations, stateCycles, stateCycleStateForAccount, nextStateIndex, compactStateHistory, recordSuccessfulCycleState, getRateLimitBucket, pruneRateLimitBuckets, reserveAccountConnectSlots, releaseAccountConnectSlots, playingSessions, stopPlayingSession, schedulePlaying, startAllPlayingSessions, addPlayingAccounts, stopAllPlayingSessions, handlePlayingDiscordCommand, parseRotationChannelIds, startDiscordAccountRotation, removeAccountFromAutomationTasks, rotationTasksForAccount, rotationAccountPaused, rotationAccountDeadline, dueRotationAccounts, scheduleRotationTask, setRotationAccountPaused, resumeRotationAccount, rotationControlledAccounts, isAccountManagedByActiveStateCycle, expectedMediaStateIsPresent, taskConflict, operationKey, beginAccountOperation, operationIsCurrent, endAccountOperation, sendVoiceOp, sendVoiceOpConfirmed, validateTarget, validateMediaTarget, voiceFailureHints, mediaJoinDiagnostics, installVoiceEventFilter, confirmLiveMediaTarget, voiceConnectionChannelId, compactPrimaryVoiceClosingListeners, hardenVoiceConnection, cleanupPrimaryStreamAttempt, guardVoiceWebSocketTeardown, safeErrorSummary, buildAccountSnapshot, primaryMediaRetryError, recordPrimaryMediaFailure, primaryMediaFailures, startSyntheticStream, stopSyntheticStream, registerAccountStreamer, mediaStreamers, mediaQueueSnapshot, enqueueGlobalMediaStart, ensureSyntheticVideo, normalizeExclusiveVoiceState, voiceRecoveryState, retryableError, isCaptchaChallengeError, retryMediaTransportImmediately, primaryMediaTransportIsActive, mediaWatchdogReadiness, mediaTransportReadyForTarget, syntheticStreams, waitForPrimaryVideoReady, waitForWebRtcReady, waitForMediaReadiness, withTimeout, clearVoiceFlags, cleanAccountRecords, saveReadableAccountJson, saveAccounts, loadAccounts, cleanPlayingSteps, sendPlayingPhrase, randomRotationTargets, playPrimaryMediaAndWait, taskHasAccountElsewhere, automationAccountCheck, projectGatewayVoiceState, buildClientSnapshots, buildVoiceGuildCatalog, buildPlayingChannelCatalog, invalidateVoiceGuildCatalog, scheduleCatalogEvent, liveEvents, isRecoverableDiscordInteractionError };
+module.exports = { runPostJoinSteps, normalizeConnectedAccountNames, setAccountGuildTag, captureAccountIdentity, currentIdentityName, withProfileWriteLock, pendingServerJoins, addAccountToActiveProfileRotation, getProfileSnapshot, runProfileRotationTick, discordPreflightError, isPermanentConnectionError, connectionFailureMessage, connectOneWithRetry, app, clients, accountLimit: limit, parseAccountLimit, voiceSessions, rotations, stateCycles, stateCycleStateForAccount, nextStateIndex, compactStateHistory, recordSuccessfulCycleState, getRateLimitBucket, pruneRateLimitBuckets, reserveAccountConnectSlots, releaseAccountConnectSlots, playingSessions, stopPlayingSession, schedulePlaying, startAllPlayingSessions, addPlayingAccounts, stopAllPlayingSessions, handlePlayingDiscordCommand, parseRotationChannelIds, startDiscordAccountRotation, removeAccountFromAutomationTasks, rotationTasksForAccount, rotationAccountPaused, rotationAccountDeadline, dueRotationAccounts, scheduleRotationTask, setRotationAccountPaused, resumeRotationAccount, rotationControlledAccounts, isAccountManagedByActiveStateCycle, expectedMediaStateIsPresent, taskConflict, operationKey, beginAccountOperation, operationIsCurrent, endAccountOperation, sendVoiceOp, sendVoiceOpConfirmed, validateTarget, validateMediaTarget, voiceFailureHints, mediaJoinDiagnostics, installVoiceEventFilter, confirmLiveMediaTarget, voiceConnectionChannelId, compactPrimaryVoiceClosingListeners, hardenVoiceConnection, cleanupPrimaryStreamAttempt, guardVoiceWebSocketTeardown, safeErrorSummary, buildAccountSnapshot, primaryMediaRetryError, recordPrimaryMediaFailure, primaryMediaFailures, startSyntheticStream, stopSyntheticStream, registerAccountStreamer, mediaStreamers, mediaQueueSnapshot, enqueueGlobalMediaStart, ensureSyntheticVideo, normalizeExclusiveVoiceState, voiceRecoveryState, retryableError, isCaptchaChallengeError, retryMediaTransportImmediately, primaryMediaTransportIsActive, mediaWatchdogReadiness, mediaTransportReadyForTarget, syntheticStreams, waitForPrimaryVideoReady, waitForWebRtcReady, waitForMediaReadiness, withTimeout, clearVoiceFlags, cleanAccountRecords, saveReadableAccountJson, saveAccounts, loadAccounts, cleanPlayingSteps, sendPlayingPhrase, randomRotationTargets, playPrimaryMediaAndWait, taskHasAccountElsewhere, automationAccountCheck, projectGatewayVoiceState, buildClientSnapshots, buildVoiceGuildCatalog, buildPlayingChannelCatalog, invalidateVoiceGuildCatalog, scheduleCatalogEvent, liveEvents, isRecoverableDiscordInteractionError };
 Object.assign(module.exports, { clearPrimaryMediaFailure, discordRetryAfterMs, failureResultFromError, isHardMediaFailure, isRateLimitFailure, resetFailedCameraState, retryDelayWithJitter, pendingVoiceLeaves, queuePendingVoiceLeave, clearPendingVoiceLeave, flushPendingVoiceLeavesForAccount, requestVoiceLeave, primaryVoiceTransportReady, cleanupTimedOutPrimaryVoice, ensurePrimaryVoiceConnectionReady });
 Object.assign(module.exports, { primaryMediaTransportCheck });
 Object.assign(module.exports, { dedicatedMediaFallbackAllowed });
