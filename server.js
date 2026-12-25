@@ -90,13 +90,12 @@ fs.mkdirSync(DATA_DIR, { recursive: true });
 const { createHumanBehaviorSuite } = require('./humanBehaviorModule');
 const humanSuite = createHumanBehaviorSuite({
   dataDir: DATA_DIR,
+  filePath: path.join(DATA_DIR, 'discord-client-profiles.json'),
+  contextFilePath: path.join(DATA_DIR, 'account-session-contexts.json'),
   profileSecret: process.env.DATA_ENCRYPTION_KEY || process.env.APP_PASSWORD || 'voice-studio-profiles',
-  loginQueue: {
+  loginQueueOptions: {
     minGapMs: 1400,
     maxGapMs: 3800,
-    maxAttempts: 4,
-    baseBackoffMs: 1500,
-    maxBackoffMs: 45_000,
   },
 });
 const humanSimulator = humanSuite?.simulator || null;
@@ -700,8 +699,46 @@ function discordErrorDetails(error, fallback = 'Discord request failed') {
 function parseCookies(req) { const result = {}; for (const part of String(req.headers.cookie || '').split(';')) { const separator = part.indexOf('='); if (separator < 1) continue; const key = part.slice(0, separator).trim(); const raw = part.slice(separator + 1).trim(); try { result[key] = decodeURIComponent(raw); } catch {} } return result; }
 function authSignature(value, secret = process.env.APP_PASSWORD || 'disabled') { return crypto.createHmac('sha256', secret).update(value).digest('base64url'); }
 function hashSecret(value) { return crypto.createHash('sha256').update(String(value)).digest('hex'); }
-function readClientBinding() { try { const value = JSON.parse(fs.readFileSync(CLIENT_BIND_FILE, 'utf8')); return value && typeof value === 'object' ? value : null; } catch { return null; } }
-function writeClientBinding(value) { const temp = `${CLIENT_BIND_FILE}.tmp`; try { fs.writeFileSync(temp, JSON.stringify(value)); fs.renameSync(temp, CLIENT_BIND_FILE); } catch (error) { try { fs.rmSync(temp, { force: true }); } catch {} throw new Error(`Unable to save client binding: ${redact(error.message)}`); } }
+function hashesEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  const left = Buffer.from(a);
+  const right = Buffer.from(b);
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
+}
+function isValidClientBindingRecord(value) {
+  return Boolean(
+    value
+    && typeof value === 'object'
+    && typeof value.passwordFingerprint === 'string'
+    && value.passwordFingerprint.length > 0
+    && typeof value.deviceHash === 'string'
+    && value.deviceHash.length > 0
+  );
+}
+function readClientBinding() {
+  try {
+    const value = JSON.parse(fs.readFileSync(CLIENT_BIND_FILE, 'utf8'));
+    return isValidClientBindingRecord(value) ? value : null;
+  } catch { return null; }
+}
+function isActiveClientBinding(binding) {
+  return Boolean(
+    process.env.CLIENT_PASSWORD
+    && isValidClientBindingRecord(binding)
+    && hashesEqual(binding.passwordFingerprint, hashSecret(process.env.CLIENT_PASSWORD))
+  );
+}
+function writeClientBinding(value) {
+  const temp = `${CLIENT_BIND_FILE}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(CLIENT_BIND_FILE), { recursive: true });
+    fs.writeFileSync(temp, JSON.stringify(value), { mode: 0o600 });
+    fs.renameSync(temp, CLIENT_BIND_FILE);
+  } catch (error) {
+    try { fs.rmSync(temp, { force: true }); } catch {}
+    throw new Error(`Unable to save client binding: ${redact(error.message)}`);
+  }
+}
 function makeAuthCookie(role, secret) { const stamp = String(Date.now()); return `${role}.${stamp}.${authSignature(stamp, secret)}`; }
 function cookieMatches(raw, role, secret) { const [cookieRole, stamp, signature] = String(raw || '').split('.'); if (cookieRole !== role || !stamp || !signature || !/^\d+$/.test(stamp) || Date.now() - Number(stamp) > AUTH_TTL_MS) return false; const expected = authSignature(stamp, secret); return expected.length === signature.length && crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signature)); }
 function hasValidAuth(req) {
@@ -710,7 +747,7 @@ function hasValidAuth(req) {
   if (process.env.APP_PASSWORD && cookieMatches(raw, 'owner', process.env.APP_PASSWORD)) { req.authRole = 'owner'; return true; }
   if (process.env.CLIENT_PASSWORD && cookieMatches(raw, 'client', process.env.CLIENT_PASSWORD)) {
     const binding = readClientBinding(); const device = cookies[CLIENT_DEVICE_COOKIE];
-    if (binding && binding.passwordFingerprint === hashSecret(process.env.CLIENT_PASSWORD) && device && binding.deviceHash === hashSecret(device)) { req.authRole = 'client'; return true; }
+    if (isActiveClientBinding(binding) && device && hashesEqual(binding.deviceHash, hashSecret(device))) { req.authRole = 'client'; return true; }
   }
   return false;
 }
@@ -5399,7 +5436,7 @@ async function connectOne(token, name) {
   }
   connectingTokens.add(tokenConnectionKey);
   if (requestedNameKey) connectingAccountNames.add(requestedNameKey);
-  const profileAccountName = finalName || tokenConnectionKey;
+  const profileAccountName = finalName || hashSecret(tokenConnectionKey).slice(0, 16);
   const clientOptions = humanSuite.profiles.makeClientOptions(
     profileAccountName,
     {
@@ -5588,8 +5625,8 @@ app.post('/api/auth', (req, res) => {
   if (role === 'client') {
     const current = readClientBinding(); const suppliedDevice = parseCookies(req)[CLIENT_DEVICE_COOKIE];
     const passwordFingerprint = hashSecret(process.env.CLIENT_PASSWORD);
-    if (current && current.passwordFingerprint === passwordFingerprint) {
-      if (!suppliedDevice || current.deviceHash !== hashSecret(suppliedDevice)) return fail(res, new Error('This client password is already bound to another device'), 403);
+    if (isActiveClientBinding(current)) {
+      if (!suppliedDevice || !hashesEqual(current.deviceHash, hashSecret(suppliedDevice))) return fail(res, new Error('This client password is already bound to another device'), 403);
       deviceCookie = suppliedDevice;
     } else {
       deviceCookie = crypto.randomBytes(32).toString('base64url');
@@ -5597,14 +5634,15 @@ app.post('/api/auth', (req, res) => {
     }
   }
   const value = makeAuthCookie(role, role === 'owner' ? process.env.APP_PASSWORD : process.env.CLIENT_PASSWORD);
-  const secure = req.secure || req.headers['x-forwarded-proto'] === 'https'; const flags = `Path=/; HttpOnly; SameSite=Strict${secure ? '; Secure' : ''}`;
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  const secure = req.secure || forwardedProto === 'https'; const flags = `Path=/; HttpOnly; SameSite=Strict${secure ? '; Secure' : ''}`;
   const cookies = [`${AUTH_COOKIE}=${encodeURIComponent(value)}; Max-Age=${Math.floor(AUTH_TTL_MS / 1000)}; ${flags}`];
   if (deviceCookie) cookies.push(`${CLIENT_DEVICE_COOKIE}=${encodeURIComponent(deviceCookie)}; Max-Age=${Math.floor(CLIENT_DEVICE_TTL_MS / 1000)}; ${flags}`);
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Set-Cookie', cookies);
   return ok(res, { authenticated: true, required: true, role });
 });
-app.get('/api/auth/status', (req, res) => ok(res, { authenticated: hasValidAuth(req), role: req.authRole || null, clientBound: Boolean(readClientBinding()) }));
+app.get('/api/auth/status', (req, res) => ok(res, { authenticated: hasValidAuth(req), role: req.authRole || null, clientBound: isActiveClientBinding(readClientBinding()) }));
 
 const requestBuckets = new Map();
 const authAttempts = new Map();

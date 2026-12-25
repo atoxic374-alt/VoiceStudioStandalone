@@ -200,9 +200,12 @@ function buildHeadersForProfile(profile, extraHeaders = {}) {
 
 class AccountSessionContextStore {
   constructor(options = {}) {
+    const baseProfilePath =
+      options.filePath ||
+      (options.dataDir ? path.join(options.dataDir, 'discord-client-profiles.json') : DEFAULT_PROFILE_STORE_PATH);
     this.filePath =
       options.contextFilePath ||
-      path.join(path.dirname(options.filePath || DEFAULT_PROFILE_STORE_PATH), 'account-session-contexts.json');
+      path.join(path.dirname(baseProfilePath), 'account-session-contexts.json');
     this.contexts = {};
     this._load();
   }
@@ -248,19 +251,26 @@ class AccountSessionContextStore {
   }
 
   migrate(oldAccountKey, newAccountKey) {
-    const fromKey = this._normalizeKey(oldAccountKey);
-    const toKey = this._normalizeKey(newAccountKey);
+    const fromKey = normalizeAccountKey(oldAccountKey);
+    const toKey = normalizeAccountKey(newAccountKey);
     if (!fromKey || !toKey || fromKey === toKey) return null;
 
     const oldCtx = this.contexts[fromKey];
     if (!oldCtx) return null;
 
     const existingNewCtx = this.contexts[toKey] || {};
+    const rawNewLabel = String(newAccountKey || '').trim();
+    const isHashedLabel = /^[a-f0-9]{16}$/i.test(rawNewLabel);
+    const accountLabel = (
+      !isHashedLabel && rawNewLabel
+        ? rawNewLabel
+        : (existingNewCtx.accountLabel || oldCtx.accountLabel || toKey)
+    ).slice(0, 64);
     const mergedCtx = {
       ...existingNewCtx,
       ...oldCtx,
       keyHash: toKey,
-      accountLabel: String(newAccountKey || existingNewCtx.accountLabel || oldCtx.accountLabel || toKey).slice(0, 64),
+      accountLabel,
       cookies: {
         __dcfduid: oldCtx.cookies?.__dcfduid || existingNewCtx.cookies?.__dcfduid || null,
         __sdcfduid: oldCtx.cookies?.__sdcfduid || existingNewCtx.cookies?.__sdcfduid || null,
@@ -411,7 +421,10 @@ class AccountSessionContextStore {
 
 class ClientProfileStore {
   constructor(options = {}) {
-    this.filePath = options.filePath || DEFAULT_PROFILE_STORE_PATH;
+    this.filePath =
+      options.filePath ||
+      (options.dataDir ? path.join(options.dataDir, 'discord-client-profiles.json') : DEFAULT_PROFILE_STORE_PATH);
+    this.contextFilePath = options.contextFilePath || null;
     this.catalog =
       Array.isArray(options.catalog) && options.catalog.length > 0
         ? options.catalog
@@ -469,7 +482,7 @@ class ClientProfileStore {
 
   getOrCreateProfile(accountKey, hints = {}) {
     const key = String(accountKey || '').trim() || 'default-account';
-    const keyHash = hashKey(key).slice(0, 16);
+    const keyHash = normalizeAccountKey(key);
 
     if (!this.profiles[keyHash]) {
       const picked = this._pickCatalogEntry(key);
@@ -514,7 +527,10 @@ class ClientProfileStore {
 
   _ensureContextStore() {
     if (!this._contextStore) {
-      this._contextStore = new AccountSessionContextStore({ filePath: this.filePath });
+      this._contextStore = new AccountSessionContextStore({
+        filePath: this.filePath,
+        ...(this.contextFilePath ? { contextFilePath: this.contextFilePath } : {}),
+      });
     }
     return this._contextStore;
   }
@@ -600,10 +616,12 @@ class ClientProfileStore {
     let changed = false;
     if (this.profiles && Object.prototype.hasOwnProperty.call(this.profiles, fromKey)) {
       if (!Object.prototype.hasOwnProperty.call(this.profiles, toKey)) {
+        const nextLabel = String(newAccountKey || '').trim();
+        const isHashedLabel = /^[a-f0-9]{16}$/i.test(nextLabel);
         this.profiles[toKey] = {
           ...this.profiles[fromKey],
           keyHash: toKey,
-          accountKey: String(newAccountKey || '').trim(),
+          accountKey: !isHashedLabel && nextLabel ? nextLabel : (this.profiles[fromKey].accountKey || toKey),
           updatedAt: new Date().toISOString(),
         };
       }
@@ -613,8 +631,9 @@ class ClientProfileStore {
 
     const ctxStore = this._ensureContextStore();
     if (ctxStore && typeof ctxStore.migrate === 'function') {
-      ctxStore.migrate(fromKey, toKey);
-      changed = true;
+      if (ctxStore.migrate(oldAccountKey, newAccountKey)) {
+        changed = true;
+      }
     }
 
     if (changed) {
@@ -713,7 +732,12 @@ function isNonRetryableAuthError(err) {
 class HumanBehaviorSimulator {
   constructor(options = {}) {
     this.profileStore = options.profileStore || new ClientProfileStore(options);
-    this.loginQueue = options.loginQueue || new StaggeredLoginQueue(options.loginQueueOptions || {});
+    const suppliedQueue = options.loginQueue;
+    const isQueueInstance = suppliedQueue && typeof suppliedQueue.enqueue === 'function';
+    const queueOptions =
+      options.loginQueueOptions ||
+      (suppliedQueue && typeof suppliedQueue === 'object' && !isQueueInstance ? suppliedQueue : {});
+    this.loginQueue = isQueueInstance ? suppliedQueue : new StaggeredLoginQueue(queueOptions);
     this.accountStates = new Map();
   }
 
@@ -952,8 +976,13 @@ class HumanBehaviorSimulator {
 
 function createHumanBehaviorSuite(options = {}) {
   const profileStore = new ClientProfileStore(options);
-  const loginQueue = new StaggeredLoginQueue(options.loginQueueOptions || {});
-  const simulator = new HumanBehaviorSimulator({ profileStore, loginQueue, ...options });
+  const suppliedQueue = options.loginQueue;
+  const isQueueInstance = suppliedQueue && typeof suppliedQueue.enqueue === 'function';
+  const loginQueueOptions =
+    options.loginQueueOptions ||
+    (suppliedQueue && typeof suppliedQueue === 'object' && !isQueueInstance ? suppliedQueue : {});
+  const loginQueue = isQueueInstance ? suppliedQueue : new StaggeredLoginQueue(loginQueueOptions);
+  const simulator = new HumanBehaviorSimulator({ ...options, profileStore, loginQueue });
 
   return {
     profileStore,

@@ -3005,3 +3005,145 @@ test('profile rotation retries when its accounts are offline instead of stopping
   assert.equal(result.ok, false);
   assert.ok(result.waitMs > 50_000 && result.waitMs <= 60_000, `unexpected retry delay ${result.waitMs}`);
 });
+
+test('humanBehaviorSuite honors dataDir, contextFilePath, queue options, and migration labels', (t) => {
+  const { createHumanBehaviorSuite, HumanBehaviorSimulator, StaggeredLoginQueue } = require('../humanBehaviorModule');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-suite-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const suite = createHumanBehaviorSuite({
+    dataDir: tmpDir,
+    loginQueueOptions: { minGapMs: 1400, maxGapMs: 3800, maxConcurrent: 3 },
+  });
+  assert.equal(suite.profileStore.filePath, path.join(tmpDir, 'discord-client-profiles.json'));
+  assert.equal(suite.contextStore.filePath, path.join(tmpDir, 'account-session-contexts.json'));
+  assert.equal(suite.loginQueue.minGapMs, 1400);
+  assert.equal(suite.loginQueue.maxGapMs, 3800);
+  assert.equal(suite.loginQueue.maxConcurrent, 3);
+  assert.equal(suite.simulator.loginQueue, suite.loginQueue);
+
+  const customDir = path.join(tmpDir, 'custom');
+  const legacySuite = createHumanBehaviorSuite({
+    filePath: path.join(customDir, 'profiles.json'),
+    contextFilePath: path.join(customDir, 'contexts.json'),
+    loginQueue: { minGapMs: 1200, maxGapMs: 2400 },
+  });
+  assert.equal(legacySuite.contextStore.filePath, path.join(customDir, 'contexts.json'));
+  assert.equal(typeof legacySuite.loginQueue.enqueue, 'function');
+  assert.equal(legacySuite.loginQueue.minGapMs, 1200);
+  assert.equal(legacySuite.loginQueue.maxGapMs, 2400);
+  assert.equal(legacySuite.simulator.loginQueue, legacySuite.loginQueue);
+
+  const existingQueue = new StaggeredLoginQueue({ minGapMs: 1500, maxGapMs: 2500 });
+  const sim = new HumanBehaviorSimulator({ dataDir: tmpDir, loginQueue: existingQueue });
+  assert.equal(sim.loginQueue, existingQueue);
+  const simPlain = new HumanBehaviorSimulator({ dataDir: tmpDir, loginQueue: { minGapMs: 1100, maxGapMs: 2100 } });
+  assert.equal(typeof simPlain.loginQueue.enqueue, 'function');
+  assert.equal(simPlain.loginQueue.minGapMs, 1100);
+
+  // Empty migration returns false and never touches default-account.
+  suite.contextStore.getOrCreateContext('', null, { sessionId: 'default-sess' });
+  assert.equal(suite.profileStore.migrateAccountName('missing-a', 'missing-b'), false);
+  assert.equal(suite.contextStore.migrate('', 'alice'), null);
+  assert.equal(suite.contextStore.contexts['default-account'].sessionId, 'default-sess');
+
+  // Pre-login hashed key matches between stores without double hashing and migrates with readable labels.
+  const tempHash = '0123456789abcdef';
+  suite.profileStore.getOrCreateProfile(tempHash);
+  suite.contextStore.getOrCreateContext(tempHash, null, { sessionId: 'sess-1' });
+  assert.ok(suite.profileStore.profiles[tempHash]);
+  assert.ok(suite.contextStore.contexts[tempHash]);
+  assert.equal(suite.profileStore.migrateAccountName(tempHash, 'alice'), true);
+  const aliceKey = require('../humanBehaviorModule').normalizeAccountKey('alice');
+  assert.equal(suite.profileStore.profiles[tempHash], undefined);
+  assert.equal(suite.profileStore.profiles[aliceKey].accountKey, 'alice');
+  assert.equal(suite.contextStore.contexts[tempHash], undefined);
+  assert.equal(suite.contextStore.contexts[aliceKey].accountLabel, 'alice');
+  assert.equal(suite.contextStore.contexts[aliceKey].sessionId, 'sess-1');
+
+  // Migrating to a hash string must keep the previous readable label.
+  const nextHash = 'fedcba9876543210';
+  assert.equal(suite.profileStore.migrateAccountName('alice', nextHash), true);
+  assert.equal(suite.profileStore.profiles[nextHash].accountKey, 'alice');
+  assert.equal(suite.contextStore.contexts[nextHash].accountLabel, 'alice');
+
+  assert.ok(fs.existsSync(path.join(tmpDir, 'discord-client-profiles.json')));
+  assert.ok(fs.existsSync(path.join(tmpDir, 'account-session-contexts.json')));
+});
+
+test('server client device binding validates records, enforces bound device, and respects password rotation', async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'client-bind-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const bindPath = path.join(dataDir, 'client-binding.json');
+  fs.writeFileSync(bindPath, JSON.stringify({ passwordFingerprint: '', deviceHash: null }));
+
+  const script = `
+    const fs = require('fs');
+    const path = require('path');
+    const { app } = require('./server');
+    const bindFile = path.join(process.env.DATA_DIR, 'client-binding.json');
+    const run = async () => {
+      const server = app.listen(0, '127.0.0.1');
+      await new Promise((resolve) => server.once('listening', resolve));
+      const base = 'http://127.0.0.1:' + server.address().port;
+      const cookieHeader = (res) => (res.headers.getSetCookie ? res.headers.getSetCookie() : []);
+      const status = async (cookie = '') => (await fetch(base + '/api/auth/status', { headers: cookie ? { Cookie: cookie } : {} })).json();
+      const login = async (password, cookie = '', extraHeaders = {}) => fetch(base + '/api/auth', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}), ...extraHeaders },
+        body: JSON.stringify({ password }),
+      });
+
+      const out = {};
+      out.initialStatus = await status();
+      const first = await login('client-pass-1', '', { 'X-Forwarded-Proto': 'https, http' });
+      out.firstStatus = first.status;
+      out.firstCookies = cookieHeader(first);
+      const deviceCookie = out.firstCookies.find((c) => c.startsWith('voice_studio_client_device=')).split(';')[0];
+      const authCookie = out.firstCookies.find((c) => c.startsWith('voice_studio_auth=')).split(';')[0];
+      out.afterBindStatus = await status(authCookie + '; ' + deviceCookie);
+      out.bindMode = fs.statSync(bindFile).mode & 0o777;
+      out.otherDeviceStatus = (await login('client-pass-1')).status;
+      out.wrongCookieStatus = (await login('client-pass-1', 'voice_studio_client_device=wrong')).status;
+      out.sameDeviceStatus = (await login('client-pass-1', deviceCookie)).status;
+
+      process.env.CLIENT_PASSWORD = 'client-pass-2';
+      out.afterRotateStatus = await status(authCookie + '; ' + deviceCookie);
+      out.rebindAfterRotateStatus = (await login('client-pass-2')).status;
+      out.finalStatus = await status();
+
+      fs.writeFileSync(path.join(process.env.DATA_DIR, 'out.json'), JSON.stringify(out));
+      server.close();
+      process.exit(0);
+    };
+    run().catch((err) => { console.error(err); process.exit(1); });
+  `;
+
+  await require('node:util').promisify(require('node:child_process').execFile)(process.execPath, ['-e', script], {
+    cwd: path.join(__dirname, '..'),
+    env: {
+      ...process.env,
+      DATA_DIR: dataDir,
+      NODE_ENV: 'production',
+      APP_PASSWORD: 'owner-pass-test',
+      CLIENT_PASSWORD: 'client-pass-1',
+    },
+    timeout: 20_000,
+  });
+
+  const out = JSON.parse(fs.readFileSync(path.join(dataDir, 'out.json'), 'utf8'));
+  assert.equal(out.initialStatus.clientBound, false, 'corrupt binding record must not report clientBound');
+  assert.equal(out.firstStatus, 200);
+  assert.ok(out.firstCookies.every((c) => /HttpOnly/i.test(c) && /SameSite=Strict/i.test(c) && /;\s*Secure/i.test(c)));
+  assert.equal(out.afterBindStatus.authenticated, true);
+  assert.equal(out.afterBindStatus.role, 'client');
+  assert.equal(out.afterBindStatus.clientBound, true);
+  assert.equal(out.bindMode, 0o600);
+  assert.equal(out.otherDeviceStatus, 403);
+  assert.equal(out.wrongCookieStatus, 403);
+  assert.equal(out.sameDeviceStatus, 200);
+  assert.equal(out.afterRotateStatus.authenticated, false);
+  assert.equal(out.afterRotateStatus.clientBound, false, 'rotated CLIENT_PASSWORD must clear clientBound');
+  assert.equal(out.rebindAfterRotateStatus, 200);
+  assert.equal(out.finalStatus.clientBound, true);
+});
