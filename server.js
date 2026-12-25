@@ -688,6 +688,7 @@ function fail(res, error, status = 200, payload = {}) {
   return res.status(status).json({ success: false, error: message, ...payload });
 }
 function discordErrorDetails(error, fallback = 'Discord request failed') {
+  if (Number(error?.code) === 10006) return 'رابط الدعوة غير صالح أو منتهي الصلاحية. انسخ رابط دعوة جديدًا من السيرفر ثم أعد المحاولة. (Unknown Invite — 10006)';
   const code = error?.code == null ? '' : `Discord code ${String(error.code).slice(0, 40)}`;
   const status = Number(error?.status || error?.statusCode || error?.httpStatus);
   const statusText = Number.isInteger(status) && status >= 400 && status <= 599 ? `HTTP ${status}` : '';
@@ -7715,7 +7716,7 @@ app.post('/api/profile/tags/apply', async (req, res) => {
     });
     try {
       const response = await discordUserRest(name, '/users/@me/clan', {
-        method: 'PATCH',
+        method: 'PUT',
         body: {
           identity_guild_id: enabled ? guildId : null,
           identity_enabled: Boolean(enabled && guildId),

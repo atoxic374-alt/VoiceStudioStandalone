@@ -2815,3 +2815,44 @@ test('a stalled processing reaction cannot block Discord command execution or th
     if (previousChannel === undefined) delete process.env.DISCORD_COMMAND_CHANNEL_ID; else process.env.DISCORD_COMMAND_CHANNEL_ID = previousChannel;
   }
 });
+
+test('applies and clears the server tag with PUT and reports expired invites clearly', async (t) => {
+  const { clients } = require('../server');
+  const account = `tag-test-${Date.now()}`;
+  const realFetch = global.fetch;
+  const calls = [];
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  t.after(async () => {
+    global.fetch = realFetch;
+    clients.delete(account);
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  clients.set(account, {
+    token: 'test-token',
+    client: { fetchInvite: async () => { throw Object.assign(new Error('Unknown Invite'), { code: 10006, httpStatus: 404 }); } },
+  });
+  global.fetch = async (url, options) => {
+    if (!String(url).startsWith('https://discord.com/')) return realFetch(url, options);
+    calls.push({ url: String(url), method: options.method, body: JSON.parse(options.body) });
+    return new Response('{}', { status: options.method === 'PUT' ? 200 : 405 });
+  };
+  const post = (route, body) => realFetch(`${base}${route}`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-voice-studio': '1' }, body: JSON.stringify(body),
+  });
+
+  const applied = await (await post('/api/profile/tags/apply', { accounts: [account], guildId: '123' })).json();
+  const cleared = await (await post('/api/profile/tags/apply', { accounts: [account], enabled: false })).json();
+  assert.equal(applied.summary?.ok, 1, JSON.stringify(applied));
+  assert.equal(cleared.summary.ok, 1);
+  assert.deepEqual(calls, [
+    { url: 'https://discord.com/api/v9/users/@me/clan', method: 'PUT', body: { identity_guild_id: '123', identity_enabled: true } },
+    { url: 'https://discord.com/api/v9/users/@me/clan', method: 'PUT', body: { identity_guild_id: null, identity_enabled: false } },
+  ]);
+
+  const invite = await post('/api/ts/check-membership', { accounts: [account], inviteUrl: 'discord.gg/expired-test' });
+  assert.equal(invite.status, 404);
+  assert.match((await invite.json()).error, /منتهي الصلاحية.*10006/);
+});
