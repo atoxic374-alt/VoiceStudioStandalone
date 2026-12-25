@@ -582,6 +582,7 @@ app.use(helmet({
   crossOriginEmbedderPolicy: false,
   contentSecurityPolicy: { directives: { defaultSrc: ["'self'"], scriptSrc: ["'self'"], styleSrc: ["'self'", "'unsafe-inline'"], imgSrc: ["'self'", 'data:', 'https:'], connectSrc: ["'self'"], fontSrc: ["'self'", 'https:', 'data:'], objectSrc: ["'none'"], baseUri: ["'self'"], frameAncestors: ["'none'"] } },
 }));
+app.use('/api/profile/media/upload', express.json({ limit: '25mb' }));
 app.use(express.json({ limit: '1mb' }));
 app.use(express.static(path.join(__dirname, 'public'), { extensions: ['html'] }));
 
@@ -5895,14 +5896,31 @@ async function verifyServerMembership(client, guildId, timeoutMs = 8000) {
 
 async function joinServerForAccount(account, inviteCode, options = {}) {
   const startedAt = Date.now();
+  const emitJoinProcess = (step, status, message, extra = {}) => {
+    try {
+      emitLive('join.process', {
+        account: String(account),
+        inviteCode: String(inviteCode || ''),
+        step,
+        status,
+        message: String(message || ''),
+        updatedAt: Date.now(),
+        ...extra,
+      });
+    } catch {}
+  };
   const client = getClient(account);
-  if (!client) return { ok: false, name: account, status: 404, error: `Discord account is not connected: ${account}` };
+  if (!client) {
+    emitJoinProcess('failed', 'failed', `Discord account is not connected: ${account}`, { error: `Discord account is not connected: ${account}` });
+    return { ok: false, name: account, status: 404, error: `Discord account is not connected: ${account}` };
+  }
 
   const opKey = account.toLocaleLowerCase();
   if (pendingServerJoins.has(opKey)) {
     return { ok: false, name: account, status: 409, error: 'A server join request is already running for this account' };
   }
   pendingServerJoins.add(opKey);
+  emitJoinProcess('start', 'running', 'جاري تجهيز الطلب وفحص الدعوة...');
 
   try {
     const incomingContext = options.context || options.sessionContext || null;
@@ -5917,10 +5935,19 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
     }
     const invite = options.invite || await resolveInviteCached(client, inviteCode);
     const guildId = String(invite?.guild?.id || '').trim();
+    const inviteGuildName = String(invite?.guild?.name || 'Discord server');
     if (!guildId) throw new Error('This invite does not point to a Discord server');
 
     const existingGuild = client.guilds?.cache?.get?.(guildId);
     if (existingGuild) {
+      const gName = String(existingGuild.name || inviteGuildName);
+      emitJoinProcess('already_member', 'done', 'الحساب موجود مسبقاً في السيرفر', {
+        guild: { id: guildId, name: gName },
+        alreadyJoined: true,
+        verified: true,
+        captchaRequired: false,
+        captchaSolved: false,
+      });
       return {
         ok: true,
         name: account,
@@ -5931,7 +5958,7 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
         attempts: 0,
         durationMs: Date.now() - startedAt,
         inviteCode,
-        guild: { id: guildId, name: String(existingGuild.name || invite.guild?.name || 'Discord server') },
+        guild: { id: guildId, name: gName },
         message: 'Account is already a member of this server',
       };
     }
@@ -5941,12 +5968,19 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
 
     let lastError = null;
     let captchaSolved = false;
+    let captchaRequired = false;
     let captchaKey = null;
     let captchaRqtoken = null;
     let captchaSessionId = null;
 
     for (let attempt = 1; attempt <= TS_JOIN_MAX_ATTEMPTS; attempt += 1) {
       try {
+        emitJoinProcess('joining', 'running', attempt === 1 ? `جاري الدخول إلى ${inviteGuildName}...` : `إعادة محاولة الدخول (${attempt}/${TS_JOIN_MAX_ATTEMPTS})...`, {
+          guild: { id: guildId, name: inviteGuildName },
+          attempt,
+          captchaRequired,
+          captchaSolved,
+        });
         const headers = {};
         if (captchaKey) headers['X-Captcha-Key'] = captchaKey;
         if (captchaRqtoken) headers['X-Captcha-Rqtoken'] = captchaRqtoken;
@@ -5966,6 +6000,13 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
           });
         }
 
+        emitJoinProcess('verifying', 'running', 'جاري تأكيد العضوية الفعلية في السيرفر...', {
+          guild: { id: guildId, name: inviteGuildName },
+          attempt,
+          captchaRequired,
+          captchaSolved,
+        });
+
         const check = await verifyServerMembership(client, guildId, 7000);
         const cachedGuild = check.guild || client.guilds?.cache?.get?.(guildId);
         const returnedGuild = String(joinedGuild?.id || '') === guildId ? joinedGuild : null;
@@ -5974,17 +6015,27 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
         }
 
         const guild = cachedGuild || returnedGuild || invite.guild;
+        const verified = Boolean(check.verified || client.guilds?.cache?.has?.(guildId));
+        const finalGuildName = String(guild?.name || inviteGuildName);
+        emitJoinProcess(verified ? 'joined' : 'pending', verified ? 'done' : 'pending', verified ? `تم الدخول الفعلي إلى ${finalGuildName} وتأكيد العضوية` : 'تم قبول الدعوة — بانتظار تأكيد العضوية', {
+          guild: { id: guildId, name: finalGuildName },
+          attempt,
+          verified,
+          alreadyJoined: false,
+          captchaRequired,
+          captchaSolved,
+        });
         return {
           ok: true,
           name: account,
           joined: true,
-          verified: Boolean(check.verified || client.guilds?.cache?.has?.(guildId)),
+          verified,
           alreadyJoined: false,
           captchaSolved,
           attempts: attempt,
           durationMs: Date.now() - startedAt,
           inviteCode,
-          guild: { id: guildId, name: String(guild?.name || invite.guild?.name || 'Discord server') },
+          guild: { id: guildId, name: finalGuildName },
           message: check.verified
             ? 'Account joined the server and membership was confirmed'
             : 'Invite accepted, membership confirmation pending',
@@ -5993,27 +6044,65 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
         lastError = error;
         const captcha = extractCaptchaPayload(error);
         if (captcha && attempt < TS_JOIN_MAX_ATTEMPTS) {
+          captchaRequired = true;
+          emitJoinProcess('captcha_detected', 'running', 'تم اكتشاف كابتشا — جاري الحل التلقائي...', {
+            guild: { id: guildId, name: inviteGuildName },
+            attempt,
+            captchaRequired: true,
+            captchaSolved: false,
+          });
           try {
+            emitJoinProcess('captcha_solving', 'running', `جاري حل الكابتشا (${captcha.service || 'hcaptcha'})...`, {
+              guild: { id: guildId, name: inviteGuildName },
+              attempt,
+              captchaRequired: true,
+              captchaSolved: false,
+            });
             captchaKey = await solveDiscordCaptcha(captcha, account, client);
             captchaRqtoken = captcha.rqtoken || null;
             captchaSessionId = captcha.sessionId || null;
             captchaSolved = true;
+            emitJoinProcess('captcha_solved', 'running', 'تم حل الكابتشا بنجاح — جاري إكمال الدخول...', {
+              guild: { id: guildId, name: inviteGuildName },
+              attempt,
+              captchaRequired: true,
+              captchaSolved: true,
+            });
             await applyHumanStepPause(account, 'captchaStep', 1200);
             continue;
           } catch (solveError) {
             lastError = solveError;
+            emitJoinProcess('captcha_failed', 'failed', `فشل حل الكابتشا: ${redact(solveError?.message || String(solveError))}`, {
+              guild: { id: guildId, name: inviteGuildName },
+              attempt,
+              captchaRequired: true,
+              captchaSolved: false,
+              error: discordErrorDetails(solveError, 'CAPTCHA solving failed'),
+            });
             break;
           }
         }
 
         if (isRateLimitFailure(error) && attempt < TS_JOIN_MAX_ATTEMPTS) {
           const waitMs = Math.max(1500, discordRetryAfterMs(error) || 4000);
+          emitJoinProcess('joining', 'running', `تأخير مؤقت (Rate Limit) — انتظار ${Math.ceil(waitMs / 1000)} ث...`, {
+            guild: { id: guildId, name: inviteGuildName },
+            attempt,
+            captchaRequired,
+            captchaSolved,
+          });
           await new Promise((r) => setTimeout(r, waitMs));
           continue;
         }
 
         if (retryableError(error) && attempt < TS_JOIN_MAX_ATTEMPTS) {
           const delay = retryDelayWithJitter(attempt - 1, 1000, 12_000);
+          emitJoinProcess('joining', 'running', `إعادة المحاولة بعد خطأ مؤقت...`, {
+            guild: { id: guildId, name: inviteGuildName },
+            attempt,
+            captchaRequired,
+            captchaSolved,
+          });
           await new Promise((r) => setTimeout(r, delay));
           continue;
         }
@@ -6023,6 +6112,13 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
     }
 
     const httpStatus = Number(lastError?.status || lastError?.statusCode || lastError?.httpStatus);
+    const errText = discordErrorDetails(lastError, 'Discord invite join failed');
+    emitJoinProcess('failed', 'failed', errText, {
+      guild: { id: guildId, name: inviteGuildName },
+      captchaRequired,
+      captchaSolved,
+      error: errText,
+    });
     return {
       ok: false,
       name: account,
@@ -6031,7 +6127,21 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
       captchaSolved,
       status: Number.isInteger(httpStatus) && httpStatus >= 400 && httpStatus <= 599 ? httpStatus : 400,
       durationMs: Date.now() - startedAt,
-      error: discordErrorDetails(lastError, 'Discord invite join failed'),
+      error: errText,
+    };
+  } catch (outerError) {
+    const errText = discordErrorDetails(outerError, 'Discord invite join failed');
+    emitJoinProcess('failed', 'failed', errText, { error: errText });
+    const httpStatus = Number(outerError?.status || outerError?.statusCode || outerError?.httpStatus);
+    return {
+      ok: false,
+      name: account,
+      joined: false,
+      verified: false,
+      captchaSolved: false,
+      status: Number.isInteger(httpStatus) && httpStatus >= 400 && httpStatus <= 599 ? httpStatus : 400,
+      durationMs: Date.now() - startedAt,
+      error: errText,
     };
   } finally {
     pendingServerJoins.delete(opKey);
@@ -6979,8 +7089,863 @@ async function restoreStartupState() {
     await restoreSavedAccounts();
     await restoreAutomationTasks(savedTasks);
     await restoreTimedRoomOverride(savedTasks.timedRoomOverride);
+    restoreProfileRotation();
   });
 }
+
+// ============================================================================
+// Profile Section: Shared Guild Tags, Local Avatars/Banners, Nitro Check & Rotation
+// ============================================================================
+const PROFILE_ASSETS_DIR = path.join(DATA_DIR, 'profile-assets');
+const PROFILE_AVATARS_DIR = path.join(PROFILE_ASSETS_DIR, 'avatars');
+const PROFILE_BANNERS_DIR = path.join(PROFILE_ASSETS_DIR, 'banners');
+const PROFILE_INDEX_FILE = path.join(PROFILE_ASSETS_DIR, 'index.json');
+const PROFILE_ROTATION_FILE = path.join(PROFILE_ASSETS_DIR, 'rotation-state.json');
+const PROFILE_ALLOWED_MIMES = new Map([
+  ['image/png', '.png'],
+  ['image/jpeg', '.jpg'],
+  ['image/jpg', '.jpg'],
+  ['image/gif', '.gif'],
+  ['image/webp', '.webp'],
+]);
+const PROFILE_MAX_ASSETS_PER_KIND = Math.max(100, Number(process.env.PROFILE_MAX_ASSETS || 2000));
+const PROFILE_NITRO_CACHE_TTL_MS = 10 * 60 * 1000;
+const PROFILE_GUILD_TAG_CACHE_TTL_MS = 5 * 60 * 1000;
+
+fs.mkdirSync(PROFILE_AVATARS_DIR, { recursive: true });
+fs.mkdirSync(PROFILE_BANNERS_DIR, { recursive: true });
+
+const profileNitroCache = new Map();
+const profileGuildTagCache = new Map();
+let profileRotationTimer = null;
+let profileRotationRunning = false;
+
+function normalizeProfileKind(kind) {
+  const k = String(kind || '').trim().toLowerCase();
+  if (k === 'avatar' || k === 'avatars') return 'avatars';
+  if (k === 'banner' || k === 'banners') return 'banners';
+  return null;
+}
+
+function profileDirForKind(kind) {
+  return kind === 'banners' ? PROFILE_BANNERS_DIR : PROFILE_AVATARS_DIR;
+}
+
+function loadProfileIndex() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(PROFILE_INDEX_FILE, 'utf8'));
+    return {
+      avatars: Array.isArray(parsed?.avatars) ? parsed.avatars : [],
+      banners: Array.isArray(parsed?.banners) ? parsed.banners : [],
+    };
+  } catch {
+    return { avatars: [], banners: [] };
+  }
+}
+
+function saveProfileIndex(index) {
+  const temp = `${PROFILE_INDEX_FILE}.tmp`;
+  fs.writeFileSync(temp, JSON.stringify({
+    version: 1,
+    avatars: Array.isArray(index?.avatars) ? index.avatars : [],
+    banners: Array.isArray(index?.banners) ? index.banners : [],
+    updatedAt: Date.now(),
+  }, null, 2), { mode: 0o600 });
+  fs.renameSync(temp, PROFILE_INDEX_FILE);
+}
+
+function defaultProfileRotationState() {
+  return {
+    active: false,
+    accounts: [],
+    intervalMs: 24 * 60 * 60 * 1000,
+    orderMode: 'sequential', // 'sequential' | 'random'
+    applyAvatar: true,
+    applyBanner: true,
+    nextAt: null,
+    lastRunAt: null,
+    cycleCount: { avatars: 0, banners: 0 },
+    queues: { avatars: [], banners: [] },
+    lastUsedId: { avatars: null, banners: null },
+    firstBatchDone: false,
+    lastResults: [],
+    history: [],
+  };
+}
+
+function loadProfileRotationState() {
+  const base = defaultProfileRotationState();
+  try {
+    const saved = JSON.parse(fs.readFileSync(PROFILE_ROTATION_FILE, 'utf8'));
+    if (!saved || typeof saved !== 'object') return base;
+    return {
+      ...base,
+      ...saved,
+      accounts: Array.isArray(saved.accounts) ? saved.accounts.filter(Boolean).map(String) : [],
+      intervalMs: Math.max(60_000, Number(saved.intervalMs) || base.intervalMs),
+      orderMode: saved.orderMode === 'random' ? 'random' : 'sequential',
+      applyAvatar: saved.applyAvatar !== false,
+      applyBanner: saved.applyBanner !== false,
+      cycleCount: {
+        avatars: Math.max(0, Number(saved.cycleCount?.avatars) || 0),
+        banners: Math.max(0, Number(saved.cycleCount?.banners) || 0),
+      },
+      queues: {
+        avatars: Array.isArray(saved.queues?.avatars) ? saved.queues.avatars.map(String) : [],
+        banners: Array.isArray(saved.queues?.banners) ? saved.queues.banners.map(String) : [],
+      },
+      lastUsedId: {
+        avatars: saved.lastUsedId?.avatars || null,
+        banners: saved.lastUsedId?.banners || null,
+      },
+      lastResults: Array.isArray(saved.lastResults) ? saved.lastResults.slice(0, 100) : [],
+      history: Array.isArray(saved.history) ? saved.history.slice(0, 60) : [],
+    };
+  } catch {
+    return base;
+  }
+}
+
+let profileRotationState = loadProfileRotationState();
+
+function saveProfileRotationState() {
+  try {
+    const temp = `${PROFILE_ROTATION_FILE}.tmp`;
+    fs.writeFileSync(temp, JSON.stringify({
+      ...profileRotationState,
+      history: (profileRotationState.history || []).slice(0, 60),
+      lastResults: (profileRotationState.lastResults || []).slice(0, 100),
+      savedAt: Date.now(),
+    }, null, 2), { mode: 0o600 });
+    fs.renameSync(temp, PROFILE_ROTATION_FILE);
+  } catch (error) {
+    console.warn('[profile] unable to persist rotation state:', error?.message || error);
+  }
+}
+
+function getProfileSnapshot() {
+  const index = loadProfileIndex();
+  const avatarIdSet = new Set(index.avatars.map((a) => String(a.id)));
+  const bannerIdSet = new Set(index.banners.map((b) => String(b.id)));
+  const remainingAvatars = (profileRotationState.queues.avatars || []).filter((id) => avatarIdSet.has(String(id))).length;
+  const remainingBanners = (profileRotationState.queues.banners || []).filter((id) => bannerIdSet.has(String(id))).length;
+  return {
+    rotation: {
+      active: Boolean(profileRotationState.active),
+      running: Boolean(profileRotationRunning),
+      accounts: profileRotationState.accounts,
+      intervalMs: profileRotationState.intervalMs,
+      orderMode: profileRotationState.orderMode,
+      applyAvatar: Boolean(profileRotationState.applyAvatar),
+      applyBanner: Boolean(profileRotationState.applyBanner),
+      nextAt: profileRotationState.nextAt,
+      lastRunAt: profileRotationState.lastRunAt,
+      cycleCount: profileRotationState.cycleCount,
+      firstBatchDone: Boolean(profileRotationState.firstBatchDone),
+      remaining: {
+        avatars: remainingAvatars || index.avatars.length,
+        banners: remainingBanners || index.banners.length,
+      },
+      lastResults: profileRotationState.lastResults || [],
+      history: (profileRotationState.history || []).slice(0, 20),
+    },
+    counts: {
+      avatars: index.avatars.length,
+      banners: index.banners.length,
+    },
+  };
+}
+
+function emitProfileRotation() {
+  try {
+    emitLive('profile.rotation.updated', getProfileSnapshot());
+  } catch {}
+}
+
+function shuffleIds(ids) {
+  const copy = [...ids];
+  for (let i = copy.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+function drawNextProfileAsset(kind, excludeIds = new Set()) {
+  const index = loadProfileIndex();
+  const pool = index[kind] || [];
+  if (!pool.length) return null;
+  const byId = new Map(pool.map((item) => [String(item.id), item]));
+
+  let queue = (profileRotationState.queues[kind] || []).filter((id) => byId.has(String(id)));
+  const refillQueue = () => {
+    const allIds = pool.map((item) => String(item.id));
+    let fresh = profileRotationState.orderMode === 'random' ? shuffleIds(allIds) : allIds;
+    const lastId = profileRotationState.lastUsedId[kind];
+    if (fresh.length > 1 && lastId && fresh[0] === String(lastId)) {
+      const swapIdx = fresh.findIndex((id, idx) => idx > 0 && !excludeIds.has(id));
+      const targetIdx = swapIdx > 0 ? swapIdx : 1;
+      [fresh[0], fresh[targetIdx]] = [fresh[targetIdx], fresh[0]];
+    }
+    profileRotationState.cycleCount[kind] = (Number(profileRotationState.cycleCount[kind]) || 0) + 1;
+    return fresh;
+  };
+
+  if (!queue.length) {
+    queue = refillQueue();
+  }
+
+  let pickIdx = queue.findIndex((id) => !excludeIds.has(String(id)));
+  if (pickIdx === -1) {
+    if (pool.length <= excludeIds.size) {
+      // More accounts than images in pool: refill to satisfy remaining accounts cleanly
+      queue = refillQueue();
+      pickIdx = 0;
+    } else {
+      // Pull from a freshly refilled bag while still skipping ids already used in this batch
+      const fresh = refillQueue();
+      const merged = [...queue, ...fresh.filter((id) => !queue.includes(id))];
+      queue = merged;
+      pickIdx = queue.findIndex((id) => !excludeIds.has(String(id)));
+      if (pickIdx === -1) pickIdx = 0;
+    }
+  }
+
+  const [pickedId] = queue.splice(pickIdx, 1);
+  profileRotationState.queues[kind] = queue;
+  profileRotationState.lastUsedId[kind] = pickedId;
+  return byId.get(String(pickedId)) || null;
+}
+
+function getAccountTokenEntry(accountName) {
+  const key = findCaseInsensitiveKey(clients, accountName);
+  return key ? { name: key, entry: clients.get(key) } : null;
+}
+
+async function discordUserRest(accountName, endpoint, options = {}) {
+  const found = getAccountTokenEntry(accountName);
+  if (!found || !found.entry?.token) {
+    throw new Error(`Account is not connected: ${accountName}`);
+  }
+  const method = String(options.method || 'GET').toUpperCase();
+  const headers = {
+    Authorization: found.entry.token,
+    ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+    ...(options.headers || {}),
+  };
+  const timeoutMs = Math.max(5000, Number(options.timeoutMs || 15_000));
+  const response = await fetch(`https://discord.com/api/v9${endpoint}`, {
+    method,
+    headers,
+    ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (response.status === 204) return null;
+  const text = await response.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = { message: text }; }
+  if (!response.ok) {
+    const err = new Error(data?.message || `Discord HTTP ${response.status}`);
+    err.status = response.status;
+    err.code = data?.code;
+    err.rawError = data;
+    throw err;
+  }
+  return data;
+}
+
+function describeNitroTier(premiumType) {
+  const code = Number(premiumType) || 0;
+  if (code === 2) return { premiumType: 2, tier: 'nitro', label: 'Nitro', canSetBanner: true };
+  if (code === 1) return { premiumType: 1, tier: 'classic', label: 'Nitro Classic', canSetBanner: false };
+  if (code === 3) return { premiumType: 3, tier: 'basic', label: 'Nitro Basic', canSetBanner: false };
+  return { premiumType: 0, tier: 'none', label: 'بدون نيترو', canSetBanner: false };
+}
+
+function formatPrimaryGuild(pg) {
+  if (!pg || typeof pg !== 'object' || !pg.identity_guild_id) return null;
+  return {
+    guildId: String(pg.identity_guild_id),
+    enabled: pg.identity_enabled !== false,
+    tag: pg.tag || null,
+    badge: pg.badge || null,
+  };
+}
+
+async function checkAccountNitro(accountName, { force = false } = {}) {
+  const found = getAccountTokenEntry(accountName);
+  if (!found) {
+    return { ok: false, name: accountName, premiumType: 0, tier: 'unknown', label: 'غير متصل', canSetBanner: false, error: 'Account is not connected' };
+  }
+  const cacheKey = found.name.toLocaleLowerCase();
+  const cached = profileNitroCache.get(cacheKey);
+  if (!force && cached && Date.now() - cached.checkedAt < PROFILE_NITRO_CACHE_TTL_MS) {
+    return { ok: true, name: found.name, ...cached };
+  }
+  try {
+    const me = await discordUserRest(found.name, '/users/@me');
+    const info = describeNitroTier(me?.premium_type);
+    const primaryGuild = formatPrimaryGuild(me?.primary_guild || me?.clan);
+    const avatarUrl = me?.avatar && me?.id
+      ? `https://cdn.discordapp.com/avatars/${me.id}/${me.avatar}.${me.avatar.startsWith('a_') ? 'gif' : 'png'}?size=128`
+      : (found.entry?.client?.user?.displayAvatarURL?.({ size: 128 }) || null);
+    const bannerUrl = me?.banner && me?.id
+      ? `https://cdn.discordapp.com/banners/${me.id}/${me.banner}.${me.banner.startsWith('a_') ? 'gif' : 'png'}?size=512`
+      : null;
+    const record = {
+      ...info,
+      userId: me?.id || found.entry?.client?.user?.id || null,
+      username: me?.username || found.entry?.client?.user?.username || found.name,
+      globalName: me?.global_name || found.entry?.client?.user?.globalName || me?.username || found.name,
+      avatar: avatarUrl,
+      banner: bannerUrl,
+      primaryGuild,
+      checkedAt: Date.now(),
+    };
+    profileNitroCache.set(cacheKey, record);
+    return { ok: true, name: found.name, ...record };
+  } catch (error) {
+    return {
+      ok: false,
+      name: found.name,
+      premiumType: 0,
+      tier: 'unknown',
+      label: 'فشل الفحص',
+      canSetBanner: false,
+      error: discordErrorDetails(error, 'Failed to check account Nitro status'),
+    };
+  }
+}
+
+async function resolveGuildTagInfo(accountName, guild) {
+  const guildId = String(guild?.id || '').trim();
+  if (!guildId) return null;
+  const cached = profileGuildTagCache.get(guildId);
+  if (cached && Date.now() - cached.checkedAt < PROFILE_GUILD_TAG_CACHE_TTL_MS) {
+    return cached.info;
+  }
+  const features = Array.isArray(guild?.features) ? guild.features : [];
+  const hasTagFeature = features.includes('GUILD_TAGS') || Boolean(guild?.profile?.tag) || Boolean(guild?.clan?.tag);
+  const iconHash = guild?.icon || null;
+  const iconUrl = iconHash ? `https://cdn.discordapp.com/icons/${guildId}/${iconHash}.png?size=64` : null;
+
+  let tagText = guild?.profile?.tag || guild?.clan?.tag || null;
+  let badgeHash = guild?.profile?.badge || guild?.clan?.badge || null;
+
+  if (hasTagFeature && !tagText) {
+    try {
+      const profile = await discordUserRest(accountName, `/guilds/${guildId}/profile`, { timeoutMs: 8000 });
+      tagText = profile?.tag || profile?.clan?.tag || null;
+      badgeHash = profile?.badge || profile?.clan?.badge || badgeHash;
+    } catch {}
+  }
+
+  if (!hasTagFeature && !tagText) {
+    profileGuildTagCache.set(guildId, { checkedAt: Date.now(), info: null });
+    return null;
+  }
+
+  const info = {
+    guildId,
+    guildName: String(guild?.name || guildId),
+    guildIcon: iconUrl,
+    tag: tagText || String(guild?.name || guildId).slice(0, 4).toUpperCase(),
+    badge: badgeHash || null,
+    badgeUrl: badgeHash ? `https://cdn.discordapp.com/clan-badges/${guildId}/${badgeHash}.png?size=32` : null,
+  };
+  profileGuildTagCache.set(guildId, { checkedAt: Date.now(), info });
+  return info;
+}
+
+function readAssetAsDataUri(kind, asset) {
+  const dir = profileDirForKind(kind);
+  const filePath = path.join(dir, path.basename(String(asset.filename || '')));
+  if (!fs.existsSync(filePath)) throw new Error(`Asset file missing: ${asset.originalName || asset.id}`);
+  const buffer = fs.readFileSync(filePath);
+  const mime = PROFILE_ALLOWED_MIMES.has(asset.mime) ? asset.mime : 'image/png';
+  return `data:${mime};base64,${buffer.toString('base64')}`;
+}
+
+function scheduleNextProfileRotation(delayMs = null) {
+  if (profileRotationTimer) {
+    clearTimeout(profileRotationTimer);
+    profileRotationTimer = null;
+  }
+  if (!profileRotationState.active) return;
+  const waitMs = delayMs !== null ? Math.max(1000, delayMs) : Math.max(60_000, Number(profileRotationState.intervalMs) || 24 * 60 * 60 * 1000);
+  profileRotationState.nextAt = Date.now() + waitMs;
+  saveProfileRotationState();
+  profileRotationTimer = setTimeout(() => {
+    profileRotationTimer = null;
+    if (!profileRotationState.active) return;
+    runProfileRotationTick({ manual: false }).catch((err) => {
+      console.warn('[profile-rotation] tick failed:', redact(err?.message || err));
+    });
+  }, waitMs);
+  profileRotationTimer.unref?.();
+}
+
+async function runProfileRotationTick({ manual = false, accountsOverride = null, orderModeOverride = null, applyAvatarOverride = null, applyBannerOverride = null } = {}) {
+  if (profileRotationRunning) {
+    return { ok: false, error: 'يوجد تدوير جارٍ حالياً، انتظر حتى ينتهي.' };
+  }
+  const targetAccounts = cleanAccounts(accountsOverride || profileRotationState.accounts || []).filter((name) => Boolean(getAccountTokenEntry(name)));
+  if (!targetAccounts.length) {
+    return { ok: false, error: 'لا توجد حسابات متصلة محددة للتدوير.' };
+  }
+  const prevOrderMode = profileRotationState.orderMode;
+  if (orderModeOverride === 'random' || orderModeOverride === 'sequential') {
+    profileRotationState.orderMode = orderModeOverride;
+  }
+  const shouldAvatar = applyAvatarOverride !== null ? Boolean(applyAvatarOverride) : Boolean(profileRotationState.applyAvatar);
+  const shouldBanner = applyBannerOverride !== null ? Boolean(applyBannerOverride) : Boolean(profileRotationState.applyBanner);
+
+  const index = loadProfileIndex();
+  const hasAvatars = index.avatars.length > 0;
+  const hasBanners = index.banners.length > 0;
+  if ((!shouldAvatar || !hasAvatars) && (!shouldBanner || !hasBanners)) {
+    return { ok: false, error: 'ارفع صور افتارات أو بنرات أولاً قبل تشغيل التغيير.' };
+  }
+
+  profileRotationRunning = true;
+  emitProfileRotation();
+
+  const batchUsedAvatars = new Set();
+  const batchUsedBanners = new Set();
+  const results = [];
+
+  try {
+    for (let i = 0; i < targetAccounts.length; i += 1) {
+      const accountName = targetAccounts[i];
+      const itemResult = {
+        account: accountName,
+        at: Date.now(),
+        avatarChanged: false,
+        avatarFile: null,
+        bannerChanged: false,
+        bannerFile: null,
+        bannerSkipped: false,
+        bannerSkipReason: null,
+        ok: true,
+        error: null,
+      };
+
+      const patchPayload = {};
+      let pickedAvatar = null;
+      let pickedBanner = null;
+
+      try {
+        if (shouldAvatar && hasAvatars) {
+          pickedAvatar = drawNextProfileAsset('avatars', batchUsedAvatars);
+          if (pickedAvatar) {
+            batchUsedAvatars.add(String(pickedAvatar.id));
+            patchPayload.avatar = readAssetAsDataUri('avatars', pickedAvatar);
+            itemResult.avatarFile = pickedAvatar.originalName || pickedAvatar.filename;
+          }
+        }
+
+        if (shouldBanner && hasBanners) {
+          const nitro = await checkAccountNitro(accountName, { force: false });
+          if (nitro.canSetBanner) {
+            pickedBanner = drawNextProfileAsset('banners', batchUsedBanners);
+            if (pickedBanner) {
+              batchUsedBanners.add(String(pickedBanner.id));
+              patchPayload.banner = readAssetAsDataUri('banners', pickedBanner);
+              itemResult.bannerFile = pickedBanner.originalName || pickedBanner.filename;
+            }
+          } else {
+            itemResult.bannerSkipped = true;
+            itemResult.bannerSkipReason = nitro.label === 'بدون نيترو' ? 'لا يوجد نيترو (مطلوب Nitro لوضع البنر)' : `يتطلب Nitro Boost (${nitro.label})`;
+          }
+        }
+
+        if (Object.keys(patchPayload).length > 0) {
+          await discordUserRest(accountName, '/users/@me', { method: 'PATCH', body: patchPayload, timeoutMs: 25_000 });
+          if (patchPayload.avatar) itemResult.avatarChanged = true;
+          if (patchPayload.banner) itemResult.bannerChanged = true;
+          // Refresh cached avatar/banner metadata after successful update
+          profileNitroCache.delete(accountName.toLocaleLowerCase());
+        } else if (!itemResult.bannerSkipped) {
+          itemResult.ok = false;
+          itemResult.error = 'لا توجد صور متاحة للتطبيق';
+        }
+      } catch (error) {
+        itemResult.ok = false;
+        itemResult.error = discordErrorDetails(error, 'فشل تحديث البروفايل');
+      }
+
+      results.push(itemResult);
+      profileRotationState.lastResults = [...results];
+      profileRotationState.history = [itemResult, ...(profileRotationState.history || [])].slice(0, 60);
+      emitProfileRotation();
+
+      if (i < targetAccounts.length - 1) {
+        await applyHumanStepPause(accountName, 'profileStep', 1200);
+      }
+    }
+
+    profileRotationState.lastRunAt = Date.now();
+    profileRotationState.firstBatchDone = true;
+    if (orderModeOverride) profileRotationState.orderMode = prevOrderMode;
+    saveProfileRotationState();
+    return { ok: true, manual, results, snapshot: getProfileSnapshot() };
+  } finally {
+    profileRotationRunning = false;
+    if (profileRotationState.active && !manual) {
+      scheduleNextProfileRotation(profileRotationState.intervalMs);
+    }
+    emitProfileRotation();
+  }
+}
+
+function restoreProfileRotation() {
+  if (!profileRotationState.active) return;
+  const remaining = profileRotationState.nextAt ? Math.max(5000, profileRotationState.nextAt - Date.now()) : profileRotationState.intervalMs;
+  scheduleNextProfileRotation(remaining);
+}
+
+app.get('/api/profile/status', (_req, res) => {
+  const nitro = {};
+  for (const [key, val] of profileNitroCache.entries()) {
+    nitro[key] = val;
+  }
+  return ok(res, { ...getProfileSnapshot(), nitro });
+});
+
+app.post('/api/profile/nitro/check', async (req, res) => {
+  const requested = cleanAccounts(req.body?.accounts);
+  const accounts = requested.length ? requested : [...clients.keys()];
+  const force = req.body?.force !== false;
+  if (!accounts.length) return ok(res, { results: [], summary: { total: 0, nitro: 0, noNitro: 0, failed: 0 } });
+  const results = await mapWithConcurrency(accounts, 3, async (name) => checkAccountNitro(name, { force }));
+  const summary = {
+    total: results.length,
+    nitro: results.filter((r) => r.ok && r.canSetBanner).length,
+    noNitro: results.filter((r) => r.ok && !r.canSetBanner).length,
+    failed: results.filter((r) => !r.ok).length,
+  };
+  return ok(res, { results, summary });
+});
+
+app.post('/api/profile/tags/shared', async (req, res) => {
+  const accounts = cleanAccounts(req.body?.accounts);
+  if (!accounts.length) return fail(res, new Error('حدد حساباً واحداً على الأقل'), 400);
+  const connected = accounts.filter((name) => Boolean(getAccountTokenEntry(name)));
+  if (!connected.length) return fail(res, new Error('لا توجد حسابات متصلة من المحددة'), 404);
+
+  const accountGuildMaps = [];
+  const accountSummaries = [];
+  for (const name of connected) {
+    try {
+      const [meInfo, guildsRaw] = await Promise.all([
+        checkAccountNitro(name, { force: false }),
+        discordUserRest(name, '/users/@me/guilds', { timeoutMs: 12_000 }).catch(() => {
+          const c = getClient(name);
+          return [...(c?.guilds?.cache?.values?.() || [])].map((g) => ({
+            id: g.id, name: g.name, icon: g.icon, features: g.features || [],
+          }));
+        }),
+      ]);
+      const gMap = new Map();
+      for (const g of Array.isArray(guildsRaw) ? guildsRaw : []) {
+        if (g?.id) gMap.set(String(g.id), g);
+      }
+      accountGuildMaps.push({ name, gMap });
+      accountSummaries.push({
+        name,
+        guildCount: gMap.size,
+        primaryGuild: meInfo?.primaryGuild || null,
+        canSetBanner: Boolean(meInfo?.canSetBanner),
+        nitroLabel: meInfo?.label || 'غير معروف',
+        premiumType: meInfo?.premiumType || 0,
+      });
+    } catch (error) {
+      accountSummaries.push({ name, guildCount: 0, error: discordErrorDetails(error, 'Failed to read guilds') });
+    }
+  }
+
+  if (!accountGuildMaps.length) {
+    return ok(res, { sharedTags: [], accountSummaries, totalSelected: connected.length });
+  }
+
+  // Intersection of guild IDs present across ALL selected accounts
+  const firstMap = accountGuildMaps[0].gMap;
+  const sharedGuilds = [];
+  for (const [guildId, guild] of firstMap.entries()) {
+    if (accountGuildMaps.every((item) => item.gMap.has(guildId))) {
+      sharedGuilds.push(guild);
+    }
+  }
+
+  // Check which shared guilds have Guild Tags enabled
+  const resolverAccount = accountGuildMaps[0].name;
+  const sharedTags = [];
+  for (const guild of sharedGuilds) {
+    const info = await resolveGuildTagInfo(resolverAccount, guild);
+    if (info) {
+      sharedTags.push({ ...info, count: connected.length, total: connected.length });
+    }
+  }
+
+  return ok(res, {
+    sharedTags,
+    sharedGuildCount: sharedGuilds.length,
+    accountSummaries,
+    totalSelected: connected.length,
+  });
+});
+
+app.post('/api/profile/tags/apply', async (req, res) => {
+  const accounts = cleanAccounts(req.body?.accounts);
+  if (!accounts.length) return fail(res, new Error('حدد حساباً واحداً على الأقل'), 400);
+  const enabled = req.body?.enabled !== false;
+  const guildId = enabled ? String(req.body?.guildId || '').trim() : null;
+  if (enabled && !guildId) return fail(res, new Error('guildId مطلوب'), 400);
+
+  const results = [];
+  for (let i = 0; i < accounts.length; i += 1) {
+    const name = accounts[i];
+    emitLive('profile.tag.progress', {
+      account: name,
+      guildId,
+      enabled,
+      status: 'running',
+      message: enabled ? 'جاري وضع التاق...' : 'جاري إزالة التاق...',
+      at: Date.now(),
+    });
+    try {
+      const response = await discordUserRest(name, '/users/@me/clan', {
+        method: 'PATCH',
+        body: {
+          identity_guild_id: enabled ? guildId : null,
+          identity_enabled: Boolean(enabled && guildId),
+        },
+      });
+      const pg = formatPrimaryGuild(response?.primary_guild || response?.clan || (enabled ? { identity_guild_id: guildId, identity_enabled: true } : null));
+      const cacheKey = name.toLocaleLowerCase();
+      if (profileNitroCache.has(cacheKey)) {
+        profileNitroCache.set(cacheKey, { ...profileNitroCache.get(cacheKey), primaryGuild: pg });
+      }
+      const result = { ok: true, account: name, guildId, enabled, primaryGuild: pg, message: enabled ? 'تم وضع التاق بنجاح' : 'تمت إزالة التاق' };
+      results.push(result);
+      emitLive('profile.tag.progress', { ...result, status: 'done', at: Date.now() });
+    } catch (error) {
+      const errMsg = discordErrorDetails(error, 'فشل تغيير التاق');
+      const result = { ok: false, account: name, guildId, enabled, error: errMsg, message: errMsg };
+      results.push(result);
+      emitLive('profile.tag.progress', { ...result, status: 'failed', at: Date.now() });
+    }
+    if (i < accounts.length - 1) {
+      await applyHumanStepPause(name, 'profileStep', 550);
+    }
+  }
+  const summary = {
+    total: results.length,
+    ok: results.filter((r) => r.ok).length,
+    failed: results.filter((r) => !r.ok).length,
+  };
+  return ok(res, { results, summary });
+});
+
+app.get('/api/profile/media', (req, res) => {
+  const index = loadProfileIndex();
+  const limitPerKind = Math.max(10, Math.min(200, Number(req.query?.limit || 60)));
+  const avatarPage = Math.max(0, Number(req.query?.avatarPage || 0));
+  const bannerPage = Math.max(0, Number(req.query?.bannerPage || 0));
+  const mapItem = (kind, item) => ({
+    id: item.id,
+    originalName: item.originalName,
+    mime: item.mime,
+    size: item.size,
+    uploadedAt: item.uploadedAt,
+    url: `/api/profile/media/file/${kind}/${encodeURIComponent(item.id)}`,
+  });
+  return ok(res, {
+    counts: { avatars: index.avatars.length, banners: index.banners.length },
+    avatars: index.avatars.slice(avatarPage * limitPerKind, (avatarPage + 1) * limitPerKind).map((item) => mapItem('avatars', item)),
+    banners: index.banners.slice(bannerPage * limitPerKind, (bannerPage + 1) * limitPerKind).map((item) => mapItem('banners', item)),
+    snapshot: getProfileSnapshot(),
+  });
+});
+
+app.post('/api/profile/media/upload', (req, res) => {
+  const kind = normalizeProfileKind(req.body?.kind);
+  if (!kind) return fail(res, new Error('kind must be avatar or banner'), 400);
+  const incoming = Array.isArray(req.body?.files) ? req.body.files : [];
+  if (!incoming.length) return fail(res, new Error('No files provided'), 400);
+
+  const index = loadProfileIndex();
+  const dir = profileDirForKind(kind);
+  fs.mkdirSync(dir, { recursive: true });
+  const saved = [];
+  const rejected = [];
+
+  for (const item of incoming) {
+    if (index[kind].length >= PROFILE_MAX_ASSETS_PER_KIND) {
+      rejected.push({ name: String(item?.name || 'image'), error: `تم الوصول للحد الأقصى (${PROFILE_MAX_ASSETS_PER_KIND})` });
+      continue;
+    }
+    const rawDataUrl = String(item?.dataUrl || '');
+    const match = rawDataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/);
+    if (!match) {
+      rejected.push({ name: String(item?.name || 'image'), error: 'صيغة صورة غير صالحة' });
+      continue;
+    }
+    const mime = match[1].toLowerCase();
+    const ext = PROFILE_ALLOWED_MIMES.get(mime);
+    if (!ext) {
+      rejected.push({ name: String(item?.name || 'image'), error: `نوع غير مدعوم: ${mime}` });
+      continue;
+    }
+    const buffer = Buffer.from(match[2], 'base64');
+    if (!buffer.length || buffer.length > 10 * 1024 * 1024) {
+      rejected.push({ name: String(item?.name || 'image'), error: 'حجم الصورة يتجاوز 10MB' });
+      continue;
+    }
+    const id = `${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}`;
+    const filename = `${id}${ext}`;
+    fs.writeFileSync(path.join(dir, filename), buffer, { mode: 0o600 });
+    const entry = {
+      id,
+      filename,
+      originalName: String(item?.name || filename).slice(0, 140),
+      mime,
+      size: buffer.length,
+      uploadedAt: Date.now(),
+    };
+    index[kind].push(entry);
+    // Append new IDs to the existing rotation queue so newly uploaded items enter the cycle cleanly
+    if (profileRotationState.queues[kind].length) {
+      profileRotationState.queues[kind].push(id);
+    }
+    saved.push({
+      id: entry.id,
+      originalName: entry.originalName,
+      mime: entry.mime,
+      size: entry.size,
+      url: `/api/profile/media/file/${kind}/${encodeURIComponent(entry.id)}`,
+    });
+  }
+
+  saveProfileIndex(index);
+  saveProfileRotationState();
+  emitProfileRotation();
+  return ok(res, { kind, savedCount: saved.length, rejectedCount: rejected.length, saved, rejected, counts: { avatars: index.avatars.length, banners: index.banners.length } });
+});
+
+app.get('/api/profile/media/file/:kind/:id', (req, res) => {
+  const kind = normalizeProfileKind(req.params?.kind);
+  const id = String(req.params?.id || '').trim();
+  if (!kind || !id) return res.status(404).end();
+  const index = loadProfileIndex();
+  const item = (index[kind] || []).find((entry) => String(entry.id) === id);
+  if (!item) return res.status(404).end();
+  const filePath = path.join(profileDirForKind(kind), path.basename(String(item.filename || '')));
+  if (!fs.existsSync(filePath)) return res.status(404).end();
+  res.setHeader('Content-Type', PROFILE_ALLOWED_MIMES.has(item.mime) ? item.mime : 'image/png');
+  res.setHeader('Cache-Control', 'private, max-age=86400');
+  return res.sendFile(filePath);
+});
+
+app.delete('/api/profile/media/:kind/:id', (req, res) => {
+  const kind = normalizeProfileKind(req.params?.kind);
+  const id = String(req.params?.id || '').trim();
+  if (!kind || !id) return fail(res, new Error('Invalid media identifier'), 400);
+  const index = loadProfileIndex();
+  const idx = (index[kind] || []).findIndex((entry) => String(entry.id) === id);
+  if (idx === -1) return fail(res, new Error('Image not found'), 404);
+  const [removed] = index[kind].splice(idx, 1);
+  try { fs.rmSync(path.join(profileDirForKind(kind), path.basename(String(removed.filename || ''))), { force: true }); } catch {}
+  profileRotationState.queues[kind] = (profileRotationState.queues[kind] || []).filter((qId) => String(qId) !== id);
+  saveProfileIndex(index);
+  saveProfileRotationState();
+  emitProfileRotation();
+  return ok(res, { removedId: id, counts: { avatars: index.avatars.length, banners: index.banners.length } });
+});
+
+app.post('/api/profile/media/clear', (req, res) => {
+  const target = String(req.body?.kind || 'all').toLowerCase();
+  const kinds = target === 'all' ? ['avatars', 'banners'] : [normalizeProfileKind(target)].filter(Boolean);
+  if (!kinds.length) return fail(res, new Error('Invalid kind'), 400);
+  const index = loadProfileIndex();
+  for (const kind of kinds) {
+    const dir = profileDirForKind(kind);
+    for (const item of index[kind] || []) {
+      try { fs.rmSync(path.join(dir, path.basename(String(item.filename || ''))), { force: true }); } catch {}
+    }
+    index[kind] = [];
+    profileRotationState.queues[kind] = [];
+    profileRotationState.lastUsedId[kind] = null;
+    profileRotationState.cycleCount[kind] = 0;
+  }
+  saveProfileIndex(index);
+  saveProfileRotationState();
+  emitProfileRotation();
+  return ok(res, { counts: { avatars: index.avatars.length, banners: index.banners.length } });
+});
+
+app.post('/api/profile/rotation/start', async (req, res) => {
+  const accounts = cleanAccounts(req.body?.accounts);
+  if (!accounts.length) return fail(res, new Error('حدد حساباً واحداً على الأقل'), 400);
+  const intervalMs = Math.max(60_000, Number(req.body?.intervalMs) || 24 * 60 * 60 * 1000);
+  const orderMode = req.body?.orderMode === 'random' ? 'random' : 'sequential';
+  const applyAvatar = req.body?.applyAvatar !== false;
+  const applyBanner = req.body?.applyBanner !== false;
+  const runImmediately = req.body?.runImmediately !== false;
+
+  const index = loadProfileIndex();
+  if ((!applyAvatar || !index.avatars.length) && (!applyBanner || !index.banners.length)) {
+    return fail(res, new Error('ارفع صور افتارات أو بنرات أولاً'), 400);
+  }
+
+  profileRotationState.active = true;
+  profileRotationState.accounts = accounts;
+  profileRotationState.intervalMs = intervalMs;
+  profileRotationState.orderMode = orderMode;
+  profileRotationState.applyAvatar = applyAvatar;
+  profileRotationState.applyBanner = applyBanner;
+  saveProfileRotationState();
+
+  if (runImmediately) {
+    // Run the first batch without duplicates asynchronously, then schedule next interval
+    setTimeout(() => {
+      runProfileRotationTick({ manual: false }).catch((err) => {
+        console.warn('[profile-rotation] initial run failed:', redact(err?.message || err));
+      });
+    }, 50).unref?.();
+    profileRotationState.nextAt = Date.now() + intervalMs;
+    saveProfileRotationState();
+  } else {
+    scheduleNextProfileRotation(intervalMs);
+  }
+  emitProfileRotation();
+  return ok(res, { snapshot: getProfileSnapshot() });
+});
+
+app.post('/api/profile/rotation/stop', (_req, res) => {
+  profileRotationState.active = false;
+  profileRotationState.nextAt = null;
+  if (profileRotationTimer) {
+    clearTimeout(profileRotationTimer);
+    profileRotationTimer = null;
+  }
+  saveProfileRotationState();
+  emitProfileRotation();
+  return ok(res, { snapshot: getProfileSnapshot() });
+});
+
+app.post('/api/profile/rotation/run-now', async (req, res) => {
+  const result = await runProfileRotationTick({
+    manual: true,
+    accountsOverride: Array.isArray(req.body?.accounts) && req.body.accounts.length ? req.body.accounts : null,
+    orderModeOverride: req.body?.orderMode || null,
+    applyAvatarOverride: req.body?.applyAvatar !== undefined ? Boolean(req.body.applyAvatar) : null,
+    applyBannerOverride: req.body?.applyBanner !== undefined ? Boolean(req.body.applyBanner) : null,
+  });
+  if (!result.ok) return fail(res, new Error(result.error || 'Rotation failed'), 400);
+  return ok(res, result);
+});
+
 app.get('/{*splat}', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 if (require.main === module) {
   app.listen(PORT, '0.0.0.0', () => { console.log(`Voice Studio listening on http://localhost:${PORT}`); console.log(`[storage] dataDir=${DATA_DIR}; accountFile=${resolveDataFile('accounts.enc')}; activeTokensFile=${ACTIVE_TOKENS_FILE}; failedTokensFile=${FAILED_TOKENS_FILE}`); persistAccountSnapshots(); setInterval(() => { try { reconcileVoiceSessions(); } catch (error) { console.warn('[voice] session reconciliation failed:', error.message); } }, VOICE_RECONCILE_INTERVAL_MS).unref?.(); startVoiceWatchdog(); startupRestorePromise = restoreStartupState(); startupRestorePromise.catch((error) => console.warn('[restore] restore failed:', redact(error?.message || error))); });
