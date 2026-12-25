@@ -7,6 +7,75 @@
   <title>Voice Studio — مساحة التحكم الصوتي</title>
   <link rel="stylesheet" href="/styles.css" />
   <link rel="stylesheet" href="/playing.css" />
+  <style>
+    /* Profile Section */
+    .profile-card { display: flex; flex-direction: column; gap: 16px; }
+    .profile-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+    .profile-toolbar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .profile-account-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 8px; max-height: 240px; overflow-y: auto; padding: 2px; }
+    .profile-account-item { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.09); background: rgba(255,255,255,0.03); cursor: pointer; transition: border-color .15s, background .15s; }
+    .profile-account-item:hover { border-color: rgba(255,255,255,0.2); background: rgba(255,255,255,0.05); }
+    .profile-account-item input[type="checkbox"] { accent-color: #d9a05b; width: 15px; height: 15px; flex: 0 0 auto; }
+    .profile-account-avatar { width: 30px; height: 30px; border-radius: 50%; overflow: hidden; display: inline-flex; align-items: center; justify-content: center; background: rgba(255,255,255,0.08); font-size: 12px; font-weight: 700; flex: 0 0 auto; }
+    .profile-account-avatar img { width: 100%; height: 100%; object-fit: cover; }
+    .profile-account-meta { display: flex; flex-direction: column; min-width: 0; gap: 2px; flex: 1; }
+    .profile-account-meta strong { font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .profile-account-badges { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+    .profile-mini-badge { font-size: 10px; padding: 1px 6px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.12); background: rgba(255,255,255,0.05); opacity: .9; }
+    .profile-mini-badge.is-nitro { color: #f47fff; border-color: rgba(244,127,255,0.45); background: rgba(244,127,255,0.12); }
+    .profile-mini-badge.is-no-nitro { color: #9ea3ae; border-color: rgba(158,163,174,0.25); }
+    .profile-mini-badge.is-tag { color: #f3c677; border-color: rgba(243,198,119,0.4); background: rgba(243,198,119,0.1); }
+    .profile-shared-tags { display: flex; flex-wrap: wrap; gap: 8px; }
+    .profile-tag-btn { display: inline-flex; align-items: center; gap: 8px; padding: 8px 14px; border-radius: 10px; border: 1px solid rgba(243,198,119,0.35); background: rgba(243,198,119,0.08); color: inherit; cursor: pointer; font-size: 13px; font-weight: 600; transition: transform .12s, background .15s, border-color .15s; }
+    .profile-tag-btn:hover:not(:disabled) { background: rgba(243,198,119,0.18); border-color: rgba(243,198,119,0.7); transform: translateY(-1px); }
+    .profile-tag-btn:disabled { opacity: .5; cursor: not-allowed; }
+    .profile-tag-btn img { width: 18px; height: 18px; border-radius: 4px; object-fit: cover; }
+    .profile-tag-btn small { font-size: 11px; font-weight: 400; opacity: .75; }
+    .profile-tag-process { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+    .profile-process-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 11px; border-radius: 9px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.025); font-size: 12px; }
+    .profile-process-row.is-done { border-color: rgba(74,222,128,0.35); background: rgba(74,222,128,0.07); }
+    .profile-process-row.is-failed { border-color: rgba(248,113,113,0.4); background: rgba(248,113,113,0.07); }
+    .profile-process-row.is-running { border-color: rgba(243,198,119,0.4); background: rgba(243,198,119,0.07); }
+    .profile-divider { border: 0; height: 1px; background: linear-gradient(90deg, transparent, rgba(255,255,255,0.16), transparent); margin: 6px 0; }
+    .profile-media-buttons { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    @media (max-width: 600px) { .profile-media-buttons { grid-template-columns: 1fr; } }
+    .profile-upload-btn { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 14px 16px; border-radius: 12px; border: 1px dashed rgba(255,255,255,0.22); background: rgba(255,255,255,0.03); color: inherit; cursor: pointer; text-align: start; transition: border-color .15s, background .15s; }
+    .profile-upload-btn:hover { border-color: rgba(243,198,119,0.65); background: rgba(243,198,119,0.08); }
+    .profile-upload-btn strong { display: block; font-size: 14px; }
+    .profile-upload-btn small { display: block; font-size: 11.5px; opacity: .7; margin-top: 2px; }
+    .profile-upload-count { font-size: 12px; font-weight: 700; padding: 4px 10px; border-radius: 999px; background: rgba(255,255,255,0.08); white-space: nowrap; }
+    .profile-upload-progress { font-size: 12px; padding: 8px 12px; border-radius: 8px; background: rgba(243,198,119,0.1); border: 1px solid rgba(243,198,119,0.3); }
+    .profile-rotation-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; align-items: end; }
+    .profile-preset-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .profile-preset-btn { padding: 4px 10px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.14); background: rgba(255,255,255,0.04); color: inherit; font-size: 11.5px; cursor: pointer; }
+    .profile-preset-btn.is-active, .profile-preset-btn:hover { border-color: rgba(243,198,119,0.6); background: rgba(243,198,119,0.14); }
+    .profile-media-previews { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    @media (max-width: 720px) { .profile-media-previews { grid-template-columns: 1fr; } }
+    .profile-preview-box { border: 1px solid rgba(255,255,255,0.08); border-radius: 11px; padding: 10px; background: rgba(255,255,255,0.02); }
+    .profile-preview-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; font-size: 12px; }
+    .profile-thumb-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(54px, 1fr)); gap: 6px; max-height: 180px; overflow-y: auto; }
+    .profile-thumb { position: relative; aspect-ratio: 1; border-radius: 7px; overflow: hidden; border: 1px solid rgba(255,255,255,0.1); background: rgba(0,0,0,0.25); }
+    .profile-thumb.is-banner { aspect-ratio: 16 / 7; }
+    .profile-thumb-grid.is-banner-grid { grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); }
+    .profile-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .profile-thumb-del { position: absolute; top: 2px; inset-inline-end: 2px; width: 18px; height: 18px; border-radius: 50%; border: 0; background: rgba(0,0,0,0.72); color: #fff; font-size: 11px; line-height: 1; cursor: pointer; opacity: 0; transition: opacity .12s; }
+    .profile-thumb:hover .profile-thumb-del { opacity: 1; }
+    .profile-status-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.025); font-size: 12px; }
+    /* Join Process List */
+    .join-process-list { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
+    .join-process-item { border: 1px solid rgba(255,255,255,0.1); background: rgba(255,255,255,0.03); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 7px; font-size: 12px; }
+    .join-process-item.is-done { border-color: rgba(74,222,128,0.4); background: rgba(74,222,128,0.06); }
+    .join-process-item.is-failed { border-color: rgba(248,113,113,0.45); background: rgba(248,113,113,0.06); }
+    .join-process-item.is-running { border-color: rgba(243,198,119,0.45); background: rgba(243,198,119,0.06); }
+    .join-process-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .join-process-steps { display: flex; flex-wrap: wrap; gap: 6px; }
+    .join-step-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 11px; border: 1px solid rgba(255,255,255,0.12); background: rgba(255,255,255,0.04); opacity: .75; }
+    .join-step-chip.is-done { opacity: 1; color: #4ade80; border-color: rgba(74,222,128,0.45); background: rgba(74,222,128,0.1); }
+    .join-step-chip.is-active { opacity: 1; color: #f3c677; border-color: rgba(243,198,119,0.5); background: rgba(243,198,119,0.12); }
+    .join-step-chip.is-failed { opacity: 1; color: #f87171; border-color: rgba(248,113,113,0.5); background: rgba(248,113,113,0.12); }
+    .join-step-chip.is-skipped { opacity: .65; }
+    .join-process-msg { font-size: 11.5px; opacity: .82; }
+  </style>
 </head>
 <body>
   <div class="ambient ambient-one"></div>
@@ -23,6 +92,7 @@
       <nav class="side-nav" aria-label="Main navigation">
         <button class="side-nav-item is-active" type="button" data-section="dashboard" aria-label="Dashboard" title="Dashboard"><span class="nav-glyph">⌂</span><span>Dashboard</span></button>
         <button class="side-nav-item" type="button" data-section="accounts" aria-label="Accounts" title="Accounts"><span class="nav-glyph">◎</span><span>Accounts</span><span id="navAccountCount" class="nav-count">0</span></button>
+        <button class="side-nav-item" type="button" data-section="profile" aria-label="Profile" title="Profile"><span class="nav-glyph">✦</span><span>Profile</span></button>
         <button class="side-nav-item" type="button" data-section="voice" aria-label="Voice" title="Voice"><span class="nav-glyph">♫</span><span>Voice</span></button>
         <button class="side-nav-item" type="button" data-section="automation" aria-label="Automation" title="Automation"><span class="nav-glyph">↻</span><span>Automation</span></button>
         <button class="side-nav-item" type="button" data-section="playing" aria-label="Playing" title="Playing"><span class="nav-glyph">▶</span><span>Playing</span><span id="navPlayingCount" class="nav-count">0</span></button>
@@ -77,7 +147,7 @@
                 <label class="field"><span>Invite link or code</span><input id="joinServerInvite" type="text" maxlength="2048" placeholder="https://discord.gg/..." autocomplete="off" required /></label>
                 <button id="joinServerButton" class="primary-button" type="submit" disabled>Join server</button>
               </form>
-              <p class="join-server-note">Use the invite link to join one account above or selected accounts below. Discord onboarding and CAPTCHA are never bypassed.</p>
+              <p class="join-server-note">استخدم رابط الدعوة لإدخال الحساب المحدد أو الحسابات المختارة. يتم حل الكابتشا تلقائياً عند تفعيل مزود الخدمة (مثل 2Captcha)، ومتابعة حالة كل حساب بالخطوات في لوحة التتبع أدناه.</p>
               <div id="joinServerFeedback" class="inline-feedback" role="status" aria-live="polite"></div>
               <section class="membership-check-panel" aria-labelledby="membershipCheckTitle">
                 <div class="membership-check-head"><div><strong id="membershipCheckTitle">Server membership</strong><small>Check status or join selected accounts using the invite above</small></div><div class="membership-check-actions"><button id="selectAllMembershipAccounts" class="ghost-button" type="button" disabled>Select all</button><button id="clearMembershipAccounts" class="ghost-button" type="button" disabled>Clear</button></div></div>
@@ -86,7 +156,22 @@
                 <button id="joinSelectedServerButton" class="action-button membership-check-button" type="button" disabled>Join selected accounts</button>
                 <div id="membershipCheckSummary" class="inline-feedback" role="status" aria-live="polite"></div>
                 <div id="membershipCheckResults" class="membership-check-results" aria-live="polite"></div>
-              <section id="sessionContextPanel" class="membership-check-panel session-context-panel" aria-labelledby="sessionContextTitle">
+                            <section id="joinProcessPanel" class="membership-check-panel join-process-panel" aria-labelledby="joinProcessTitle">
+                <div class="membership-check-head">
+                  <div>
+                    <strong id="joinProcessTitle">عملية الدخول وحل الكابتشا (Process)</strong>
+                    <small>متابعة لحظية لحالة كل حساب أثناء محاولة الدخول وحل الكابتشا وتأكيد العضوية.</small>
+                  </div>
+                  <div class="membership-check-actions">
+                    <span id="joinProcessSummary" class="pill muted">جاهز</span>
+                    <button id="clearJoinProcessButton" class="ghost-button" type="button">مسح</button>
+                  </div>
+                </div>
+                <div id="joinProcessList" class="join-process-list">
+                  <div class="muted" style="font-size:12px;padding:8px 0;">لا توجد عمليات دخول جارية حالياً.</div>
+                </div>
+              </section>
+              <section id="sessionContextPanel" class="membership-check-panel session-context-panel" aria-labelledby="sessionContextTitle" hidden style="display:none !important;">
                 <div class="membership-check-head"><div><strong id="sessionContextTitle">Session &amp; proxy context</strong><small>Inspect or update per-account session ID, cookies, and context properties</small></div><button id="refreshSessionContextButton" class="ghost-button" type="button">Refresh context</button></div>
                 <div class="join-server-form">
                   <label class="field"><span>Session ID</span><input id="sessionContextSessionId" type="text" placeholder="Auto-generated or custom session ID" autocomplete="off" /></label>
@@ -98,6 +183,157 @@
                 <div id="sessionContextSummary" class="inline-feedback" role="status" aria-live="polite"></div>
               </section>
               </section>
+            </article>
+
+            <article class="card profile-card" data-panel="profile" hidden>
+              <div class="card-heading compact">
+                <div>
+                  <span class="card-kicker">PROFILE / TAGS &amp; MEDIA</span>
+                  <h2>Profile</h2>
+                </div>
+                <span id="profileSelectionBadge" class="soft-badge">0 محدد</span>
+              </div>
+
+              <!-- 1. Select accounts & Shared Guild Tags -->
+              <div class="profile-toolbar">
+                <div>
+                  <strong style="font-size:13.5px;">الحسابات المحددة والتاقات المشتركة</strong>
+                  <small style="display:block;opacity:.7;font-size:11.5px;">حدد الحسابات لتظهر التاقات المشتركة بينها، واضغط على أي تاق ليتم وضعه تلقائياً لكل الحسابات المحددة.</small>
+                </div>
+                <div class="profile-toolbar-actions">
+                  <button id="profileSelectAllBtn" class="ghost-button" type="button">تحديد الكل</button>
+                  <button id="profileClearSelectionBtn" class="ghost-button" type="button">مسح التحديد</button>
+                  <button id="profileCheckNitroBtn" class="ghost-button" type="button">فحص النيترو</button>
+                </div>
+              </div>
+
+              <div id="profileAccountList" class="profile-account-grid">
+                <div class="task-empty">لا توجد حسابات متصلة</div>
+              </div>
+
+              <div class="profile-toolbar">
+                <button id="profileFetchTagsBtn" class="primary-button" type="button">عرض التاقات المشتركة</button>
+                <button id="profileRemoveTagBtn" class="ghost-button" type="button" disabled>إزالة التاق عن المحدد</button>
+              </div>
+
+              <div id="profileTagsFeedback" class="inline-feedback" role="status" aria-live="polite"></div>
+
+              <div>
+                <div style="font-size:12px;opacity:.75;margin-bottom:6px;">التاقات المشتركة بين الحسابات المحددة:</div>
+                <div id="profileSharedTagsList" class="profile-shared-tags">
+                  <div class="task-empty">حدد الحسابات واضغط "عرض التاقات المشتركة"</div>
+                </div>
+              </div>
+
+              <div id="profileTagProcessWrap" hidden>
+                <div style="display:flex;align-items:center;justify-content:space-between;font-size:12px;margin-bottom:4px;">
+                  <strong>حالة وضع التاق (Live Process)</strong>
+                  <button id="profileClearTagProcessBtn" class="ghost-button" type="button" style="padding:2px 8px;font-size:11px;">مسح</button>
+                </div>
+                <div id="profileTagProcessList" class="profile-tag-process"></div>
+              </div>
+
+              <!-- 2. Divider + Banners & Avatars Upload + Rotation -->
+              <hr class="profile-divider" />
+
+              <div class="profile-toolbar">
+                <div>
+                  <strong style="font-size:14px;">تدوير الافتارات والبنرات تلقائياً</strong>
+                  <small style="display:block;opacity:.7;font-size:11.5px;">ارفع مئات الصور المحلية. أول دفعة بدون تكرار بين الحسابات، وبعدها بالترتيب أو عشوائي بدون تكرار إلا بعد انتهاء القائمة. البنرات تتخطى تلقائياً الحسابات بدون نيترو.</small>
+                </div>
+                <span id="profileRotationBadge" class="soft-badge">متوقف</span>
+              </div>
+
+              <div class="profile-media-buttons">
+                <button id="profileUploadAvatarsBtn" class="profile-upload-btn" type="button">
+                  <div>
+                    <strong>افتارات (Avatars)</strong>
+                    <small>رفع صور محلية متعددة (PNG / JPG / GIF / WEBP)</small>
+                  </div>
+                  <span id="profileAvatarCountBadge" class="profile-upload-count">0 صورة</span>
+                </button>
+                <button id="profileUploadBannersBtn" class="profile-upload-btn" type="button">
+                  <div>
+                    <strong>بنرات (Banners)</strong>
+                    <small>رفع صور محلية متعددة — يتطلب نيترو للتطبيق</small>
+                  </div>
+                  <span id="profileBannerCountBadge" class="profile-upload-count">0 صورة</span>
+                </button>
+                <input id="profileAvatarsFileInput" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden />
+                <input id="profileBannersFileInput" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden />
+              </div>
+
+              <div id="profileUploadProgress" class="profile-upload-progress" hidden></div>
+
+              <div class="profile-rotation-grid">
+                <label class="field">
+                  <span>الفترة الزمنية</span>
+                  <input id="profileIntervalValue" type="number" min="1" max="720" value="24" />
+                </label>
+                <label class="select-field">
+                  <span>الوحدة</span>
+                  <select id="profileIntervalUnit" class="site-select">
+                    <option value="hours" selected>ساعة (h)</option>
+                    <option value="minutes">دقيقة (m)</option>
+                  </select>
+                </label>
+                <label class="select-field">
+                  <span>طريقة التبديل</span>
+                  <select id="profileOrderMode" class="site-select">
+                    <option value="sequential" selected>بالترتيب (بدون تكرار)</option>
+                    <option value="random">عشوائي (بدون تكرار حتى الانتهاء)</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="profile-preset-row">
+                <span style="font-size:11.5px;opacity:.7;">اختصار:</span>
+                <button type="button" class="profile-preset-btn" data-profile-preset="1h">1h</button>
+                <button type="button" class="profile-preset-btn" data-profile-preset="6h">6h</button>
+                <button type="button" class="profile-preset-btn" data-profile-preset="12h">12h</button>
+                <button type="button" class="profile-preset-btn is-active" data-profile-preset="24h">24h</button>
+                <button type="button" class="profile-preset-btn" data-profile-preset="48h">48h</button>
+                <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;margin-inline-start:auto;cursor:pointer;">
+                  <input id="profileApplyAvatarChk" type="checkbox" checked /> افتار
+                </label>
+                <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer;">
+                  <input id="profileApplyBannerChk" type="checkbox" checked /> بنر (للنيترو)
+                </label>
+              </div>
+
+              <div class="profile-toolbar-actions">
+                <button id="profileStartRotationBtn" class="action-button action-join" type="button">بدء التدوير التلقائي</button>
+                <button id="profileRunNowBtn" class="action-button action-secondary" type="button">تغيير الآن (دفعة واحدة)</button>
+                <button id="profileStopRotationBtn" class="action-button action-danger" type="button" disabled>إيقاف التدوير</button>
+              </div>
+
+              <div id="profileRotationStatusBar" class="profile-status-bar">
+                <span id="profileRotationSummary">جاهز — ارفع الصور وحدد الحسابات للبدء.</span>
+                <span id="profileRotationCountdown" style="opacity:.8;"></span>
+              </div>
+
+              <div id="profileRotationProcessList" class="profile-tag-process"></div>
+
+              <div class="profile-media-previews">
+                <div class="profile-preview-box">
+                  <div class="profile-preview-head">
+                    <strong>معاينة الافتارات (<span id="profileAvatarPreviewTotal">0</span>)</strong>
+                    <button id="profileClearAvatarsBtn" class="ghost-button" type="button" style="padding:2px 8px;font-size:11px;">مسح الكل</button>
+                  </div>
+                  <div id="profileAvatarThumbGrid" class="profile-thumb-grid">
+                    <div class="task-empty" style="grid-column:1/-1;font-size:11px;">لا توجد افتارات مرفوعة</div>
+                  </div>
+                </div>
+                <div class="profile-preview-box">
+                  <div class="profile-preview-head">
+                    <strong>معاينة البنرات (<span id="profileBannerPreviewTotal">0</span>)</strong>
+                    <button id="profileClearBannersBtn" class="ghost-button" type="button" style="padding:2px 8px;font-size:11px;">مسح الكل</button>
+                  </div>
+                  <div id="profileBannerThumbGrid" class="profile-thumb-grid is-banner-grid">
+                    <div class="task-empty" style="grid-column:1/-1;font-size:11px;">لا توجد بنرات مرفوعة</div>
+                  </div>
+                </div>
+              </div>
             </article>
 
             <article class="card channel-card" data-panel="voice">

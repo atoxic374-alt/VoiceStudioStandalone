@@ -27,6 +27,15 @@ const state = {
   guildsRequestId: 0, automationCatalogRequestId: 0, targetAccountsRequestId: 0,
   quickOperationId: 0,
   rotationSelectionGuildId: '', targetAccountsContext: '', playingChannelsRequestId: 0,
+  joinProcesses: new Map(),
+  profileSelectedAccounts: new Set(),
+  profileNitroMap: new Map(),
+  profileTagProcesses: new Map(),
+  profileSharedTags: [],
+  profileSnapshot: null,
+  profileMedia: { avatars: [], banners: [], counts: { avatars: 0, banners: 0 } },
+  profileLoaded: false,
+  profileBusy: false,
 };
 
 let authPromptPromise = null;
@@ -426,12 +435,30 @@ async function joinSelectedAccountsToServer() {
     for (let index = 0; index < accounts.length; index += 1) {
       const name = accounts[index];
       feedback('#membershipCheckSummary', `Joining account ${index + 1} of ${accounts.length}: ${name}…`);
+      upsertJoinProcess({ account: name, step: 'start', status: 'running', message: 'جاري بدء محاولة الدخول...' });
       try {
         const result = await api('/api/ts/join-server', { method: 'POST', body: JSON.stringify({ account: name, inviteUrl }) });
         guild = result.guild || guild;
         const member = result.alreadyJoined === true || result.verified === true;
+        upsertJoinProcess({
+          account: name,
+          step: result.alreadyJoined ? 'already_member' : member ? 'joined' : 'pending',
+          status: member ? 'done' : 'pending',
+          guild: result.guild || guild,
+          alreadyJoined: result.alreadyJoined === true,
+          verified: member,
+          captchaSolved: result.captchaSolved === true,
+          message: result.message || (member ? 'تم تأكيد الدخول والعضوية' : 'تم قبول الدعوة — بانتظار التأكيد'),
+        });
         results.push({ name, ok: true, member, alreadyJoined: result.alreadyJoined === true, status: member ? 'joined' : 'pending', message: result.message || (member ? 'Membership confirmed' : 'Invite accepted; membership confirmation is pending') });
       } catch (error) {
+        upsertJoinProcess({
+          account: name,
+          step: 'failed',
+          status: 'failed',
+          error: error.message || 'Server join failed',
+          message: error.message || 'فشل الدخول للسيرفر',
+        });
         results.push({ name, ok: false, member: false, error: error.message || 'Server join failed' });
       }
       renderMembershipResults(results, guild);
@@ -479,6 +506,7 @@ function applyClientList(clients, preferred = '', { render = true, renderPlaying
   if (render) renderProfiles(state.clients);
   if (render && renderPlaying) { renderPlayingAccounts(); updatePlayingSelection(); }
   renderMembershipAccounts();
+  if (typeof renderProfileAccounts === 'function') renderProfileAccounts();
   return previousAccount !== state.selectedAccount;
 }
 async function loadClients(preferred = '') {
@@ -573,12 +601,23 @@ async function joinDiscordServer(event) {
   $('#joinServerInvite').disabled = true;
   $('#joinServerButton')?.setAttribute('aria-busy', 'true');
   feedback('#joinServerFeedback', `Processing ${account}…`);
+  upsertJoinProcess({ account, step: 'start', status: 'running', message: 'جاري بدء محاولة الدخول...' });
   try {
     const result = await api('/api/ts/join-server', {
       method: 'POST',
       body: JSON.stringify({ account, inviteUrl }),
     });
     const guildName = result.guild?.name || 'the Discord server';
+    upsertJoinProcess({
+      account,
+      step: result.alreadyJoined ? 'already_member' : result.verified === true ? 'joined' : 'pending',
+      status: result.verified === true || result.alreadyJoined ? 'done' : 'pending',
+      guild: result.guild || { name: guildName },
+      alreadyJoined: result.alreadyJoined === true,
+      verified: result.verified === true || result.alreadyJoined === true,
+      captchaSolved: result.captchaSolved === true,
+      message: result.alreadyJoined ? 'الحساب موجود مسبقاً في السيرفر' : result.verified === true ? `تم الدخول الفعلي إلى ${guildName}` : 'تم قبول الدعوة — بانتظار تأكيد العضوية',
+    });
     const status = result.alreadyJoined
       ? `${account} is already a member of ${guildName}.`
       : result.verified === true
@@ -590,6 +629,7 @@ async function joinDiscordServer(event) {
     $('#joinServerInvite').value = '';
   } catch (error) {
     const reason = String(error?.message || 'Unknown error').slice(0, 1200);
+    upsertJoinProcess({ account, step: 'failed', status: 'failed', error: reason, message: reason });
     feedback('#joinServerFeedback', `Failed for ${account}: ${reason}`, 'error');
     addActivity('Server join failed', `${account} · ${reason}`, 'error', account);
     toast('Server join failed — see the detailed reason below', 'error');
@@ -1400,6 +1440,9 @@ function connectLiveEvents() {
       if (event.type === 'operation.account.updated') operationAccountProgress(event);
       if (event.type === 'operation.completed' && event.operation === 'state' && event.operationId) pendingVoiceStateOperations.get(event.operationId)?.({ results: event.results || [], summary: event.summary || null });
       if (event.type === 'operation.completed' && event.summary?.failed) toast(`${event.operation}: ${event.summary.failed} failed`, 'error');
+      if (event.type === 'join.process') upsertJoinProcess(event);
+      if (event.type === 'profile.tag.progress') upsertProfileTagProcess(event);
+      if (event.type === 'profile.rotation.updated') applyProfileSnapshot(event);
       if (event.type?.startsWith('playing.')) schedulePlayingRefresh();
     } catch (error) { console.warn('[live] event handling failed', error); }
   };
@@ -1435,6 +1478,10 @@ function initNavigation() {
     document.querySelectorAll('[data-panel]').forEach((panel) => { panel.hidden = !panel.dataset.panel.split(/\s+/).includes(section); });
     if (section.toLowerCase() === 'automation' && state.catalogDirty) loadAutomationCatalog();
     if (section.toLowerCase() === 'playing' && (!state.playingGuildsLoaded || state.catalogDirty)) loadPlayingChannels();
+    if (section.toLowerCase() === 'profile') {
+      renderProfileAccounts();
+      loadProfileMediaAndStatus();
+    }
   }));
   document.querySelector('[data-section="dashboard"]')?.click();
 }
@@ -1525,3 +1572,673 @@ $('#checkMembershipButton')?.addEventListener('click', checkServerMembership);
 $('#joinSelectedServerButton')?.addEventListener('click', joinSelectedAccountsToServer);
 $('#selectAllMembershipAccounts')?.addEventListener('click', () => { document.querySelectorAll('#membershipAccountList input[type="checkbox"]').forEach((input) => { input.checked = true; }); updateMembershipControls(); });
 $('#clearMembershipAccounts')?.addEventListener('click', () => { document.querySelectorAll('#membershipAccountList input[type="checkbox"]').forEach((input) => { input.checked = false; }); updateMembershipControls(); });
+
+// ============================================================================
+// Live Join Process Tracker (#joinProcessList)
+// ============================================================================
+function upsertJoinProcess(event = {}) {
+  const account = String(event.account || '').trim();
+  if (!account) return;
+  const key = account.toLocaleLowerCase();
+  const existing = state.joinProcesses.get(key) || {
+    account,
+    status: 'running',
+    step: 'start',
+    inviteDone: false,
+    captchaState: 'none', // 'none' | 'solving' | 'solved' | 'failed'
+    joinState: 'pending', // 'pending' | 'joining' | 'verifying' | 'joined' | 'already' | 'failed'
+    guildName: '',
+    message: '',
+    updatedAt: Date.now(),
+  };
+
+  const step = String(event.step || existing.step || '');
+  existing.account = account;
+  existing.step = step;
+  existing.updatedAt = Number(event.updatedAt) || Date.now();
+  if (event.guild?.name) existing.guildName = String(event.guild.name);
+  if (event.message) existing.message = String(event.message);
+  if (event.error && !event.message) existing.message = String(event.error);
+
+  if (step === 'start') {
+    existing.status = 'running';
+    existing.inviteDone = true;
+    existing.captchaState = 'none';
+    existing.joinState = 'pending';
+  } else if (step === 'joining') {
+    existing.status = 'running';
+    existing.inviteDone = true;
+    if (existing.captchaState !== 'solved') existing.captchaState = event.captchaSolved ? 'solved' : existing.captchaState;
+    existing.joinState = 'joining';
+  } else if (step === 'captcha_detected' || step === 'captcha_solving') {
+    existing.status = 'running';
+    existing.inviteDone = true;
+    existing.captchaState = 'solving';
+  } else if (step === 'captcha_solved') {
+    existing.status = 'running';
+    existing.inviteDone = true;
+    existing.captchaState = 'solved';
+  } else if (step === 'captcha_failed') {
+    existing.status = 'failed';
+    existing.inviteDone = true;
+    existing.captchaState = 'failed';
+    existing.joinState = 'failed';
+  } else if (step === 'verifying') {
+    existing.status = 'running';
+    existing.inviteDone = true;
+    if (event.captchaSolved) existing.captchaState = 'solved';
+    existing.joinState = 'verifying';
+  } else if (step === 'already_member') {
+    existing.status = 'done';
+    existing.inviteDone = true;
+    existing.captchaState = 'none';
+    existing.joinState = 'already';
+  } else if (step === 'joined') {
+    existing.status = 'done';
+    existing.inviteDone = true;
+    if (event.captchaSolved) existing.captchaState = 'solved';
+    existing.joinState = 'joined';
+  } else if (step === 'pending') {
+    existing.status = 'pending';
+    existing.inviteDone = true;
+    if (event.captchaSolved) existing.captchaState = 'solved';
+    existing.joinState = 'verifying';
+  } else if (step === 'failed') {
+    existing.status = 'failed';
+    existing.inviteDone = true;
+    if (event.captchaSolved) existing.captchaState = 'solved';
+    if (existing.captchaState === 'solving') existing.captchaState = 'failed';
+    existing.joinState = 'failed';
+  }
+
+  state.joinProcesses.set(key, existing);
+  renderJoinProcessList();
+}
+
+function renderJoinProcessList() {
+  const root = $('#joinProcessList');
+  const summary = $('#joinProcessSummary');
+  if (!root) return;
+  const items = [...state.joinProcesses.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+
+  if (summary) {
+    if (!items.length) {
+      summary.textContent = 'جاهز';
+      summary.className = 'pill muted';
+    } else {
+      const running = items.filter((i) => i.status === 'running' || i.status === 'pending').length;
+      const done = items.filter((i) => i.status === 'done').length;
+      const failed = items.filter((i) => i.status === 'failed').length;
+      summary.textContent = `${running ? `${running} جارٍ · ` : ''}${done} مكتمل${failed ? ` · ${failed} فشل` : ''}`;
+      summary.className = `pill ${failed ? 'error' : running ? 'accent' : 'success'}`;
+    }
+  }
+
+  if (!items.length) {
+    root.innerHTML = '<div class="muted" style="font-size:12px;padding:8px 0;">لا توجد عمليات دخول جارية حالياً.</div>';
+    return;
+  }
+
+  root.innerHTML = items.map((item) => {
+    const toneClass = item.status === 'done' ? 'is-done' : item.status === 'failed' ? 'is-failed' : 'is-running';
+    const statusBadge = item.status === 'done' ? '✓ مكتمل' : item.status === 'failed' ? '✗ فشل' : item.status === 'pending' ? '⏳ معلق' : '◌ جارٍ';
+
+    const inviteChip = `<span class="join-step-chip ${item.inviteDone ? 'is-done' : 'is-active'}">${item.inviteDone ? '✓' : '◌'} تجهيز الدعوة</span>`;
+
+    let captchaChip = '<span class="join-step-chip is-skipped">— حل الكابتشا (غير مطلوبة)</span>';
+    if (item.captchaState === 'solving') {
+      captchaChip = '<span class="join-step-chip is-active">◌ جاري حل الكابتشا…</span>';
+    } else if (item.captchaState === 'solved') {
+      captchaChip = '<span class="join-step-chip is-done">✓ حل الكابتشا</span>';
+    } else if (item.captchaState === 'failed') {
+      captchaChip = '<span class="join-step-chip is-failed">✗ فشل حل الكابتشا</span>';
+    }
+
+    let joinChip = '<span class="join-step-chip">◌ الدخول الفعلي</span>';
+    if (item.joinState === 'joining') {
+      joinChip = '<span class="join-step-chip is-active">◌ جاري الدخول…</span>';
+    } else if (item.joinState === 'verifying') {
+      joinChip = '<span class="join-step-chip is-active">◌ تأكيد العضوية…</span>';
+    } else if (item.joinState === 'already') {
+      joinChip = '<span class="join-step-chip is-done">✓ عضو مسبقاً</span>';
+    } else if (item.joinState === 'joined') {
+      joinChip = '<span class="join-step-chip is-done">✓ الدخول الفعلي</span>';
+    } else if (item.joinState === 'failed') {
+      joinChip = '<span class="join-step-chip is-failed">✗ فشل الدخول</span>';
+    }
+
+    return `<div class="join-process-item ${toneClass}" data-join-account="${escapeHTML(item.account)}">
+      <div class="join-process-top">
+        <strong>${escapeHTML(accountNickname(item.account))} <small style="opacity:.7;font-weight:400;">(${escapeHTML(item.account)})${item.guildName ? ` · ${escapeHTML(item.guildName)}` : ''}</small></strong>
+        <span style="font-size:11px;font-weight:700;">${statusBadge}</span>
+      </div>
+      <div class="join-process-steps">${inviteChip}${captchaChip}${joinChip}</div>
+      ${item.message ? `<div class="join-process-msg">${escapeHTML(item.message)}</div>` : ''}
+    </div>`;
+  }).join('');
+}
+
+function clearJoinProcessList() {
+  state.joinProcesses.clear();
+  renderJoinProcessList();
+}
+
+$('#clearJoinProcessButton')?.addEventListener('click', clearJoinProcessList);
+
+// ============================================================================
+// Profile Section: Shared Guild Tags + Bulk Avatars/Banners + Nitro Check + Rotation
+// ============================================================================
+function selectedProfileAccounts() {
+  const connectedSet = new Set(state.clients.map((c) => c.name));
+  return [...state.profileSelectedAccounts].filter((name) => connectedSet.has(name));
+}
+
+function updateProfileSelectionBadge() {
+  const count = selectedProfileAccounts().length;
+  const badge = $('#profileSelectionBadge');
+  if (badge) badge.textContent = `${count} محدد`;
+  const removeBtn = $('#profileRemoveTagBtn');
+  if (removeBtn) removeBtn.disabled = count === 0 || state.profileBusy;
+}
+
+function renderProfileAccounts() {
+  const root = $('#profileAccountList');
+  if (!root) return;
+  const clients = state.clients || [];
+  if (!clients.length) {
+    root.innerHTML = '<div class="task-empty">لا توجد حسابات متصلة</div>';
+    updateProfileSelectionBadge();
+    return;
+  }
+  root.innerHTML = clients.map((client) => {
+    const checked = state.profileSelectedAccounts.has(client.name);
+    const nitro = state.profileNitroMap.get(client.name.toLocaleLowerCase());
+    const avatar = nitro?.avatar || client.avatar;
+    const avatarHtml = avatar ? `<img src="${escapeHTML(avatar)}" alt="" />` : escapeHTML((client.nickname || client.name || '?')[0].toUpperCase());
+    let nitroBadge = '';
+    if (nitro) {
+      nitroBadge = nitro.canSetBanner
+        ? `<span class="profile-mini-badge is-nitro">★ ${escapeHTML(nitro.label || 'Nitro')}</span>`
+        : `<span class="profile-mini-badge is-no-nitro">${escapeHTML(nitro.label || 'بدون نيترو')}</span>`;
+    }
+    const tagBadge = nitro?.primaryGuild?.tag
+      ? `<span class="profile-mini-badge is-tag">${escapeHTML(nitro.primaryGuild.tag)}</span>`
+      : '';
+    return `<label class="profile-account-item">
+      <input type="checkbox" value="${escapeHTML(client.name)}" ${checked ? 'checked' : ''} />
+      <span class="profile-account-avatar">${avatarHtml}</span>
+      <span class="profile-account-meta">
+        <strong>${escapeHTML(client.nickname || client.displayName || client.username || client.name)}</strong>
+        <span class="profile-account-badges">
+          <small style="opacity:.65;font-size:10.5px;">${escapeHTML(client.name)}</small>
+          ${nitroBadge}${tagBadge}
+        </span>
+      </span>
+    </label>`;
+  }).join('');
+
+  root.querySelectorAll('input[type="checkbox"]').forEach((input) => {
+    input.addEventListener('change', () => {
+      if (input.checked) state.profileSelectedAccounts.add(input.value);
+      else state.profileSelectedAccounts.delete(input.value);
+      updateProfileSelectionBadge();
+    });
+  });
+  updateProfileSelectionBadge();
+}
+
+async function checkProfileNitro() {
+  const accounts = selectedProfileAccounts().length ? selectedProfileAccounts() : state.clients.map((c) => c.name);
+  if (!accounts.length) {
+    feedback('#profileTagsFeedback', 'لا توجد حسابات متصلة للفحص.', 'error');
+    return;
+  }
+  const btn = $('#profileCheckNitroBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'جاري فحص النيترو...'; }
+  feedback('#profileTagsFeedback', `جاري فحص حالة النيترو لـ ${accounts.length} حساب...`);
+  try {
+    const data = await api('/api/profile/nitro/check', {
+      method: 'POST',
+      body: JSON.stringify({ accounts, force: true }),
+    });
+    for (const item of data.results || []) {
+      if (item?.name) state.profileNitroMap.set(item.name.toLocaleLowerCase(), item);
+    }
+    renderProfileAccounts();
+    const s = data.summary || {};
+    feedback('#profileTagsFeedback', `نتيجة الفحص: ${s.nitro || 0} نيترو (يدعم البنر) · ${s.noNitro || 0} بدون نيترو${s.failed ? ` · ${s.failed} فشل` : ''}`, s.failed ? 'pending' : 'success');
+    toast(`فحص النيترو: ${s.nitro || 0} مؤهل للبنر من أصل ${s.total || accounts.length}`, 'success');
+  } catch (error) {
+    feedback('#profileTagsFeedback', error.message || 'فشل فحص النيترو', 'error');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'فحص النيترو'; }
+  }
+}
+
+async function fetchProfileSharedTags() {
+  const accounts = selectedProfileAccounts();
+  if (!accounts.length) {
+    feedback('#profileTagsFeedback', 'حدد حساباً واحداً على الأقل أولاً.', 'error');
+    return;
+  }
+  const btn = $('#profileFetchTagsBtn');
+  const root = $('#profileSharedTagsList');
+  if (btn) { btn.disabled = true; btn.textContent = 'جاري البحث...'; }
+  feedback('#profileTagsFeedback', `جاري جلب التاقات المشتركة لـ ${accounts.length} حساب...`);
+  try {
+    const data = await api('/api/profile/tags/shared', {
+      method: 'POST',
+      body: JSON.stringify({ accounts }),
+    });
+    for (const summary of data.accountSummaries || []) {
+      if (!summary?.name) continue;
+      const key = summary.name.toLocaleLowerCase();
+      const prev = state.profileNitroMap.get(key) || {};
+      state.profileNitroMap.set(key, {
+        ...prev,
+        primaryGuild: summary.primaryGuild || prev.primaryGuild || null,
+        canSetBanner: summary.canSetBanner ?? prev.canSetBanner ?? false,
+        label: summary.nitroLabel || prev.label || '',
+        premiumType: summary.premiumType ?? prev.premiumType ?? 0,
+      });
+    }
+    renderProfileAccounts();
+    const tags = data.sharedTags || [];
+    state.profileSharedTags = tags;
+    if (!tags.length) {
+      if (root) root.innerHTML = `<div class="task-empty">لا توجد تاقات مشتركة بين الحسابات المحددة (${data.sharedGuildCount || 0} سيرفر مشترك).</div>`;
+      feedback('#profileTagsFeedback', 'لم يتم العثور على تاقات مشتركة مفعلة.', 'pending');
+    } else {
+      if (root) {
+        root.innerHTML = tags.map((t) => `<button type="button" class="profile-tag-btn" data-guild-id="${escapeHTML(t.guildId)}" data-tag-label="${escapeHTML(t.tag)}">
+          ${t.badgeUrl ? `<img src="${escapeHTML(t.badgeUrl)}" alt="" />` : t.guildIcon ? `<img src="${escapeHTML(t.guildIcon)}" alt="" />` : '🏷'}
+          <span>${escapeHTML(t.tag)}</span>
+          <small>${escapeHTML(t.guildName)} · ${t.count}/${t.total}</small>
+        </button>`).join('');
+        root.querySelectorAll('.profile-tag-btn').forEach((button) => {
+          button.addEventListener('click', () => applyProfileTag(button.dataset.guildId, button.dataset.tagLabel, true));
+        });
+      }
+      feedback('#profileTagsFeedback', `تم العثور على ${tags.length} تاق مشترك — اضغط أي تاق لوضعه تلقائياً لكل الحسابات المحددة.`, 'success');
+    }
+  } catch (error) {
+    feedback('#profileTagsFeedback', error.message || 'فشل جلب التاقات المشتركة', 'error');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'عرض التاقات المشتركة'; }
+  }
+}
+
+function upsertProfileTagProcess(event = {}) {
+  const account = String(event.account || '').trim();
+  if (!account) return;
+  state.profileTagProcesses.set(account.toLocaleLowerCase(), {
+    account,
+    status: event.status || 'running',
+    message: event.message || event.error || '',
+    at: event.at || Date.now(),
+  });
+  renderProfileTagProcesses();
+}
+
+function renderProfileTagProcesses() {
+  const wrap = $('#profileTagProcessWrap');
+  const root = $('#profileTagProcessList');
+  if (!root || !wrap) return;
+  const items = [...state.profileTagProcesses.values()];
+  wrap.hidden = items.length === 0;
+  root.innerHTML = items.map((item) => {
+    const cls = item.status === 'done' ? 'is-done' : item.status === 'failed' ? 'is-failed' : 'is-running';
+    const icon = item.status === 'done' ? '✓' : item.status === 'failed' ? '✗' : '◌';
+    return `<div class="profile-process-row ${cls}">
+      <strong>${icon} ${escapeHTML(accountNickname(item.account))} <small style="opacity:.65;font-weight:400;">(${escapeHTML(item.account)})</small></strong>
+      <span>${escapeHTML(item.message)}</span>
+    </div>`;
+  }).join('');
+}
+
+async function applyProfileTag(guildId, tagLabel, enabled = true) {
+  const accounts = selectedProfileAccounts();
+  if (!accounts.length) {
+    feedback('#profileTagsFeedback', 'حدد حساباً واحداً على الأقل أولاً.', 'error');
+    return;
+  }
+  state.profileBusy = true;
+  updateProfileSelectionBadge();
+  state.profileTagProcesses.clear();
+  for (const name of accounts) {
+    upsertProfileTagProcess({ account: name, status: 'running', message: enabled ? `جاري وضع التاق ${tagLabel || ''}...` : 'جاري إزالة التاق...' });
+  }
+  feedback('#profileTagsFeedback', enabled ? `جاري تطبيق التاق "${tagLabel}" على ${accounts.length} حساب...` : `جاري إزالة التاق عن ${accounts.length} حساب...`);
+  try {
+    const data = await api('/api/profile/tags/apply', {
+      method: 'POST',
+      body: JSON.stringify({ accounts, guildId, enabled }),
+    });
+    for (const r of data.results || []) {
+      upsertProfileTagProcess({
+        account: r.account,
+        status: r.ok ? 'done' : 'failed',
+        message: r.ok ? (enabled ? `تم وضع التاق ${tagLabel || ''}` : 'تمت إزالة التاق') : (r.error || 'فشل التطبيق'),
+      });
+      if (r.ok) {
+        const key = String(r.account).toLocaleLowerCase();
+        const prev = state.profileNitroMap.get(key) || {};
+        state.profileNitroMap.set(key, { ...prev, primaryGuild: r.primaryGuild || (enabled ? { guildId, enabled: true, tag: tagLabel } : null) });
+      }
+    }
+    renderProfileAccounts();
+    const s = data.summary || {};
+    feedback('#profileTagsFeedback', `تم التنفيذ: ${s.ok || 0} نجح · ${s.failed || 0} فشل`, s.failed ? 'pending' : 'success');
+    toast(enabled ? `تم وضع التاق لـ ${s.ok || 0}/${s.total || accounts.length} حساب` : `تمت إزالة التاق لـ ${s.ok || 0} حساب`, s.failed ? 'error' : 'success');
+  } catch (error) {
+    feedback('#profileTagsFeedback', error.message || 'فشل تطبيق التاق', 'error');
+  } finally {
+    state.profileBusy = false;
+    updateProfileSelectionBadge();
+  }
+}
+
+function fileToDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error(`Unable to read ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function uploadProfileMedia(kind, fileList) {
+  const files = [...(fileList || [])].filter((file) => file && /^image\/(png|jpeg|jpg|gif|webp)$/i.test(file.type));
+  if (!files.length) {
+    toast('اختر صور بصيغة PNG أو JPG أو GIF أو WEBP', 'error');
+    return;
+  }
+  const progress = $('#profileUploadProgress');
+  if (progress) {
+    progress.hidden = false;
+    progress.textContent = `جاري رفع 0 / ${files.length} صورة...`;
+  }
+  const batchSize = 5;
+  let uploadedTotal = 0;
+  let rejectedTotal = 0;
+  try {
+    for (let i = 0; i < files.length; i += batchSize) {
+      const slice = files.slice(i, i + batchSize);
+      const encoded = await Promise.all(slice.map(async (file) => ({
+        name: file.name,
+        dataUrl: await fileToDataUrl(file),
+      })));
+      const res = await api('/api/profile/media/upload', {
+        method: 'POST',
+        body: JSON.stringify({ kind, files: encoded }),
+      });
+      uploadedTotal += Number(res.savedCount) || 0;
+      rejectedTotal += Number(res.rejectedCount) || 0;
+      if (progress) {
+        progress.textContent = `جاري رفع ${Math.min(i + slice.length, files.length)} / ${files.length} صورة (تم حفظ ${uploadedTotal}${rejectedTotal ? ` · مرفوض ${rejectedTotal}` : ''})...`;
+      }
+    }
+    if (progress) {
+      progress.textContent = `اكتمل الرفع: تم حفظ ${uploadedTotal} ${kind === 'banners' ? 'بنر' : 'افتار'}${rejectedTotal ? ` · مرفوض ${rejectedTotal}` : ''}.`;
+    }
+    toast(`تم رفع ${uploadedTotal} ${kind === 'banners' ? 'بنر' : 'افتار'} بنجاح`, rejectedTotal ? '' : 'success');
+    await loadProfileMediaAndStatus();
+  } catch (error) {
+    if (progress) progress.textContent = `خطأ أثناء الرفع: ${error.message}`;
+    toast(error.message || 'فشل رفع الصور', 'error');
+  }
+}
+
+function formatDurationMs(ms) {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) return `${h}h ${m}m ${s}s`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+function applyProfileSnapshot(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') return;
+  state.profileSnapshot = snapshot;
+  const counts = snapshot.counts || state.profileMedia.counts || { avatars: 0, banners: 0 };
+  const rot = snapshot.rotation || {};
+
+  if ($('#profileAvatarCountBadge')) $('#profileAvatarCountBadge').textContent = `${counts.avatars || 0} صورة`;
+  if ($('#profileBannerCountBadge')) $('#profileBannerCountBadge').textContent = `${counts.banners || 0} صورة`;
+  if ($('#profileAvatarPreviewTotal')) $('#profileAvatarPreviewTotal').textContent = String(counts.avatars || 0);
+  if ($('#profileBannerPreviewTotal')) $('#profileBannerPreviewTotal').textContent = String(counts.banners || 0);
+
+  const badge = $('#profileRotationBadge');
+  if (badge) {
+    if (rot.running) {
+      badge.textContent = 'جاري التنفيذ...';
+      badge.className = 'soft-badge accent';
+    } else if (rot.active) {
+      badge.textContent = 'يعمل تلقائياً';
+      badge.className = 'soft-badge accent';
+    } else {
+      badge.textContent = 'متوقف';
+      badge.className = 'soft-badge';
+    }
+  }
+  if ($('#profileStopRotationBtn')) $('#profileStopRotationBtn').disabled = !rot.active;
+
+  const summary = $('#profileRotationSummary');
+  if (summary) {
+    const modeLabel = rot.orderMode === 'random' ? 'عشوائي بدون تكرار' : 'بالترتيب بدون تكرار';
+    const remA = rot.remaining?.avatars ?? counts.avatars ?? 0;
+    const remB = rot.remaining?.banners ?? counts.banners ?? 0;
+    summary.textContent = rot.active
+      ? `يعمل (${modeLabel}) · المتبقي قبل إعادة الدورة: ${remA} افتار / ${remB} بنر · حسابات: ${(rot.accounts || []).length}`
+      : `جاهز (${modeLabel}) · افتارات: ${counts.avatars || 0} (متبقي ${remA}) · بنرات: ${counts.banners || 0} (متبقي ${remB})`;
+  }
+
+  refreshProfileRotationCountdown();
+
+  const logRoot = $('#profileRotationProcessList');
+  if (logRoot) {
+    const results = Array.isArray(rot.lastResults) ? rot.lastResults : [];
+    logRoot.innerHTML = results.map((r) => {
+      const cls = !r.ok ? 'is-failed' : 'is-done';
+      const parts = [];
+      if (r.avatarChanged) parts.push(`افتار ✓ (${r.avatarFile || ''})`);
+      if (r.bannerChanged) parts.push(`بنر ✓ (${r.bannerFile || ''})`);
+      if (r.bannerSkipped) parts.push(`بنر تم تخطيه: ${r.bannerSkipReason || 'بدون نيترو'}`);
+      if (r.error) parts.push(r.error);
+      return `<div class="profile-process-row ${cls}">
+        <strong>${r.ok ? '✓' : '✗'} ${escapeHTML(accountNickname(r.account))} <small style="opacity:.65;font-weight:400;">(${escapeHTML(r.account)})</small></strong>
+        <span>${escapeHTML(parts.join(' · ') || 'تم التحديث')}</span>
+      </div>`;
+    }).join('');
+  }
+}
+
+function refreshProfileRotationCountdown() {
+  const el = $('#profileRotationCountdown');
+  if (!el) return;
+  const rot = state.profileSnapshot?.rotation;
+  if (!rot?.active || !rot?.nextAt) {
+    el.textContent = '';
+    return;
+  }
+  const remain = rot.nextAt - Date.now();
+  el.textContent = remain > 0 ? `التغيير القادم بعد: ${formatDurationMs(remain)}` : 'جاري جدولة الدفعة...';
+}
+
+function renderProfileMediaPreviews() {
+  const renderGrid = (kind, items, gridId) => {
+    const root = $(gridId);
+    if (!root) return;
+    if (!items.length) {
+      root.innerHTML = `<div class="task-empty" style="grid-column:1/-1;font-size:11px;">لا توجد ${kind === 'banners' ? 'بنرات' : 'افتارات'} مرفوعة</div>`;
+      return;
+    }
+    root.innerHTML = items.map((item) => `<div class="profile-thumb ${kind === 'banners' ? 'is-banner' : ''}" title="${escapeHTML(item.originalName || '')}">
+      <img src="${escapeHTML(item.url)}" loading="lazy" alt="" />
+      <button type="button" class="profile-thumb-del" data-del-kind="${kind}" data-del-id="${escapeHTML(item.id)}" aria-label="حذف">×</button>
+    </div>`).join('');
+    root.querySelectorAll('.profile-thumb-del').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        try {
+          await api(`/api/profile/media/${encodeURIComponent(btn.dataset.delKind)}/${encodeURIComponent(btn.dataset.delId)}`, { method: 'DELETE' });
+          await loadProfileMediaAndStatus();
+        } catch (error) {
+          toast(error.message || 'فشل الحذف', 'error');
+        }
+      });
+    });
+  };
+  renderGrid('avatars', state.profileMedia.avatars || [], '#profileAvatarThumbGrid');
+  renderGrid('banners', state.profileMedia.banners || [], '#profileBannerThumbGrid');
+}
+
+async function loadProfileMediaAndStatus() {
+  try {
+    const [mediaData, statusData] = await Promise.all([
+      api('/api/profile/media?limit=60'),
+      api('/api/profile/status'),
+    ]);
+    state.profileMedia = {
+      avatars: mediaData.avatars || [],
+      banners: mediaData.banners || [],
+      counts: mediaData.counts || { avatars: 0, banners: 0 },
+    };
+    if (statusData?.nitro && typeof statusData.nitro === 'object') {
+      for (const [k, v] of Object.entries(statusData.nitro)) {
+        state.profileNitroMap.set(k.toLocaleLowerCase(), v);
+      }
+      renderProfileAccounts();
+    }
+    applyProfileSnapshot(statusData || mediaData.snapshot);
+    renderProfileMediaPreviews();
+    state.profileLoaded = true;
+  } catch (error) {
+    console.warn('[profile] load failed:', error);
+  }
+}
+
+function getProfileIntervalMs() {
+  const val = Math.max(1, Number($('#profileIntervalValue')?.value || 24));
+  const unit = $('#profileIntervalUnit')?.value || 'hours';
+  return unit === 'minutes' ? val * 60 * 1000 : val * 60 * 60 * 1000;
+}
+
+async function startProfileRotation() {
+  const accounts = selectedProfileAccounts();
+  if (!accounts.length) {
+    toast('حدد حساباً واحداً على الأقل أولاً', 'error');
+    return;
+  }
+  const intervalMs = getProfileIntervalMs();
+  const orderMode = $('#profileOrderMode')?.value === 'random' ? 'random' : 'sequential';
+  const applyAvatar = Boolean($('#profileApplyAvatarChk')?.checked);
+  const applyBanner = Boolean($('#profileApplyBannerChk')?.checked);
+  try {
+    const res = await api('/api/profile/rotation/start', {
+      method: 'POST',
+      body: JSON.stringify({ accounts, intervalMs, orderMode, applyAvatar, applyBanner, runImmediately: true }),
+    });
+    applyProfileSnapshot(res.snapshot);
+    toast('تم بدء التدوير التلقائي بنجاح', 'success');
+  } catch (error) {
+    toast(error.message || 'فشل بدء التدوير', 'error');
+  }
+}
+
+async function stopProfileRotation() {
+  try {
+    const res = await api('/api/profile/rotation/stop', { method: 'POST', body: '{}' });
+    applyProfileSnapshot(res.snapshot);
+    toast('تم إيقاف التدوير التلقائي', 'success');
+  } catch (error) {
+    toast(error.message || 'فشل إيقاف التدوير', 'error');
+  }
+}
+
+async function runProfileRotationNow() {
+  const accounts = selectedProfileAccounts();
+  if (!accounts.length) {
+    toast('حدد حساباً واحداً على الأقل أولاً', 'error');
+    return;
+  }
+  const orderMode = $('#profileOrderMode')?.value === 'random' ? 'random' : 'sequential';
+  const applyAvatar = Boolean($('#profileApplyAvatarChk')?.checked);
+  const applyBanner = Boolean($('#profileApplyBannerChk')?.checked);
+  const btn = $('#profileRunNowBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'جاري التغيير...'; }
+  try {
+    const res = await api('/api/profile/rotation/run-now', {
+      method: 'POST',
+      body: JSON.stringify({ accounts, orderMode, applyAvatar, applyBanner }),
+    });
+    applyProfileSnapshot(res.snapshot);
+    toast('تم تطبيق الدفعة على الحسابات المحددة', 'success');
+  } catch (error) {
+    toast(error.message || 'فشل تطبيق الدفعة', 'error');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'تغيير الآن (دفعة واحدة)'; }
+  }
+}
+
+function initProfile() {
+  $('#profileSelectAllBtn')?.addEventListener('click', () => {
+    state.clients.forEach((c) => state.profileSelectedAccounts.add(c.name));
+    renderProfileAccounts();
+  });
+  $('#profileClearSelectionBtn')?.addEventListener('click', () => {
+    state.profileSelectedAccounts.clear();
+    renderProfileAccounts();
+  });
+  $('#profileCheckNitroBtn')?.addEventListener('click', checkProfileNitro);
+  $('#profileFetchTagsBtn')?.addEventListener('click', fetchProfileSharedTags);
+  $('#profileRemoveTagBtn')?.addEventListener('click', () => applyProfileTag(null, '', false));
+  $('#profileClearTagProcessBtn')?.addEventListener('click', () => {
+    state.profileTagProcesses.clear();
+    renderProfileTagProcesses();
+  });
+
+  $('#profileUploadAvatarsBtn')?.addEventListener('click', () => $('#profileAvatarsFileInput')?.click());
+  $('#profileUploadBannersBtn')?.addEventListener('click', () => $('#profileBannersFileInput')?.click());
+  $('#profileAvatarsFileInput')?.addEventListener('change', (e) => {
+    uploadProfileMedia('avatars', e.target.files);
+    e.target.value = '';
+  });
+  $('#profileBannersFileInput')?.addEventListener('change', (e) => {
+    uploadProfileMedia('banners', e.target.files);
+    e.target.value = '';
+  });
+
+  document.querySelectorAll('[data-profile-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('[data-profile-preset]').forEach((b) => b.classList.toggle('is-active', b === btn));
+      const raw = btn.dataset.profilePreset || '24h';
+      const num = parseInt(raw, 10) || 24;
+      if ($('#profileIntervalValue')) $('#profileIntervalValue').value = String(num);
+      if ($('#profileIntervalUnit')) {
+        $('#profileIntervalUnit').value = raw.endsWith('m') ? 'minutes' : 'hours';
+        $('#profileIntervalUnit').dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    });
+  });
+
+  $('#profileStartRotationBtn')?.addEventListener('click', startProfileRotation);
+  $('#profileStopRotationBtn')?.addEventListener('click', stopProfileRotation);
+  $('#profileRunNowBtn')?.addEventListener('click', runProfileRotationNow);
+
+  $('#profileClearAvatarsBtn')?.addEventListener('click', async () => {
+    if (!window.confirm('هل تريد مسح جميع الافتارات المرفوعة؟')) return;
+    await api('/api/profile/media/clear', { method: 'POST', body: JSON.stringify({ kind: 'avatars' }) });
+    await loadProfileMediaAndStatus();
+  });
+  $('#profileClearBannersBtn')?.addEventListener('click', async () => {
+    if (!window.confirm('هل تريد مسح جميع البنرات المرفوعة؟')) return;
+    await api('/api/profile/media/clear', { method: 'POST', body: JSON.stringify({ kind: 'banners' }) });
+    await loadProfileMediaAndStatus();
+  });
+
+  setInterval(refreshProfileRotationCountdown, 1000);
+}
+initProfile();
+
