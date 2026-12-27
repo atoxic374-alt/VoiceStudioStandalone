@@ -5456,10 +5456,13 @@ async function connectOne(token, name) {
       async () => {
         // Validate through REST first. Revoked tokens fail here without allocating
         // a Gateway/WebSocket session, which is much cheaper during bulk restore.
+        const preflightHeaders = Object.fromEntries(
+          Object.entries(clientOptions.http?.headers || {}).filter(([, value]) => value !== undefined)
+        );
         const response = await fetch('https://discord.com/api/v10/users/@me', {
           headers: {
+            ...preflightHeaders,
             Authorization: normalizedToken,
-            ...(clientOptions.http?.headers || {}),
           },
           signal: AbortSignal.timeout(DISCORD_PREFLIGHT_TIMEOUT_MS),
         });
@@ -7464,7 +7467,11 @@ async function discordUserRest(accountName, endpoint, options = {}) {
     throw new Error(`Account is not connected: ${accountName}`);
   }
   const method = String(options.method || 'GET').toUpperCase();
+  const clientHeaders = Object.fromEntries(
+    Object.entries(found.entry?.client?.options?.http?.headers || {}).filter(([, value]) => value !== undefined)
+  );
   const headers = {
+    ...clientHeaders,
     Authorization: found.entry.token,
     ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
     ...(options.headers || {}),

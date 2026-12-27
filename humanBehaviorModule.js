@@ -40,12 +40,17 @@ const PROFILE_CATALOG = [
   {
     id: 'win10-discord-130',
     os: 'Windows',
-    osVersion: '10',
+    osVersion: '10.0.19045',
+    osArch: 'x64',
+    appArch: 'x64',
+    osSdkVersion: '19045',
     browser: 'Discord Client',
-    browserVersion: '1.0.9175',
+    clientVersion: '1.0.9175',
+    browserVersion: '33.2.0',
     browserUserAgent:
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) discord/1.0.9175 Chrome/130.0.6723.137 Electron/33.2.0 Safari/537.36',
     clientBuildNumber: 348920,
+    hasClientMods: false,
     locale: 'ar',
     timezone: 'Africa/Cairo',
     releaseChannel: 'stable',
@@ -164,8 +169,78 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, delay));
 }
 
-function buildSuperProperties(profile) {
+function buildAcceptLanguage(locale = 'en-US') {
+  const raw = String(locale || 'en-US').trim() || 'en-US';
+  const lower = raw.toLowerCase();
+  if (lower === 'ar' || lower.startsWith('ar-')) {
+    return raw === 'ar' ? 'ar,en-US;q=0.9,en;q=0.8' : `${raw},ar;q=0.9,en-US;q=0.8,en;q=0.7`;
+  }
+  if (lower === 'en-us') return 'en-US,en;q=0.9';
+  if (lower === 'en') return 'en,en-US;q=0.9';
+  const baseLang = raw.split('-')[0];
+  if (baseLang && baseLang.toLowerCase() !== 'en') {
+    return `${raw},${baseLang};q=0.9,en-US;q=0.8,en;q=0.7`;
+  }
+  return `${raw},${baseLang || 'en'};q=0.9,en-US;q=0.8`;
+}
+
+function resolveSecChUaPlatform(osName = '') {
+  const lower = String(osName || '').toLowerCase();
+  if (lower.includes('mac')) return '"macOS"';
+  if (lower.includes('linux')) return '"Linux"';
+  if (lower.includes('android')) return '"Android"';
+  if (lower.includes('ios')) return '"iOS"';
+  return '"Windows"';
+}
+
+function buildSecChUaHeaders(profile, options = {}) {
   const p = profile || PROFILE_CATALOG[0];
+  const browser = String(p.browser || '').trim();
+  const browserLower = browser.toLowerCase();
+  const ua = String(p.browserUserAgent || '');
+  const includeUndefinedClear = Boolean(options.includeUndefinedClear);
+  const mobile = String(p.platform || '').toLowerCase() === 'mobile' ? '?1' : '?0';
+  const platform = resolveSecChUaPlatform(p.os);
+
+  if (browserLower === 'chrome') {
+    const major = String(p.browserVersion || '').split('.')[0] || (ua.match(/Chrome\/(\d+)/i)?.[1] || '131');
+    return {
+      'sec-ch-ua': `"Google Chrome";v="${major}", "Chromium";v="${major}", "Not_A Brand";v="24"`,
+      'sec-ch-ua-mobile': mobile,
+      'sec-ch-ua-platform': platform,
+    };
+  }
+  if (browserLower === 'edge') {
+    const major = String(p.browserVersion || '').split('.')[0] || (ua.match(/Edg\/(\d+)/i)?.[1] || '131');
+    return {
+      'sec-ch-ua': `"Microsoft Edge";v="${major}", "Chromium";v="${major}", "Not_A Brand";v="24"`,
+      'sec-ch-ua-mobile': mobile,
+      'sec-ch-ua-platform': platform,
+    };
+  }
+  if (browserLower === 'discord client') {
+    const major = ua.match(/Chrome\/(\d+)/i)?.[1] || '130';
+    return {
+      'sec-ch-ua': `"Not?A_Brand";v="99", "Chromium";v="${major}"`,
+      'sec-ch-ua-mobile': '?0',
+      'sec-ch-ua-platform': platform,
+    };
+  }
+
+  // Firefox and Safari do not send Sec-CH-UA headers.
+  if (includeUndefinedClear) {
+    return {
+      'sec-ch-ua': undefined,
+      'sec-ch-ua-mobile': undefined,
+      'sec-ch-ua-platform': undefined,
+    };
+  }
+  return {};
+}
+
+function buildSuperPropertiesObject(profile) {
+  const p = profile || PROFILE_CATALOG[0];
+  const isDiscordClient = String(p.browser || '').toLowerCase() === 'discord client';
   const payload = {
     os: p.os,
     browser: p.browser,
@@ -182,17 +257,30 @@ function buildSuperProperties(profile) {
     client_build_number: Number(p.clientBuildNumber) || 348920,
     client_event_source: null,
   };
-  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
+  if (isDiscordClient) {
+    if (p.clientVersion) payload.client_version = p.clientVersion;
+    if (p.osArch) payload.os_arch = p.osArch;
+    if (p.appArch) payload.app_arch = p.appArch;
+    if (p.osSdkVersion) payload.os_sdk_version = p.osSdkVersion;
+    if (p.hasClientMods !== undefined) payload.has_client_mods = Boolean(p.hasClientMods);
+  }
+  return payload;
 }
 
-function buildHeadersForProfile(profile, extraHeaders = {}) {
+function buildSuperProperties(profile) {
+  return Buffer.from(JSON.stringify(buildSuperPropertiesObject(profile)), 'utf8').toString('base64');
+}
+
+function buildHeadersForProfile(profile, extraHeaders = {}, options = {}) {
   const p = profile || PROFILE_CATALOG[0];
+  const secChHeaders = buildSecChUaHeaders(p, options);
   const headers = {
     'User-Agent': p.browserUserAgent,
-    'Accept-Language': p.locale === 'ar' ? 'ar,en-US;q=0.9,en;q=0.8' : 'en-US,en;q=0.9',
-    'X-Super-Properties': buildSuperProperties(p),
-    'X-Discord-Locale': p.locale || 'en-US',
-    'X-Discord-Timezone': p.timezone || 'UTC',
+    'accept-language': buildAcceptLanguage(p.locale || 'en-US'),
+    'x-super-properties': buildSuperProperties(p),
+    'x-discord-locale': p.locale || 'en-US',
+    'x-discord-timezone': p.timezone || 'UTC',
+    ...secChHeaders,
     ...(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {}),
   };
   return headers;
@@ -469,15 +557,55 @@ class ClientProfileStore {
     }
   }
 
-  _pickCatalogEntry(accountKey) {
+  _pickCatalogEntry(accountKey, hints = {}) {
     const digest = hashKey(accountKey);
-    const num = parseInt(digest.slice(0, 8), 16);
-    const idx = num % this.catalog.length;
-    const base = { ...this.catalog[idx] };
+    let base = null;
+    if (hints.profileId) {
+      base = this.catalog.find((entry) => entry.id === hints.profileId) || null;
+    }
+    if (!base && (hints.browser || hints.os) && !hints.browserUserAgent) {
+      const wantBrowser = hints.browser ? String(hints.browser).toLowerCase() : null;
+      const wantOs = hints.os ? String(hints.os).toLowerCase() : null;
+      base =
+        this.catalog.find(
+          (entry) =>
+            (!wantBrowser || entry.browser.toLowerCase() === wantBrowser) &&
+            (!wantOs || entry.os.toLowerCase() === wantOs)
+        ) || null;
+    }
+    if (!base) {
+      const num = parseInt(digest.slice(0, 8), 16);
+      const idx = num % this.catalog.length;
+      base = this.catalog[idx];
+    }
+    const picked = { ...base };
     // إزاحة بسيطة في رقم البناء لكل حساب لإضفاء تباين طفيف ومتسق
     const buildOffset = parseInt(digest.slice(8, 12), 16) % 250;
-    base.clientBuildNumber = (Number(base.clientBuildNumber) || 348920) + buildOffset;
-    return base;
+    picked.clientBuildNumber = (Number(picked.clientBuildNumber) || 348920) + buildOffset;
+    return picked;
+  }
+
+  _normalizeStoredProfile(profile) {
+    if (!profile || typeof profile !== 'object') return profile;
+    if (String(profile.browser || '').toLowerCase() === 'discord client') {
+      const ua = String(profile.browserUserAgent || '');
+      const electronVer = ua.match(/Electron\/([\d.]+)/i)?.[1];
+      const discordVer = ua.match(/discord\/([\d.]+)/i)?.[1];
+      if (!profile.clientVersion && (discordVer || profile.browserVersion)) {
+        profile.clientVersion = discordVer || profile.browserVersion;
+      }
+      if (electronVer && profile.browserVersion === profile.clientVersion) {
+        profile.browserVersion = electronVer;
+      }
+      if (profile.os === 'Windows' && profile.osVersion === '10') {
+        profile.osVersion = '10.0.19045';
+      }
+      if (!profile.osArch) profile.osArch = 'x64';
+      if (!profile.appArch) profile.appArch = 'x64';
+      if (!profile.osSdkVersion && profile.os === 'Windows') profile.osSdkVersion = '19045';
+      if (profile.hasClientMods === undefined) profile.hasClientMods = false;
+    }
+    return profile;
   }
 
   getOrCreateProfile(accountKey, hints = {}) {
@@ -485,16 +613,22 @@ class ClientProfileStore {
     const keyHash = normalizeAccountKey(key);
 
     if (!this.profiles[keyHash]) {
-      const picked = this._pickCatalogEntry(key);
+      const picked = this._pickCatalogEntry(key, hints);
+      const hasCustomUa = Boolean(hints.browserUserAgent);
       this.profiles[keyHash] = {
         keyHash,
         profileId: picked.id,
-        os: hints.os || picked.os,
-        osVersion: hints.osVersion || picked.osVersion,
-        browser: hints.browser || picked.browser,
-        browserVersion: hints.browserVersion || picked.browserVersion,
+        os: hasCustomUa ? (hints.os || picked.os) : picked.os,
+        osVersion: hasCustomUa ? (hints.osVersion || picked.osVersion) : (hints.osVersion || picked.osVersion),
+        ...(picked.osArch ? { osArch: picked.osArch } : {}),
+        ...(picked.appArch ? { appArch: picked.appArch } : {}),
+        ...(picked.osSdkVersion ? { osSdkVersion: picked.osSdkVersion } : {}),
+        browser: hasCustomUa ? (hints.browser || picked.browser) : picked.browser,
+        ...(picked.clientVersion ? { clientVersion: hints.clientVersion || picked.clientVersion } : {}),
+        browserVersion: hasCustomUa ? (hints.browserVersion || picked.browserVersion) : picked.browserVersion,
         browserUserAgent: hints.browserUserAgent || picked.browserUserAgent,
         clientBuildNumber: hints.clientBuildNumber || picked.clientBuildNumber,
+        ...(picked.hasClientMods !== undefined ? { hasClientMods: picked.hasClientMods } : {}),
         locale: hints.locale || picked.locale,
         timezone: hints.timezone || picked.timezone,
         releaseChannel: hints.releaseChannel || picked.releaseChannel,
@@ -506,9 +640,13 @@ class ClientProfileStore {
       };
       this._save();
     } else {
+      this._normalizeStoredProfile(this.profiles[keyHash]);
       this.profiles[keyHash].lastUsedAt = new Date().toISOString();
       if (hints.timezone && !this.profiles[keyHash].timezone) {
         this.profiles[keyHash].timezone = hints.timezone;
+      }
+      if (hints.locale && !this.profiles[keyHash].locale) {
+        this.profiles[keyHash].locale = hints.locale;
       }
       this._save();
     }
@@ -581,12 +719,21 @@ class ClientProfileStore {
     const cookieHeader = cookieParts.length > 0 ? cookieParts.join('; ') : (sessionCtx.cookies?.rawHeader || '');
     const contextHeader = Buffer.from(JSON.stringify(sessionCtx.contextProperties || {}), 'utf8').toString('base64');
 
-    const mergedHeaders = buildHeadersForProfile(profile, {
-      ...(cookieHeader ? { Cookie: cookieHeader } : {}),
-      ...(contextHeader ? { 'X-Context-Properties': contextHeader } : {}),
-      ...(baseOptions.http && baseOptions.http.headers ? baseOptions.http.headers : {}),
-      ...(baseOptions.headers || {}),
-    });
+    const superProperties = {
+      ...buildSuperPropertiesObject(profile),
+      ...(baseOptions.ws && baseOptions.ws.properties ? baseOptions.ws.properties : {}),
+    };
+
+    const mergedHeaders = buildHeadersForProfile(
+      profile,
+      {
+        ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+        ...(contextHeader ? { 'X-Context-Properties': contextHeader } : {}),
+        ...(baseOptions.http && baseOptions.http.headers ? baseOptions.http.headers : {}),
+        ...(baseOptions.headers || {}),
+      },
+      { includeUndefinedClear: true }
+    );
 
     return {
       ...baseOptions,
@@ -597,6 +744,7 @@ class ClientProfileStore {
       },
       ws: {
         ...(baseOptions.ws || {}),
+        properties: superProperties,
         headers: {
           ...(baseOptions.ws && baseOptions.ws.headers ? baseOptions.ws.headers : {}),
           'User-Agent': profile.browserUserAgent,
@@ -633,6 +781,28 @@ class ClientProfileStore {
     if (ctxStore && typeof ctxStore.migrate === 'function') {
       if (ctxStore.migrate(oldAccountKey, newAccountKey)) {
         changed = true;
+      }
+      const survivingProfile = this.profiles?.[toKey];
+      const migratedCtx = ctxStore.contexts?.[toKey];
+      if (survivingProfile && migratedCtx) {
+        let ctxSynced = false;
+        if (survivingProfile.profileId && migratedCtx.profileId !== survivingProfile.profileId) {
+          migratedCtx.profileId = survivingProfile.profileId;
+          ctxSynced = true;
+        }
+        if (migratedCtx.contextProperties && typeof migratedCtx.contextProperties === 'object') {
+          if (survivingProfile.locale && migratedCtx.contextProperties.locale !== survivingProfile.locale) {
+            migratedCtx.contextProperties.locale = survivingProfile.locale;
+            ctxSynced = true;
+          }
+          if (survivingProfile.timezone && migratedCtx.contextProperties.timezone !== survivingProfile.timezone) {
+            migratedCtx.contextProperties.timezone = survivingProfile.timezone;
+            ctxSynced = true;
+          }
+        }
+        if (ctxSynced && typeof ctxStore._save === 'function') {
+          ctxStore._save();
+        }
       }
     }
 
@@ -999,8 +1169,11 @@ function createHumanBehaviorSuite(options = {}) {
     normalJitterDelay,
     logNormalDelay,
     exponentialBackoffDelay,
+    buildSuperPropertiesObject,
     buildSuperProperties,
     buildHeadersForProfile,
+    buildSecChUaHeaders,
+    buildAcceptLanguage,
     isNonRetryableAuthError,
   };
 }
@@ -1020,7 +1193,10 @@ module.exports = {
   normalJitterDelay,
   logNormalDelay,
   exponentialBackoffDelay,
+  buildSuperPropertiesObject,
   buildSuperProperties,
   buildHeadersForProfile,
+  buildSecChUaHeaders,
+  buildAcceptLanguage,
   isNonRetryableAuthError,
 };

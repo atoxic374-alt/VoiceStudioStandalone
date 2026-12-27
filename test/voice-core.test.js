@@ -3147,3 +3147,116 @@ test('server client device binding validates records, enforces bound device, and
   assert.equal(out.rebindAfterRotateStatus, 200);
   assert.equal(out.finalStatus.clientBound, true);
 });
+
+test('browser and device profile data stays consistent across ws.properties, HTTP headers, and Client options', (t) => {
+  const { Client } = require('@lng2004/discord.js-selfbot-v13');
+  const {
+    createHumanBehaviorSuite,
+    PROFILE_CATALOG,
+    buildHeadersForProfile,
+    buildSuperPropertiesObject,
+  } = require('../humanBehaviorModule');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-consistency-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const suite = createHumanBehaviorSuite({ dataDir: tmpDir });
+
+  for (const entry of PROFILE_CATALOG) {
+    const accountKey = `acct-${entry.id}`;
+    const opts = suite.profileStore.makeClientOptions(accountKey, {}, { profileId: entry.id });
+    const profile = opts.__humanProfile;
+    const decodedSuper = JSON.parse(Buffer.from(opts.http.headers['x-super-properties'], 'base64').toString('utf8'));
+    const expectedSuper = buildSuperPropertiesObject(profile);
+
+    assert.deepEqual(decodedSuper, expectedSuper, `${entry.id}: x-super-properties must match profile`);
+    assert.deepEqual(opts.ws.properties, expectedSuper, `${entry.id}: ws.properties must match x-super-properties`);
+    assert.equal(opts.http.headers['User-Agent'], profile.browserUserAgent);
+    assert.equal(opts.ws.headers['User-Agent'], profile.browserUserAgent);
+    assert.equal(opts.http.headers['x-discord-locale'], profile.locale);
+    assert.equal(opts.http.headers['x-discord-timezone'], profile.timezone);
+    assert.ok(opts.http.headers['accept-language'].toLowerCase().startsWith(profile.locale.toLowerCase()));
+
+    // No uppercase duplicate keys colliding with discord.js-selfbot-v13 APIRequest lowercase defaults
+    assert.equal(opts.http.headers['X-Super-Properties'], undefined);
+    assert.equal(opts.http.headers['Accept-Language'], undefined);
+    assert.equal(opts.http.headers['X-Discord-Locale'], undefined);
+    assert.equal(opts.http.headers['X-Discord-Timezone'], undefined);
+
+    if (entry.browser === 'Safari' || entry.browser === 'Firefox') {
+      assert.equal('sec-ch-ua' in opts.http.headers, true);
+      assert.equal(opts.http.headers['sec-ch-ua'], undefined);
+      assert.equal(opts.http.headers['sec-ch-ua-platform'], undefined);
+      const standaloneHeaders = buildHeadersForProfile(profile);
+      assert.equal('sec-ch-ua' in standaloneHeaders, false, `${entry.id}: standalone fetch headers must omit undefined sec-ch-ua`);
+    } else {
+      assert.ok(opts.http.headers['sec-ch-ua'], `${entry.id}: Chromium-based profile should include sec-ch-ua`);
+      const expectedPlatform = entry.os === 'Mac OS X' ? '"macOS"' : '"Windows"';
+      assert.equal(opts.http.headers['sec-ch-ua-platform'], expectedPlatform);
+    }
+
+    // Verify discord.js-selfbot-v13 Client preserves matching ws.properties
+    const client = new Client(opts);
+    try {
+      assert.equal(client.options.ws.properties.os, profile.os);
+      assert.equal(client.options.ws.properties.browser, profile.browser);
+      assert.equal(client.options.ws.properties.os_version, profile.osVersion);
+      assert.equal(client.options.ws.properties.browser_version, profile.browserVersion);
+      assert.equal(client.options.ws.properties.browser_user_agent, profile.browserUserAgent);
+      assert.equal(client.options.ws.properties.system_locale, profile.locale);
+      assert.equal(client.options.ws.properties.client_build_number, profile.clientBuildNumber);
+    } finally {
+      client.destroy();
+    }
+  }
+});
+
+test('profileStore keeps legacy Discord Client profiles and migration contexts consistent', (t) => {
+  const { createHumanBehaviorSuite, normalizeAccountKey } = require('../humanBehaviorModule');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-migrate-sync-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const legacyKey = normalizeAccountKey('legacy-discord');
+  fs.writeFileSync(
+    path.join(tmpDir, 'discord-client-profiles.json'),
+    JSON.stringify({
+      profiles: {
+        [legacyKey]: {
+          keyHash: legacyKey,
+          profileId: 'win10-discord-130',
+          os: 'Windows',
+          osVersion: '10',
+          browser: 'Discord Client',
+          browserVersion: '1.0.9175',
+          browserUserAgent:
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) discord/1.0.9175 Chrome/130.0.6723.137 Electron/33.2.0 Safari/537.36',
+          clientBuildNumber: 348920,
+          locale: 'ar',
+          timezone: 'Africa/Cairo',
+        },
+      },
+    }),
+    'utf8'
+  );
+
+  const suite = createHumanBehaviorSuite({ dataDir: tmpDir });
+  const normalized = suite.profileStore.getOrCreateProfile('legacy-discord');
+  assert.equal(normalized.clientVersion, '1.0.9175');
+  assert.equal(normalized.browserVersion, '33.2.0');
+  assert.equal(normalized.osVersion, '10.0.19045');
+  assert.equal(normalized.osArch, 'x64');
+
+  // Migrating into an existing target account must keep profileStore and contextStore aligned
+  suite.profileStore.getOrCreateProfile('target-acct', { profileId: 'macos-safari-18' });
+  suite.contextStore.getOrCreateContext('target-acct', suite.profileStore.getOrCreateProfile('target-acct'));
+  suite.profileStore.getOrCreateProfile('temp-acct', { profileId: 'win11-edge-131' });
+  suite.contextStore.getOrCreateContext('temp-acct', suite.profileStore.getOrCreateProfile('temp-acct'));
+
+  assert.equal(suite.profileStore.migrateAccountName('temp-acct', 'target-acct'), true);
+  const targetProfile = suite.profileStore.getOrCreateProfile('target-acct');
+  const targetCtx = suite.contextStore.getOrCreateContext('target-acct', targetProfile);
+  assert.equal(targetProfile.profileId, 'macos-safari-18');
+  assert.equal(targetCtx.profileId, targetProfile.profileId);
+  assert.equal(targetCtx.contextProperties.locale, targetProfile.locale);
+  assert.equal(targetCtx.contextProperties.timezone, targetProfile.timezone);
+});
