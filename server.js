@@ -166,9 +166,30 @@ function getBuildVersion() {
   }).join('|')).digest('hex').slice(0, 16);
 }
 
+// Event logs keep the current file and one older one, so they cannot fill the disk.
+const MAX_EVENT_LOG_BYTES = 5 * 1024 * 1024;
+function appendEventLog(file, record) {
+  const line = `${JSON.stringify(record)}\n`;
+  const size = fs.statSync(file, { throwIfNoEntry: false })?.size || 0;
+  if (size && size + Buffer.byteLength(line) > MAX_EVENT_LOG_BYTES) fs.renameSync(file, file.replace(/\.log$/, '.old.log'));
+  fs.appendFileSync(file, line, { mode: 0o600 });
+}
+// The last records, oldest first. A line cut off by a crash is skipped.
+function readEventLog(file, count) {
+  let handle;
+  try { handle = fs.openSync(file, 'r'); } catch { return []; }
+  try {
+    const { size } = fs.fstatSync(handle);
+    const buffer = Buffer.alloc(Math.min(size, 1024 * 1024));
+    fs.readSync(handle, buffer, 0, buffer.length, size - buffer.length);
+    return buffer.toString('utf8').split('\n').filter(Boolean).flatMap((line) => {
+      try { return [JSON.parse(line)]; } catch { return []; }
+    }).slice(-count);
+  } finally { fs.closeSync(handle); }
+}
 function logMediaEvent(level, event, details = {}) {
   const record = { time: new Date().toISOString(), level, event, ...details };
-  try { fs.appendFileSync(MEDIA_LOG_FILE, `${JSON.stringify(record)}\n`, { mode: 0o600 }); } catch (error) { console.warn('[media-log] write failed:', error.message); }
+  try { appendEventLog(MEDIA_LOG_FILE, record); } catch (error) { console.warn('[media-log] write failed:', error.message); }
   if (level === 'error') console.warn(`[media:${event}]`, details.error || details.stage || 'operation failed');
 }
 function safeErrorSummary(error) {
@@ -594,8 +615,10 @@ app.use(helmet({
   crossOriginEmbedderPolicy: false,
   contentSecurityPolicy: { directives: { defaultSrc: ["'self'"], scriptSrc: ["'self'"], styleSrc: ["'self'", "'unsafe-inline'"], imgSrc: ["'self'", 'data:', 'https:'], connectSrc: ["'self'"], fontSrc: ["'self'", 'https:', 'data:'], objectSrc: ["'none'"], baseUri: ["'self'"], frameAncestors: ["'none'"] } },
 }));
-app.use('/api/profile/media/upload', express.json({ limit: '25mb' }));
-app.use(express.json({ limit: '1mb' }));
+const PROFILE_UPLOAD_PATH = '/api/profile/media/upload';
+const parseJsonBody = express.json({ limit: '1mb' });
+// Uploads may be larger, but their body is only read after the login check below.
+app.use((req, res, next) => (req.path === PROFILE_UPLOAD_PATH ? next() : parseJsonBody(req, res, next)));
 app.use(express.static(path.join(__dirname, 'public'), { extensions: ['html'] }));
 
 // This standalone app intentionally keeps tokens in memory only.
@@ -1245,13 +1268,14 @@ function loadPlayingSessions() {
   }
   return [...sessions.values()];
 }
-function logPlayingEvent(event, details = {}) { const record = { time: new Date().toISOString(), event, ...details }; playingEvents.unshift(record); playingEvents.splice(500); try { fs.appendFileSync(PLAYING_LOG_FILE, `${JSON.stringify(record)}\n`, { mode: 0o600 }); } catch {} emitLive(`playing.${event}`, details); }
-function readPlayingEvents() { try { return fs.readFileSync(PLAYING_LOG_FILE, 'utf8').trim().split('\n').filter(Boolean).slice(-500).reverse().map((line) => JSON.parse(line)); } catch { return [...playingEvents]; } }
+function logPlayingEvent(event, details = {}) { const record = { time: new Date().toISOString(), event, ...details }; playingEvents.unshift(record); playingEvents.splice(500); try { appendEventLog(PLAYING_LOG_FILE, record); } catch {} emitLive(`playing.${event}`, details); }
+function readPlayingEvents() { try { const saved = readEventLog(PLAYING_LOG_FILE, 500).reverse(); if (saved.length) return saved; } catch {} return [...playingEvents]; }
 function cleanPlayingSteps(steps) {
   if (!Array.isArray(steps)) return [];
   return steps.map((step) => { const button = String(step?.button || '').trim().slice(0, 80); return { button, buttons: button.split(/[|,]/).map((item) => item.trim()).filter(Boolean).slice(0, 10), messageId: String(step?.messageId || '').trim().slice(0, 40), customId: String(step?.customId || '').trim().slice(0, 100), phrase: String(step?.phrase || '').trim().slice(0, 500) }; }).filter((step) => step.button).slice(0, 30);
 }
 function playingKey(account) { return String(account || ''); }
+function playingIntervalMs(value) { return Math.max(1500, Math.min(24 * 60 * 60 * 1000, Number(value) || 5000)); }
 function pickPlayingPhrase(value) {
   const choices = String(value || '').split('|').map((item) => item.trim()).filter(Boolean);
   return choices.length ? choices[Math.floor(Math.random() * choices.length)] : '';
@@ -1320,39 +1344,26 @@ async function dispatchPlayingButton(message, customId, details, canContinue = (
   if (response.error) { const error = response.error.message || String(response.error); const rateLimited = response.error.status === 429 || /429|rate.?limit|too many requests/i.test(error); logPlayingEvent(rateLimited ? 'safety.rate-limited' : 'button.click.failed', { ...details, error }); return { ok: false, skip: true, rateLimited, error }; }
   return { ok: true, responded: true };
 }
-async function findPlayingButton(channel, session, step, canContinue = () => true) {
-  if (!canContinue()) return null;
-  await waitForDiscordRequestSlot();
-  if (!canContinue()) return null;
-  const messages = await channel.messages.fetch({ limit: 50 }).catch(() => null);
-  if (!canContinue()) return null;
-  if (!messages) return null;
-  const entries = [...messages.values()].sort((a, b) => Number(b.createdTimestamp || 0) - Number(a.createdTimestamp || 0));
-  session.lastScan = entries.slice(0, 10).map((message) => ({ messageId: String(message.id), labels: messageButtons(message).map(componentLabel).filter(Boolean) }));
-  const candidates = entries.filter((message) => !session.lastActionAt || Number(message.createdTimestamp || 0) > Number(session.lastActionAt));
-  const sameMessage = session.lastMessageId ? entries.filter((message) => String(message.id) === String(session.lastMessageId)) : [];
-  const requestedButtons = (step.buttons || [step.button]).map(normalizePlayingButton).filter(Boolean);
-  // Every configured value is an explicit target. Never reinterpret a label
-  // as permission to click an unrelated button.
-  const explicitButtons = requestedButtons;
-  for (const message of [...candidates, ...sameMessage.filter((message) => !candidates.includes(message))]) {
-    if (step.messageId && String(message.id) !== step.messageId) continue;
-    for (const component of messageButtons(message)) {
-      const customId = String(component.customId ?? component.custom_id ?? '').trim();
-      if (step.customId && customId !== step.customId) continue;
-      const label = componentLabel(component);
-      const rawLabel = component?.label || component?.data?.label || '';
-      const normalizedLabel = normalizePlayingButton(label);
-      const normalizedRawLabel = normalizePlayingButton(rawLabel);
-      const labelWithoutLeadingEmoji = normalizedRawLabel.replace(/^(?:[\p{Extended_Pictographic}\p{Emoji_Presentation}\uFE0F\u200D]\s*)+/u, '').trim();
-      // Never use substring matching here: with buttons such as "Join",
-      // "Join now", and "Re-join", a partial match can click the wrong one.
-      const explicitMatch = explicitButtons.some((wanted) => normalizedRawLabel === wanted || normalizedLabel === wanted || labelWithoutLeadingEmoji === wanted);
-      if (!step.customId && !explicitMatch) continue;
-      if (component.disabled || !customId) continue;
-      const key = `${message.id}:${customId}`;
-      return { message, customId, key, label };
-    }
+// The first button of the message that the session has to press, if any.
+function matchPlayingButton(message, session) {
+  for (const component of messageButtons(message)) {
+    const customId = String(component.customId ?? component.custom_id ?? '').trim();
+    if (component.disabled || !customId) continue;
+    const key = `${message.id}:${customId}`;
+    if (key === session.lastActionKey) continue;
+    const label = componentLabel(component);
+    const rawLabel = component?.label || component?.data?.label || '';
+    const normalizedLabel = normalizePlayingButton(label);
+    const normalizedRawLabel = normalizePlayingButton(rawLabel);
+    const labelWithoutLeadingEmoji = normalizedRawLabel.replace(/^(?:[\p{Extended_Pictographic}\p{Emoji_Presentation}\uFE0F\u200D]\s*)+/u, '').trim();
+    // Never use substring matching here: with buttons such as "Join",
+    // "Join now", and "Re-join", a partial match can click the wrong one.
+    const stepIndex = session.steps.findIndex((step) => {
+      if (step.customId) return customId === step.customId;
+      const requested = (step.buttons || [step.button]).map(normalizePlayingButton).filter(Boolean);
+      return requested.some((wanted) => normalizedRawLabel === wanted || normalizedLabel === wanted || labelWithoutLeadingEmoji === wanted);
+    });
+    if (stepIndex >= 0) return { message, customId, key, label, step: session.steps[stepIndex], stepIndex };
   }
   return null;
 }
@@ -1369,23 +1380,8 @@ async function findAnyPlayingButton(channel, session, canContinue = () => true) 
   const sameMessage = session.lastMessageId ? entries.filter((message) => String(message.id) === String(session.lastMessageId)) : [];
   const orderedMessages = [...candidates, ...sameMessage.filter((message) => !candidates.includes(message))];
   for (const message of orderedMessages) {
-    for (const component of messageButtons(message)) {
-      const customId = String(component.customId ?? component.custom_id ?? '').trim();
-      if (component.disabled || !customId) continue;
-      const key = `${message.id}:${customId}`;
-      if (key === session.lastActionKey) continue;
-      const label = componentLabel(component);
-      const rawLabel = component?.label || component?.data?.label || '';
-      const normalizedLabel = normalizePlayingButton(label);
-      const normalizedRawLabel = normalizePlayingButton(rawLabel);
-      const labelWithoutLeadingEmoji = normalizedRawLabel.replace(/^(?:[\p{Extended_Pictographic}\p{Emoji_Presentation}\uFE0F\u200D]\s*)+/u, '').trim();
-      const stepIndex = session.steps.findIndex((step) => {
-        if (step.customId) return customId === step.customId;
-        const requested = (step.buttons || [step.button]).map(normalizePlayingButton).filter(Boolean);
-        return requested.some((wanted) => normalizedRawLabel === wanted || normalizedLabel === wanted || labelWithoutLeadingEmoji === wanted);
-      });
-      if (stepIndex >= 0) return { message, customId, key, label, step: session.steps[stepIndex], stepIndex };
-    }
+    const found = matchPlayingButton(message, session);
+    if (found) return found;
   }
   return null;
 }
@@ -1444,7 +1440,11 @@ async function sendPlayingPhrase(session, canContinue = () => true) {
   session.lastAction = { button: step.button, phrase, noResponse: !!click.noResponse, at: Date.now() };
   return { ok: true, button: step.button, phrase, noResponse: !!click.noResponse };
 }
-function schedulePlaying(session, restoreDelayMs = null) {
+// Sessions with a new message to look at while they were still busy.
+const playingWakeups = new WeakSet();
+// Runs the session after delayMs, or after its start delay. From then on it runs
+// once per interval, and sooner when wakePlaying sees a button to press.
+function schedulePlaying(session, delayMs = null) {
   const run = async () => {
     if (!session.active || !playingSessions.has(session.account)) return;
     if (session.running) { session.timer = setTimeout(run, 250); return; }
@@ -1455,18 +1455,32 @@ function schedulePlaying(session, restoreDelayMs = null) {
     session.running = true;
     try { session.status = 'running'; session.lastResult = await withAccountLock(session.account, () => sendPlayingPhrase(session, canContinue)); if (session.lastResult?.stopped) return; logPlayingEvent(session.lastResult.skipped ? 'action.skipped' : session.lastResult.ok ? 'action.completed' : session.lastResult.waiting ? 'action.waiting' : 'action.failed', { account: session.account, result: session.lastResult, step: session.steps[session.currentIndex % session.steps.length]?.button }); }
     catch (error) { session.lastResult = { ok: false, error: error.message || String(error) }; }
-    finally { session.running = false; if (session.lastResult?.fatal) { session.active = false; session.status = 'error'; logPlayingEvent('paused', { account: session.account, reason: session.lastResult.error }); } else if (session.lastResult?.waiting) session.status = 'waiting'; session.nextAt = Date.now() + session.intervalMs; if (session.active) schedulePlaying(session); persistPlayingSessions(); }
+    finally { session.running = false; if (session.lastResult?.fatal) { session.active = false; session.status = 'error'; logPlayingEvent('paused', { account: session.account, reason: session.lastResult.error }); } else if (session.lastResult?.waiting) session.status = 'waiting'; const cooldownMs = playingCooldownMs(session); if (session.active && Number(session.runToken || 0) === runToken) schedulePlaying(session, playingWakeups.delete(session) ? cooldownMs : Math.max(session.intervalMs, cooldownMs)); persistPlayingSessions(); }
   };
   clearTimeout(session.timer);
   session.runToken = Number(session.runToken || 0);
-  const delay = restoreDelayMs === null ? Number(session.startDelayMs || 250) : restoreDelayMs;
-  session.timer = setTimeout(run, Math.max(0, delay));
+  const delay = timerDelay(delayMs === null ? Number(session.startDelayMs || 250) : delayMs);
+  if (delayMs !== null) session.startDelayMs = 0;
+  session.nextAt = Date.now() + delay;
+  session.timer = setTimeout(run, delay);
+}
+function playingCooldownMs(session) { return Math.max(0, (playingSafety.get(session.account) || 0) - Date.now()); }
+// Reacts to a new or edited message as soon as Discord sends it, so the interval
+// does not have to be short to be quick.
+function wakePlaying(account, message) {
+  const session = playingSessions.get(playingKey(account));
+  // A session still waiting for its own start delay keeps it.
+  if (!session?.active || session.startDelayMs > 0) return false;
+  if (String(message?.channelId || message?.channel?.id || '') !== String(session.channelId) || !matchPlayingButton(message, session)) return false;
+  if (session.running) playingWakeups.add(session);
+  else schedulePlaying(session, playingCooldownMs(session));
+  return true;
 }
 for (const saved of loadPlayingSessions()) {
   if (saved?.account && saved?.channelId && Array.isArray(saved.steps) && saved.steps.length) {
     // Restore the persisted state exactly. A manually stopped session must stay stopped
     // after a server restart; only an explicit Start/Restart action may activate it again.
-    const session = { ...saved, active: saved.active === true, running: false, timer: null, runToken: Number(saved.runToken || 0) };
+    const session = { ...saved, intervalMs: playingIntervalMs(saved.intervalMs), active: saved.active === true, running: false, timer: null, runToken: Number(saved.runToken || 0) };
     playingSessions.set(playingKey(session.account), session);
     if (session.active) {
       const savedNextAt = Number(session.nextAt);
@@ -1507,7 +1521,10 @@ async function addPlayingAccounts(sessionAccount, accounts) {
     if (!channel?.messages?.fetch) { results.push({ account, ok: false, error: `Account "${account}" cannot access the selected text room` }); continue; }
     if (clients.get(account) !== entry) { results.push({ account, ok: false, error: identityChangedError(account).message }); continue; }
     if (playingSessions.has(account)) { results.push({ account, ok: false, error: 'Account already has a Playing session' }); continue; }
-    const session = { ...source, account, active: !!source.active, status: source.active ? 'running' : 'saved', runToken: 1, currentIndex: 0, createdAt: Date.now(), updatedAt: Date.now(), timer: null, lastAction: null, lastResult: null };
+    // Copy the playbook, not the progress: which buttons were already used
+    // belongs to the source account.
+    const { scenarioName, guildId, channelId, channelName, steps, intervalMs } = source;
+    const session = { account, scenarioName, guildId, channelId, channelName, steps, intervalMs, active: !!source.active, status: source.active ? 'running' : 'saved', runToken: 1, currentIndex: 0, createdAt: Date.now(), updatedAt: Date.now(), timer: null, lastAction: null, lastResult: null };
     playingSessions.set(account, session);
     if (session.active) schedulePlaying(session);
     results.push({ account, ok: true, active: session.active });
@@ -5742,6 +5759,8 @@ async function connectOne(token, name) {
   queueMicrotask(() => { if (isCurrentClient()) syncInitialGatewayVoiceState(finalName, entry); });
   if (!client.__voiceStudioHandlersInstalled) {
     client.__voiceStudioHandlersInstalled = true;
+    client.on?.('messageCreate', (message) => { if (isCurrentClient()) wakePlaying(finalName, message); });
+    client.on?.('messageUpdate', (_before, message) => { if (isCurrentClient()) wakePlaying(finalName, message); });
     client.on?.('messageCreate', (message) => {
       Promise.resolve(handlePlayingDiscordCommand(client, message)).catch((error) => {
         const command = playingCommandText(message);
@@ -5874,6 +5893,7 @@ function rateLimit(req, res, next) {
   return next();
 }
 app.use('/api', rateLimit, originGuard, requireAuth);
+app.use(PROFILE_UPLOAD_PATH, express.json({ limit: '25mb' }));
 app.get('/version', (_req, res) => res.json({ success: true, version: getBuildVersion() }));
 function runtimeResourceMetrics() {
   let guilds = 0;
@@ -6686,8 +6706,7 @@ app.get('/api/voice/sessions', (req, res) => {
 });
 app.get('/api/voice/media-logs', (_req, res) => {
   try {
-    const lines = fs.existsSync(MEDIA_LOG_FILE) ? fs.readFileSync(MEDIA_LOG_FILE, 'utf8').trim().split('\n').filter(Boolean).slice(-200).map((line) => JSON.parse(line)) : [];
-    return ok(res, { logs: lines });
+    return ok(res, { logs: readEventLog(MEDIA_LOG_FILE, 200) });
   } catch (error) { return fail(res, new Error(`Unable to read media logs: ${error.message}`), 500); }
 });
 app.get('/api/voice/media-queue', (_req, res) => ok(res, { queue: mediaQueueSnapshot() }));
@@ -6732,7 +6751,7 @@ app.post('/api/playing/save', async (req, res) => {
   const guildId = String(req.body?.guildId || '').trim().slice(0, 40);
   const scenarioName = String(req.body?.scenarioName || 'Playing scenario').trim().slice(0, 100) || 'Playing scenario';
   const steps = cleanPlayingSteps(req.body?.steps);
-  const intervalMs = Math.max(1500, Math.min(24 * 60 * 60 * 1000, Number(req.body?.intervalMs || 5000)));
+  const intervalMs = playingIntervalMs(req.body?.intervalMs);
   if (!account || !channelId || steps.length < 1) return fail(res, new Error('account, channelId and at least one button action are required'), 400);
   const entry = clients.get(account);
   if (!entry) return fail(res, new Error('Account is not connected'), 400);
@@ -6749,7 +6768,7 @@ app.post('/api/playing/save', async (req, res) => {
 });
 app.post('/api/playing/start', (req, res) => {
   const accounts = cleanAccounts(req.body?.accounts);
-  const accountDelayMs = Math.max(0, Math.min(600000, Number(req.body?.accountDelayMs || 0)));
+  const accountDelayMs = Math.max(0, Math.min(600000, Number(req.body?.accountDelayMs) || 0));
   if (!accounts.length) return fail(res, new Error('Select at least one account'), 400);
   const results = accounts.map((account, index) => { const session = playingSessions.get(account); if (!session) return { account, ok: false, error: 'Save a Playing setup for this account first' }; if (session.active) return { account, ok: true, alreadyActive: true }; session.active = true; session.startDelayMs = accountDelayMs * index; session.updatedAt = Date.now(); schedulePlaying(session); return { account, ok: true, startDelayMs: session.startDelayMs }; });
   persistPlayingSessions(); return ok(res, { results, sessions: [...playingSessions.values()].map(({ timer, ...item }) => item) });
@@ -7266,6 +7285,12 @@ const profileNitroCache = new Map();
 const profileGuildTagCache = new Map();
 let profileRotationTimer = null;
 let profileRotationRunning = false;
+// Changes when the rotation is started or stopped, which ends a running batch.
+let profileRotationRun = 0;
+const PROFILE_ROTATION_BUSY_RETRY_MS = 5000;
+function profileIntervalMs(value) {
+  return Math.min(365 * 24 * 60 * 60 * 1000, Math.max(60_000, Number(value) || 24 * 60 * 60 * 1000));
+}
 
 function normalizeProfileKind(kind) {
   const k = String(kind || '').trim().toLowerCase();
@@ -7329,7 +7354,7 @@ function loadProfileRotationState() {
       ...base,
       ...saved,
       accounts: Array.isArray(saved.accounts) ? saved.accounts.filter(Boolean).map(String) : [],
-      intervalMs: Math.max(60_000, Number(saved.intervalMs) || base.intervalMs),
+      intervalMs: profileIntervalMs(saved.intervalMs),
       orderMode: saved.orderMode === 'random' ? 'random' : 'sequential',
       applyAvatar: saved.applyAvatar !== false,
       applyBanner: saved.applyBanner !== false,
@@ -7418,7 +7443,7 @@ function shuffleIds(ids) {
   return copy;
 }
 
-function drawNextProfileAsset(kind, excludeIds = new Set()) {
+function drawNextProfileAsset(kind, excludeIds = new Set(), orderMode = profileRotationState.orderMode) {
   const index = loadProfileIndex();
   const pool = index[kind] || [];
   if (!pool.length) return null;
@@ -7427,7 +7452,7 @@ function drawNextProfileAsset(kind, excludeIds = new Set()) {
   let queue = (profileRotationState.queues[kind] || []).filter((id) => byId.has(String(id)));
   const refillQueue = () => {
     const allIds = pool.map((item) => String(item.id));
-    let fresh = profileRotationState.orderMode === 'random' ? shuffleIds(allIds) : allIds;
+    let fresh = orderMode === 'random' ? shuffleIds(allIds) : allIds;
     const lastId = profileRotationState.lastUsedId[kind];
     if (fresh.length > 1 && lastId && fresh[0] === String(lastId)) {
       const swapIdx = fresh.findIndex((id, idx) => idx > 0 && !excludeIds.has(id));
@@ -7631,30 +7656,32 @@ function readAssetAsDataUri(kind, asset) {
   return `data:${mime};base64,${buffer.toString('base64')}`;
 }
 
-function scheduleNextProfileRotation(delayMs = null) {
-  if (profileRotationTimer) {
-    clearTimeout(profileRotationTimer);
-    profileRotationTimer = null;
-  }
+function scheduleNextProfileRotation(delayMs = profileRotationState.intervalMs) {
+  clearTimeout(profileRotationTimer);
+  profileRotationTimer = null;
   if (!profileRotationState.active) return;
-  const waitMs = delayMs !== null ? Math.max(1000, delayMs) : Math.max(60_000, Number(profileRotationState.intervalMs) || 24 * 60 * 60 * 1000);
-  profileRotationState.nextAt = Date.now() + waitMs;
+  profileRotationState.nextAt = Date.now() + Math.max(50, delayMs);
   saveProfileRotationState();
+  waitForNextProfileRotation();
+}
+// One timer covers 24.8 days at most; a longer wait continues with another one.
+function waitForNextProfileRotation() {
   profileRotationTimer = setTimeout(() => {
+    if (Date.now() < profileRotationState.nextAt) return waitForNextProfileRotation();
     profileRotationTimer = null;
     if (!profileRotationState.active) return;
     runProfileRotationTick({ manual: false }).catch((err) => {
       console.warn('[profile-rotation] tick failed:', redact(err?.message || err));
     });
-  }, waitMs);
+  }, timerDelay(profileRotationState.nextAt - Date.now()));
   profileRotationTimer.unref?.();
 }
 
 async function runProfileRotationTick({ manual = false, accountsOverride = null, orderModeOverride = null, applyAvatarOverride = null, applyBannerOverride = null } = {}) {
   // An automatic turn that cannot run now must be retried, not silently lost.
-  const retrySoon = () => { if (!manual && profileRotationState.active) scheduleNextProfileRotation(60_000); };
+  const retrySoon = (delayMs = 60_000) => { if (!manual) scheduleNextProfileRotation(delayMs); };
   if (profileRotationRunning) {
-    retrySoon();
+    retrySoon(PROFILE_ROTATION_BUSY_RETRY_MS);
     return { ok: false, error: 'يوجد تدوير جارٍ حالياً، انتظر حتى ينتهي.' };
   }
   const targetAccounts = cleanAccounts(accountsOverride || profileRotationState.accounts || []).map((name) => captureAccountIdentity(name)).filter(Boolean);
@@ -7662,10 +7689,7 @@ async function runProfileRotationTick({ manual = false, accountsOverride = null,
     retrySoon();
     return { ok: false, error: 'لا توجد حسابات متصلة محددة للتدوير.' };
   }
-  const prevOrderMode = profileRotationState.orderMode;
-  if (orderModeOverride === 'random' || orderModeOverride === 'sequential') {
-    profileRotationState.orderMode = orderModeOverride;
-  }
+  const orderMode = ['random', 'sequential'].includes(orderModeOverride) ? orderModeOverride : profileRotationState.orderMode;
   const shouldAvatar = applyAvatarOverride !== null ? Boolean(applyAvatarOverride) : Boolean(profileRotationState.applyAvatar);
   const shouldBanner = applyBannerOverride !== null ? Boolean(applyBannerOverride) : Boolean(profileRotationState.applyBanner);
 
@@ -7673,10 +7697,13 @@ async function runProfileRotationTick({ manual = false, accountsOverride = null,
   const hasAvatars = index.avatars.length > 0;
   const hasBanners = index.banners.length > 0;
   if ((!shouldAvatar || !hasAvatars) && (!shouldBanner || !hasBanners)) {
+    retrySoon();
     return { ok: false, error: 'ارفع صور افتارات أو بنرات أولاً قبل تشغيل التغيير.' };
   }
 
   profileRotationRunning = true;
+  const run = profileRotationRun;
+  const stopped = () => run !== profileRotationRun;
   emitProfileRotation();
 
   const batchUsedAvatars = new Set();
@@ -7684,7 +7711,7 @@ async function runProfileRotationTick({ manual = false, accountsOverride = null,
   const results = [];
 
   try {
-    for (let i = 0; i < targetAccounts.length; i += 1) {
+    for (let i = 0; i < targetAccounts.length && !stopped(); i += 1) {
       const identity = targetAccounts[i];
       const accountName = currentIdentityName(identity) || identity.name;
       const itemResult = {
@@ -7708,7 +7735,7 @@ async function runProfileRotationTick({ manual = false, accountsOverride = null,
         // Check first so a disconnected account does not use up an image.
         if (!currentIdentityName(identity)) throw identityChangedError(accountName);
         if (shouldAvatar && hasAvatars) {
-          pickedAvatar = drawNextProfileAsset('avatars', batchUsedAvatars);
+          pickedAvatar = drawNextProfileAsset('avatars', batchUsedAvatars, orderMode);
           if (pickedAvatar) {
             batchUsedAvatars.add(String(pickedAvatar.id));
             patchPayload.avatar = readAssetAsDataUri('avatars', pickedAvatar);
@@ -7719,7 +7746,7 @@ async function runProfileRotationTick({ manual = false, accountsOverride = null,
         if (shouldBanner && hasBanners) {
           const nitro = await checkAccountNitro(accountName, { force: false });
           if (nitro.canSetBanner) {
-            pickedBanner = drawNextProfileAsset('banners', batchUsedBanners);
+            pickedBanner = drawNextProfileAsset('banners', batchUsedBanners, orderMode);
             if (pickedBanner) {
               batchUsedBanners.add(String(pickedBanner.id));
               patchPayload.banner = readAssetAsDataUri('banners', pickedBanner);
@@ -7727,7 +7754,8 @@ async function runProfileRotationTick({ manual = false, accountsOverride = null,
             }
           } else {
             itemResult.bannerSkipped = true;
-            itemResult.bannerSkipReason = nitro.label === 'بدون نيترو' ? 'لا يوجد نيترو (مطلوب Nitro لوضع البنر)' : `يتطلب Nitro Boost (${nitro.label})`;
+            itemResult.bannerSkipReason = !nitro.ok ? `تعذر فحص نيترو الحساب: ${nitro.error}`
+              : nitro.tier === 'none' ? 'لا يوجد نيترو (مطلوب Nitro لوضع البنر)' : `البنر يتطلب Nitro الكامل (الحالي: ${nitro.label})`;
           }
         }
 
@@ -7751,21 +7779,19 @@ async function runProfileRotationTick({ manual = false, accountsOverride = null,
       profileRotationState.history = [itemResult, ...(profileRotationState.history || [])].slice(0, 60);
       emitProfileRotation();
 
-      if (i < targetAccounts.length - 1) {
+      if (i < targetAccounts.length - 1 && !stopped()) {
         await applyHumanStepPause(accountName, 'profileStep', 1200);
       }
     }
 
     profileRotationState.lastRunAt = Date.now();
     profileRotationState.firstBatchDone = true;
-    if (orderModeOverride) profileRotationState.orderMode = prevOrderMode;
     saveProfileRotationState();
-    return { ok: true, manual, results, snapshot: getProfileSnapshot() };
+    return { ok: true, manual, results, stopped: stopped(), snapshot: getProfileSnapshot() };
   } finally {
     profileRotationRunning = false;
-    if (profileRotationState.active && !manual) {
-      scheduleNextProfileRotation(profileRotationState.intervalMs);
-    }
+    // A start or stop during the batch has already set the next run.
+    if (!manual && !stopped()) scheduleNextProfileRotation();
     emitProfileRotation();
   }
 }
@@ -8136,7 +8162,7 @@ app.post('/api/profile/media/clear', (req, res) => {
 app.post('/api/profile/rotation/start', async (req, res) => {
   const accounts = cleanAccounts(req.body?.accounts);
   if (!accounts.length) return fail(res, new Error('حدد حساباً واحداً على الأقل'), 400);
-  const intervalMs = Math.max(60_000, Number(req.body?.intervalMs) || 24 * 60 * 60 * 1000);
+  const intervalMs = profileIntervalMs(req.body?.intervalMs);
   const orderMode = req.body?.orderMode === 'random' ? 'random' : 'sequential';
   const applyAvatar = req.body?.applyAvatar !== false;
   const applyBanner = req.body?.applyBanner !== false;
@@ -8155,29 +8181,18 @@ app.post('/api/profile/rotation/start', async (req, res) => {
   profileRotationState.applyBanner = applyBanner;
   saveProfileRotationState();
 
-  if (runImmediately) {
-    // Run the first batch without duplicates asynchronously, then schedule next interval
-    setTimeout(() => {
-      runProfileRotationTick({ manual: false }).catch((err) => {
-        console.warn('[profile-rotation] initial run failed:', redact(err?.message || err));
-      });
-    }, 50).unref?.();
-    profileRotationState.nextAt = Date.now() + intervalMs;
-    saveProfileRotationState();
-  } else {
-    scheduleNextProfileRotation(intervalMs);
-  }
+  profileRotationRun += 1;
+  scheduleNextProfileRotation(runImmediately ? 50 : intervalMs);
   emitProfileRotation();
   return ok(res, { snapshot: getProfileSnapshot() });
 });
 
 app.post('/api/profile/rotation/stop', (_req, res) => {
+  profileRotationRun += 1;
   profileRotationState.active = false;
   profileRotationState.nextAt = null;
-  if (profileRotationTimer) {
-    clearTimeout(profileRotationTimer);
-    profileRotationTimer = null;
-  }
+  clearTimeout(profileRotationTimer);
+  profileRotationTimer = null;
   saveProfileRotationState();
   emitProfileRotation();
   return ok(res, { snapshot: getProfileSnapshot() });
@@ -8195,6 +8210,17 @@ app.post('/api/profile/rotation/run-now', async (req, res) => {
   return ok(res, result);
 });
 
+// The dashboard reads every API answer as JSON, also for a wrong address, a
+// broken body or an unexpected error.
+app.use('/api', (_req, res) => fail(res, new Error('Unknown API address'), 404));
+app.use('/api', (error, _req, res, next) => {
+  if (res.headersSent) return next(error);
+  const status = Number(error?.status || error?.statusCode);
+  if (status === 413) return fail(res, new Error('حجم البيانات المرسلة أكبر من المسموح'), 413);
+  if (status >= 400 && status < 500) return fail(res, new Error('Invalid request body'), status);
+  console.error('[api] unexpected error:', safeErrorSummary(error));
+  return fail(res, new Error('حدث خطأ غير متوقع في الخادم'), 500);
+});
 app.get('/{*splat}', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 if (require.main === module) {
   app.listen(PORT, '0.0.0.0', () => { console.log(`Voice Studio listening on http://localhost:${PORT}`); console.log(`[storage] dataDir=${DATA_DIR}; accountFile=${resolveDataFile('accounts.enc')}; activeTokensFile=${ACTIVE_TOKENS_FILE}; failedTokensFile=${FAILED_TOKENS_FILE}`); persistAccountSnapshots(); setInterval(() => { try { reconcileVoiceSessions(); } catch (error) { console.warn('[voice] session reconciliation failed:', error.message); } }, VOICE_RECONCILE_INTERVAL_MS).unref?.(); startVoiceWatchdog(); startupRestorePromise = restoreStartupState(); startupRestorePromise.catch((error) => console.warn('[restore] restore failed:', redact(error?.message || error))); });
@@ -8220,4 +8246,5 @@ Object.assign(module.exports, { connectedTimedRoomAccounts });
 Object.assign(module.exports, { isInvalidCredentialError, isInvalidCredentialClose });
 Object.assign(module.exports, { markTokenChanged });
 Object.assign(module.exports, { normalizeDiscordTokenInput, connectionTokenKey, formatDiscordConnectionError });
+Object.assign(module.exports, { watchdogRotation, wakePlaying, loginLibrarySupportsDave, waitForMediaSource, createAccountStreamer, closeStreamer, keyBelongsToAccount });
 Object.assign(module.exports, { listDataFiles, renameAccountRecordMap, removeAccountRecordByName, uniqueSavedAccountName, renamePersistedAccount, forgetPersistedAccount, persistConnectedAccounts });

@@ -3,11 +3,8 @@ node_modules/
 .env.*
 !.env.example
 *.log
-data/*.json
-data/*.enc
-data/*.tmp
-data/*.mp4
-data/*.webm
+# Everything the running app writes: accounts, tokens, sessions, logs, images, backups.
+data/*
 *.sqlite
 .DS_Store
 account-session-contexts.json

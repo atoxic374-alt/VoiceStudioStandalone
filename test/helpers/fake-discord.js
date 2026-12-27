@@ -1,0 +1,190 @@
+'use strict';
+// A small Discord for tests. The app and the real login library run unchanged on
+// top of it: its caches, events and voice states behave as they do in production.
+// Only the network is replaced (login, Gateway messages and REST requests).
+const path = require('node:path');
+
+const LIBRARY = path.dirname(require.resolve('@lng2004/discord.js-selfbot-v13/package.json'));
+const { Client } = require(LIBRARY);
+const VoiceConnection = require(path.join(LIBRARY, 'src/client/voice/VoiceConnection'));
+
+const JOINED_AT = '2024-01-01T00:00:00.000Z';
+const bits = (...positions) => String(positions.reduce((sum, position) => sum | (1n << BigInt(position)), 0n));
+const CONNECT = 20;
+const VIEW_CHANNEL = 10;
+const EVERYONE_PERMISSIONS = bits(9, VIEW_CHANNEL, 11, 16, CONNECT, 21, 25);
+
+class FakeDiscord {
+  constructor() {
+    this.latencyMs = 10;
+    this.users = new Map(); // name -> user
+    this.guilds = new Map(); // id -> server
+    this.voice = new Map(); // user id -> voice state
+    this.online = new Map(); // user id -> { client, shard, sessionId, user }
+    this.voiceRequests = []; // every OP4 the app sent
+    this.requests = []; // every REST request the app sent
+    this.answers = []; // (request) => Response | undefined, asked before the default answer
+    this.voiceSockets = 0; // attempts to open the login library's voice socket
+    this.counter = 0;
+  }
+
+  addGuild({ id, name, features = [], tag = null, badge = null, channels }) {
+    this.guilds.set(id, { id, name, features, tag, badge, channels });
+  }
+  addUser(name, { guilds, premiumType = 0 }) {
+    const user = {
+      id: String(800000000000000000n + BigInt(this.users.size + 1)), token: `fake.token.${name}`, username: name, guilds: new Set(guilds),
+      premiumType, avatar: null, banner: null, primaryGuild: null, ignoreVoice: false, refuseServerJump: false,
+    };
+    this.users.set(name, user);
+    return user;
+  }
+  userById(id) { return [...this.users.values()].find((user) => user.id === id); }
+
+  // ------------------------------------------------------------ payloads
+  userPayload(user) {
+    return {
+      id: user.id, username: user.username, global_name: user.username, discriminator: '0', avatar: user.avatar, banner: user.banner,
+      premium_type: user.premiumType, primary_guild: user.primaryGuild, bot: false, verified: true,
+    };
+  }
+  memberPayload(user) {
+    return {
+      user: { id: user.id, username: user.username, global_name: user.username, discriminator: '0', avatar: null },
+      roles: [], joined_at: JOINED_AT, nick: null, deaf: false, mute: false, communication_disabled_until: null,
+    };
+  }
+  voicePayload(userId, state) {
+    return {
+      member: this.memberPayload(this.userById(userId)), user_id: userId, ...state,
+      mute: false, deaf: false, suppress: false, request_to_speak_timestamp: null,
+    };
+  }
+  guildPayload(guild, viewer) {
+    const inVoice = [...this.voice].filter(([, state]) => state.guild_id === guild.id);
+    const members = new Set([viewer.id, ...inVoice.map(([id]) => id)]);
+    return {
+      id: guild.id, name: guild.name, icon: null, owner_id: '1', features: guild.features, joined_at: JOINED_AT, large: false, member_count: members.size,
+      roles: [{ id: guild.id, name: '@everyone', color: 0, hoist: false, position: 0, permissions: EVERYONE_PERMISSIONS, managed: false, mentionable: false }],
+      emojis: [], stickers: [], threads: [], presences: [], stage_instances: [], guild_scheduled_events: [],
+      members: [...members].map((id) => this.memberPayload(this.userById(id))),
+      voice_states: inVoice.map(([id, state]) => this.voicePayload(id, state)),
+      channels: guild.channels.map((channel, position) => ({
+        type: 2, user_limit: 0, bitrate: 64000, parent_id: null, position, guild_id: guild.id, ...channel, denied: undefined,
+        permission_overwrites: (channel.denied || []).map((name) => ({ id: this.users.get(name).id, type: 1, allow: '0', deny: bits(VIEW_CHANNEL, CONNECT) })),
+      })),
+    };
+  }
+
+  // ------------------------------------------------------------ Gateway
+  /** Starts a Gateway session. A second one for the same client replaces the first, as after a lost connection. */
+  identify(client, user) {
+    const previous = this.online.get(user.id);
+    const restarted = previous?.client === client;
+    if (restarted) this.setVoice(user.id, null, { silentFor: user.id });
+    const shard = restarted ? previous.shard : {
+      id: 0, status: 0, ping: 10, checkReady() {}, destroy() { this.status = 4; }, removeAllListeners() {}, send: (packet) => this.receive(user, packet),
+    };
+    const sessionId = `session-${++this.counter}`;
+    this.online.set(user.id, { client, shard, sessionId, user });
+    client.ws.shards.set(0, shard);
+    client.ws.status = 0;
+    client.readyAt ??= new Date();
+    client.ws.handlePacket({ op: 0, t: 'READY', d: {
+      user: this.userPayload(user), guilds: [...user.guilds].map((id) => this.guildPayload(this.guilds.get(id), user)), session_id: sessionId,
+      private_channels: [], notes: {}, relationships: [], user_settings: {}, user_guild_settings: [], auth_session_id_hash: 'x',
+    } }, shard);
+    client.emit('shardReady', 0, new Set());
+    if (!restarted) client.emit('ready', client);
+  }
+  /** Same order as the library's own shard: raw event, voice listeners, then the cache. */
+  dispatch({ client, shard }, type, data) {
+    const packet = { op: 0, t: type, d: data };
+    client.emit('raw', packet, 0);
+    client.ws.emit(type, data, 0);
+    client.ws.handlePacket(packet, shard);
+  }
+  receive(user, packet) {
+    if (packet?.op !== 4) return;
+    const request = packet.d;
+    const { sessionId } = this.online.get(user.id);
+    this.voiceRequests.push({ user: user.username, ...request });
+    setTimeout(() => {
+      if (this.online.get(user.id)?.sessionId !== sessionId || user.ignoreVoice) return;
+      if (!request.channel_id) return this.setVoice(user.id, null);
+      const current = this.voice.get(user.id);
+      const channel = user.guilds.has(request.guild_id) && this.guilds.get(request.guild_id).channels.find(({ id }) => id === request.channel_id);
+      if (!channel || channel.denied?.includes(user.username)) return;
+      if (user.refuseServerJump && current && current.guild_id !== request.guild_id) return;
+      const others = [...this.voice].filter(([id, state]) => id !== user.id && state.channel_id === channel.id).length;
+      if (channel.user_limit && others >= channel.user_limit) return;
+      const { guild_id, channel_id, self_mute = false, self_deaf = false, self_video = false } = request;
+      this.setVoice(user.id, { guild_id, channel_id, self_mute, self_deaf, self_video, self_stream: false, session_id: sessionId });
+    }, this.latencyMs).unref();
+  }
+  /** Changes a voice state as Discord does, also when a moderator moves or removes someone. */
+  setVoice(userId, next, { silentFor = null } = {}) {
+    const previous = this.voice.get(userId);
+    if (next) this.voice.set(userId, next); else this.voice.delete(userId);
+    const updates = [];
+    if (previous && previous.guild_id !== next?.guild_id) updates.push(this.voicePayload(userId, { ...previous, channel_id: null }));
+    if (next) updates.push(this.voicePayload(userId, next));
+    for (const [id, session] of this.online) {
+      if (id === silentFor) continue;
+      for (const update of updates) if (session.user.guilds.has(update.guild_id)) this.dispatch(session, 'VOICE_STATE_UPDATE', { ...update });
+    }
+    if (next && previous?.channel_id !== next.channel_id) {
+      this.dispatch(this.online.get(userId), 'VOICE_SERVER_UPDATE', { guild_id: next.guild_id, token: `voice-${++this.counter}`, endpoint: 'voice.invalid:443' });
+    }
+  }
+
+  // ------------------------------------------------------------ REST
+  static json(status, value, headers = {}) {
+    return new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json', ...headers } });
+  }
+  async request(url, init = {}) {
+    const { json } = FakeDiscord;
+    const method = String(init.method || 'GET').toUpperCase();
+    const endpoint = new URL(url).pathname.replace(/^\/api\/v\d+/, '');
+    const user = [...this.users.values()].find(({ token }) => token === new Headers(init.headers).get('authorization'));
+    const request = { method, endpoint, user: user?.username, body: init.body ? JSON.parse(init.body) : null };
+    this.requests.push(request);
+    for (const answer of this.answers) { const response = answer(request); if (response) return response; }
+    if (!user) return json(401, { message: '401: Unauthorized', code: 0 });
+    if (endpoint === '/users/@me' && method === 'GET') return json(200, this.userPayload(user));
+    if (endpoint === '/users/@me' && method === 'PATCH') {
+      if ('avatar' in request.body) user.avatar = request.body.avatar && `avatar${++this.counter}`;
+      if ('banner' in request.body) user.banner = request.body.banner && `banner${++this.counter}`;
+      return json(200, this.userPayload(user));
+    }
+    if (endpoint === '/users/@me/guilds') return json(200, [...user.guilds].map((id) => { const { name, features } = this.guilds.get(id); return { id, name, features, icon: null, owner: false, permissions: '0' }; }));
+    if (endpoint === '/users/@me/clan' && method === 'PUT') {
+      const guild = request.body.identity_enabled && this.guilds.get(request.body.identity_guild_id);
+      if (request.body.identity_enabled && (!guild?.tag || !user.guilds.has(guild.id))) return json(400, { message: 'Invalid Guild', code: 50055 });
+      user.primaryGuild = guild ? { identity_enabled: true, identity_guild_id: guild.id, tag: guild.tag, badge: guild.badge } : { identity_enabled: false, identity_guild_id: null, tag: null, badge: null };
+      return json(200, this.userPayload(user));
+    }
+    const guild = this.guilds.get(endpoint.match(/^\/guilds\/(\d+)\/profile$/)?.[1]);
+    // Here "badge" is a number; the image hash has its own field.
+    if (guild) return json(200, { id: guild.id, name: guild.name, icon_hash: null, tag: guild.tag, badge: guild.badge && 3, badge_hash: guild.badge, features: guild.features });
+    return json(404, { message: 'Unknown', code: 0 });
+  }
+
+  install() {
+    const fake = this;
+    const realFetch = global.fetch;
+    global.fetch = (url, init) => (/^https:\/\/([\w-]+\.)?discord\.com\//.test(String(url)) ? fake.request(String(url), init) : realFetch(url, init));
+    Client.prototype.login = async function login(token) {
+      const user = [...fake.users.values()].find((item) => item.token === token);
+      if (!user) throw Object.assign(new Error('An invalid token was provided.'), { code: 'TOKEN_INVALID' });
+      this.token = token;
+      fake.identify(this, user);
+      return token;
+    };
+    // Discord closes this socket with code 4017: the library cannot encrypt calls.
+    VoiceConnection.prototype.connect = function connect() { fake.voiceSockets += 1; };
+    return this;
+  }
+}
+
+module.exports = { FakeDiscord, Client };

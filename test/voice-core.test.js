@@ -3255,3 +3255,66 @@ test('profileStore keeps legacy Discord Client profiles and migration contexts c
   assert.equal(targetCtx.contextProperties.locale, targetProfile.locale);
   assert.equal(targetCtx.contextProperties.timezone, targetProfile.timezone);
 });
+
+test('the voice connection of the login library is used only when it can encrypt calls', () => {
+  const { loginLibrarySupportsDave } = require('../server');
+  assert.equal(loginLibrarySupportsDave({ dependencies: { ws: '^8.0.0' } }), false);
+  assert.equal(loginLibrarySupportsDave({ optionalDependencies: { '@snazzah/davey': '^0.1.0' } }), true);
+  assert.equal(loginLibrarySupportsDave(undefined), false);
+  const installed = require('@lng2004/discord.js-selfbot-v13/package.json');
+  assert.equal(loginLibrarySupportsDave(installed), false, 'when this changes, retest the primary media transport');
+});
+
+test('waiting for the media source leaves every byte to the player', async () => {
+  const { waitForMediaSource } = require('../server');
+  const { PassThrough } = require('node:stream');
+  const source = { stream: new PassThrough(), sourceProcess: new EventEmitter() };
+  const waiting = waitForMediaSource(source);
+  source.stream.write('container header');
+  assert.ok((await waiting).bytes > 0);
+  assert.equal(source.stream.listenerCount('readable') + source.sourceProcess.listenerCount('close'), 0);
+  source.stream.end(' and media');
+  let received = '';
+  for await (const chunk of source.stream) received += chunk;
+  assert.equal(received, 'container header and media');
+
+  const failed = { stream: new PassThrough(), sourceProcess: new EventEmitter() };
+  const refused = waitForMediaSource(failed);
+  failed.sourceProcess.emit('close', 1, null);
+  await assert.rejects(refused, /exited before producing media/);
+});
+
+test('closing a media streamer stops its reconnects and removes only its own listeners', () => {
+  const { createAccountStreamer, closeStreamer } = require('../server');
+  const client = new EventEmitter();
+  const own = () => {};
+  client.on('raw', own);
+  const order = [];
+  class Streamer {
+    constructor(owner) {
+      owner.on('raw', () => {});
+      owner.on('raw', () => {});
+      this.voiceConnection = {
+        status: { started: true },
+        streamConnection: { status: { started: true } },
+        // The library reconnects a connection that is still marked as started.
+        stop() { order.push(['voice', this.status.started, this.streamConnection.status.started]); },
+      };
+    }
+    stopStream() { order.push(['stream', this.voiceConnection.streamConnection.status.started]); }
+  }
+  const streamer = createAccountStreamer(Streamer, client);
+  assert.equal(client.listenerCount('raw'), 3);
+  closeStreamer(streamer);
+  closeStreamer(streamer);
+  assert.deepEqual(client.listeners('raw'), [own]);
+  assert.deepEqual(order[0], ['stream', false]);
+  assert.deepEqual(order[1], ['voice', false, false]);
+});
+
+test('accounts whose names share a beginning keep separate sessions', () => {
+  const { keyBelongsToAccount } = require('../server');
+  assert.equal(keyBelongsToAccount('sara__123', 'sara'), true);
+  assert.equal(keyBelongsToAccount('sara__2__123', 'sara'), false);
+  assert.equal(keyBelongsToAccount('sara__2__123', 'sara__2'), true);
+});
