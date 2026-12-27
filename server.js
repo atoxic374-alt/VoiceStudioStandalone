@@ -26,7 +26,20 @@ const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data
 // Restore the October 21 media path: prefer the authenticated VoiceManager
 // connection for camera and Go Live. Streamer remains a guarded fallback only
 // after the primary owner is no longer active.
+// 'primary' = media goes over the login library's own voice connection. That
+// needs DAVE (Discord's end-to-end encryption): since March 2026 Discord closes
+// every voice socket without it (code 4017) outside Stage rooms. Until the login
+// library ships DAVE, the streaming library carries all media instead. Exactly
+// one of the two is used for a start; they never run side by side.
 const MEDIA_TRANSPORT_MODE = 'primary';
+function loginLibrarySupportsDave(manifest) {
+  const { dependencies, optionalDependencies, peerDependencies } = manifest || {};
+  return Object.keys({ ...dependencies, ...optionalDependencies, ...peerDependencies }).some((name) => /davey|libdave/i.test(name));
+}
+const PRIMARY_MEDIA_TRANSPORT_USABLE = MEDIA_TRANSPORT_MODE === 'primary' && (() => {
+  try { return loginLibrarySupportsDave(require('@lng2004/discord.js-selfbot-v13/package.json')); }
+  catch { return false; }
+})();
 function isEmptyPersistedJson(file) {
   try {
     const value = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trim());
@@ -669,7 +682,34 @@ const mediaRunGenerations = new Map();
 // cycle tick. Retrying a broken handshake immediately is both ineffective and
 // causes the upstream voice library to retain transport listeners.
 const primaryMediaFailures = new Map();
-const pendingRoomMoves = new Set();
+// Rooms this app is changing right now. Moves can overlap for one account, so
+// each one is counted and only the last one to finish releases the account.
+const pendingRoomMoves = new Map();
+function beginRoomMove(name) {
+  const key = String(name);
+  pendingRoomMoves.set(key, (pendingRoomMoves.get(key) || 0) + 1);
+}
+function endRoomMove(name) {
+  const key = String(name);
+  const remaining = (pendingRoomMoves.get(key) || 0) - 1;
+  if (remaining > 0) pendingRoomMoves.set(key, remaining);
+  else pendingRoomMoves.delete(key);
+}
+// Accounts waiting for another try at getting back into their saved room.
+const voiceRestoreTimers = new Map();
+const VOICE_RESTORE_RETRY_DELAYS_MS = [5_000, 15_000, 60_000, 300_000];
+// Node fires a timer immediately when its delay exceeds a signed 32-bit integer
+// (about 24.8 days). Clamp the wait; every caller re-checks its own deadline.
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+function timerDelay(milliseconds, minimum = 0) {
+  const value = Number(milliseconds);
+  return Math.min(MAX_TIMER_DELAY_MS, Math.max(minimum, Number.isFinite(value) ? value : minimum));
+}
+const MAX_TASK_INTERVAL_MS = 30 * 24 * 60 * 60 * 1000;
+function taskIntervalMs(value, fallback) {
+  const requested = Number(value);
+  return Math.min(MAX_TASK_INTERVAL_MS, Math.max(1000, Number.isFinite(requested) && requested > 0 ? requested : fallback));
+}
 const timedRoomDepartureChecks = new Set();
 const timedRoomRejoinTimers = new Map();
 let watchdogRunning = false;
@@ -767,7 +807,7 @@ function clearConnectedAccountCache(name) {
   invalidateVoiceGuildCatalog(name);
   profileNitroCache.delete(String(name).toLocaleLowerCase());
   for (const [key, timer] of pendingVoiceStateChecks) {
-    if (key.startsWith(`${name}__`)) { clearTimeout(timer); pendingVoiceStateChecks.delete(key); }
+    if (keyBelongsToAccount(key, name)) { clearTimeout(timer); pendingVoiceStateChecks.delete(key); }
   }
 }
 function scheduleCatalogEvent(guildId, account) {
@@ -800,6 +840,8 @@ function accountHealth(name, entry) {
   return { name, state, credentialState: entry?.credentialState || null, gatewayStatus: status ?? null, username: client?.user?.tag || client?.user?.username || name, lastError: entry?.lastError || null, connectedAt: entry?.connectedAt || null, lastSeenAt: entry?.lastSeenAt || null };
 }
 function sessionKey(name, guildId) { return `${name}__${guildId}`; }
+// Names may contain "__" themselves ("a" and "a__b"), so compare the whole name.
+function keyBelongsToAccount(key, name) { return String(key).slice(0, String(key).lastIndexOf('__')) === String(name); }
 function clearPendingVoiceLeave(name, guildId) {
   const key = sessionKey(name, guildId);
   const pending = pendingVoiceLeaves.get(key);
@@ -939,6 +981,7 @@ function normalizeExclusiveVoiceState(state = {}) {
   if (requested.selfMute) return { selfMute: true, selfDeaf: false, selfVideo: false, selfStream: false };
   return { selfMute: false, selfDeaf: false, selfVideo: false, selfStream: false };
 }
+// Voice presence without media: at most one of deafen or mute.
 function voiceRecoveryState(desiredState = {}) {
   return { ...normalizeExclusiveVoiceState(desiredState), selfVideo: false, selfStream: false };
 }
@@ -982,6 +1025,8 @@ function compactStateHistory(states, history = []) {
 async function recoverVoiceAfterStateFailure(name, guildId, current) {
   const client = getClient(name);
   if (!client || !current?.channelId) return { ok: false, error: 'No confirmed voice session to recover' };
+  const room = currentVoiceRoom(client);
+  if (room && room.channelId !== String(current.channelId)) return { ok: false, error: 'The account has moved to another voice room' };
   // Recovery restores the same voice room. Leaving it here invalidates the
   // session/token that the following OP4 needs and turns a recoverable media
   // failure into a guaranteed voice-state confirmation timeout.
@@ -1006,7 +1051,9 @@ async function executeQuickVoiceControlForAccount(name, guildId, requestedState,
   if (!client) return { name, ok: false, error: 'Account is not connected' };
   const key = sessionKey(name, guildId);
   const saved = voiceSessions.get(key);
-  const observed = readGatewayVoiceState(client, guildId);
+  // A saved session only stands in while Discord's state is unknown. Otherwise
+  // a mute click on an account that was kicked would silently re-join the room.
+  const observed = confirmedVoiceState(client, guildId);
   const active = syntheticStreams.get(name);
   const current = {
     ...(observed || saved || {}),
@@ -1017,17 +1064,14 @@ async function executeQuickVoiceControlForAccount(name, guildId, requestedState,
   if (!saved && current.channelId) voiceSessions.set(key, { name, guildId, ...current });
   const operation = beginAccountOperation(name, guildId, operationType);
   try {
-    const enablingMedia = requestedState.selfVideo === true || requestedState.selfStream === true;
-    const next = normalizeExclusiveVoiceState({
-      selfMute: requestedState.selfMute !== undefined ? requestedState.selfMute : !!current.selfMute,
-      selfDeaf: requestedState.selfDeaf !== undefined ? requestedState.selfDeaf : enablingMedia ? false : !!current.selfDeaf,
-      selfVideo: requestedState.selfVideo !== undefined ? requestedState.selfVideo : !!current.selfVideo,
-      selfStream: requestedState.selfStream !== undefined ? requestedState.selfStream : !!current.selfStream,
-    });
-    if (next.selfDeaf && (next.selfVideo || next.selfStream)) return { name, ok: false, error: 'Invalid deafened media state' };
+    // Modes are exclusive. A mode that is switched on replaces the current one
+    // (mute used to be accepted and then ignored while a stream was running);
+    // switching a mode off keeps whatever else is on.
+    const switchingOn = Object.values(normalizeVoiceState(requestedState)).includes(true);
+    const next = switchingOn ? normalizeExclusiveVoiceState(requestedState) : mergeVoiceState(current, requestedState);
     const activeKind = next.selfStream ? 'go-live' : next.selfVideo ? 'camera' : null;
     if (activeKind && active?.mediaKind === activeKind
-        && primaryMediaTransportIsActive(name, guildId, current.channelId, activeKind)) {
+        && mediaTransportReadyForTarget(name, guildId, current.channelId, activeKind, active, client)) {
       const gatewayMatches = observed?.channelId === current.channelId
         && (activeKind === 'camera' ? observed.selfVideo === true && observed.selfStream !== true : observed.selfStream === true && observed.selfVideo !== true)
         && observed.selfDeaf !== true;
@@ -1059,7 +1103,8 @@ async function executeQuickVoiceControlForAccount(name, guildId, requestedState,
     let result;
     if (next.selfStream || next.selfVideo) {
       result = await startSyntheticStream(name, guildId, next.selfStream ? 'go-live' : 'camera', next);
-      if (!result.ok) await recoverVoiceAfterStateFailure(name, guildId, next);
+      // Back to the mute/deafen the account had before the failed start.
+      if (!result.ok && !result.cancelled) await recoverVoiceAfterStateFailure(name, guildId, current);
     } else {
       result = await sendVoiceOpConfirmed(client, guildId, current.channelId, next, 6000);
     }
@@ -1112,10 +1157,7 @@ async function restoreStateCycleAccount(name, task, expectedRunToken = task?.run
   if (task?.active === false || (expectedRunToken != null && task.runToken !== expectedRunToken)) return { name, ok: false, stale: true, error: 'State cycle is no longer active' };
   let session = voiceSessions.get(sessionKey(name, task.guildId));
   if (!session?.channelId) return { name, ok: false, error: 'No saved voice room to resume this state cycle' };
-  const client = getClient(name);
-  const connection = client?.voice?.connection;
-  if (!connection || String(voiceConnectionChannelId(connection) || '') !== String(session.channelId)
-      || (connection.status != null && connection.status !== 0)) {
+  if (String(readGatewayVoiceState(getClient(name), task.guildId)?.channelId || '') !== String(session.channelId)) {
     const joined = await moveAccount(name, task.guildId, session.channelId, { ...normalizeVoiceState(session), operationType: 'cycle' });
     if (!joined.ok) return { name, ok: false, error: `Unable to restore saved voice room: ${joined.error || 'voice reconnect failed'}` };
     session = voiceSessions.get(sessionKey(name, task.guildId)) || session;
@@ -2620,6 +2662,9 @@ function summary(results) {
 }
 function retryableError(error) {
   const text = String(error?.error || error?.message || '').toLowerCase();
+  // Deferred means "a room move is queued for this account": it runs first once
+  // this attempt lets go of the account, so the next attempt can apply.
+  if (error?.deferred === true && error?.ok !== true) return true;
   if (isHardMediaFailure(error) || isRateLimitFailure(error) || error?.cooldown === true || error?.blocked === true || /cooling down|retry in\s+\d+\s+seconds/.test(text)) return false;
   return /timeout|timed out|did not confirm|gateway not ready|no active gateway|web.?rtc|media transport|temporar|connection|socket|network|live voice target changed|voice state mismatch|transport failed/.test(text);
 }
@@ -2845,6 +2890,33 @@ function ensureSyntheticVideo() {
     throw new Error(`Unable to create synthetic stream source: ${error.message}`);
   }
 }
+// The streaming library listens to every raw Gateway packet of the account and
+// never stops, so each start would leave one more listener behind for good.
+const streamerReleases = new WeakMap();
+function createAccountStreamer(Streamer, client) {
+  const known = new Set(client.listeners?.('raw') || []);
+  const streamer = new Streamer(client);
+  const added = (client.listeners?.('raw') || []).filter((listener) => !known.has(listener));
+  streamerReleases.set(streamer, () => { for (const listener of added) client.off?.('raw', listener); });
+  return streamer;
+}
+// The library takes its own close for a dropped connection and reconnects, unless
+// the connection is marked as not started. Call this before anything closes it.
+function markStreamerClosing(streamer) {
+  for (const connection of [streamer?.voiceConnection?.streamConnection, streamer?.voiceConnection]) {
+    if (connection?.status && typeof connection.status === 'object') connection.status.started = false;
+  }
+}
+function closeStreamer(streamer) {
+  if (!streamer) return;
+  markStreamerClosing(streamer);
+  try { streamer.stopStream?.(); } catch {}
+  try { streamer.voiceConnection?.stop?.(); } catch {}
+  try { streamer._gatewayEmitter?.removeAllListeners?.(); } catch {}
+  try { streamer._voiceConnection = undefined; } catch {}
+  streamerReleases.get(streamer)?.();
+  streamerReleases.delete(streamer);
+}
 function stopSyntheticStream(name, { leaveVoice = false, silent = false, invalidate = true, preserveRestartState = false, preservePendingRestart = false } = {}) {
   // Replacing an old transport as part of a new start must not invalidate the
   // new start's generation. Previously startSyntheticStreamUnqueued() called
@@ -2863,6 +2935,10 @@ function stopSyntheticStream(name, { leaveVoice = false, silent = false, invalid
   const active = syntheticStreams.get(name);
   const trackedStreamer = mediaStreamers.get(name);
   const streamers = [...new Set([active?.streamer, trackedStreamer].filter(Boolean))];
+  // silent: the account is leaving this room or has already left it. Everything
+  // the streamer would send still names the old room and would pull it back.
+  if (silent) for (const streamer of streamers) { try { streamer.sendOpcode = () => {}; } catch {} }
+  streamers.forEach(markStreamerClosing);
   if (active) {
     attachVoiceTransportErrorHandler(active.streamConnection, { account: name, transport: 'stream', guildId: active.guildId, channelId: active.channelId });
     attachVoiceTransportErrorHandler(active.connection, { account: name, transport: 'voice', guildId: active.guildId, channelId: active.channelId });
@@ -2888,11 +2964,6 @@ function stopSyntheticStream(name, { leaveVoice = false, silent = false, invalid
     if (active.connection?.streamConnection === active.streamConnection) {
       try { active.connection.streamConnection = null; } catch {}
     }
-    try { active.streamer?.voiceConnection?.stop?.(); } catch {}
-    try { active.streamer?._gatewayEmitter?.removeAllListeners?.(); } catch {}
-    if (!leaveVoice && active.streamer) {
-      try { active.streamer._voiceConnection = undefined; } catch {}
-    }
   }
   syntheticStreams.delete(name);
   for (const streamer of streamers) {
@@ -2900,10 +2971,7 @@ function stopSyntheticStream(name, { leaveVoice = false, silent = false, invalid
     attachVoiceTransportErrorHandler(streamer.voiceConnection?.streamConnection, { account: name, transport: 'stream' });
     guardVoiceWebSocketTeardown(streamer.voiceConnection, { account: name, transport: 'streamer-voice' });
     guardVoiceWebSocketTeardown(streamer.voiceConnection?.streamConnection, { account: name, transport: 'stream' });
-    try { streamer.stopStream?.(); } catch {}
-    try { streamer.voiceConnection?.stop?.(); } catch {}
-    try { streamer._gatewayEmitter?.removeAllListeners?.(); } catch {}
-    try { streamer._voiceConnection = undefined; } catch {}
+    closeStreamer(streamer);
   }
   const streamer = trackedStreamer;
   if (leaveVoice) {
@@ -2996,7 +3064,8 @@ function scheduleMediaRestart(name, active, reason, error = reason) {
 function createBlackMediaSource() {
   const sourceProcess = spawn(FFMPEG_PATH || 'ffmpeg', [
     '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=640x360:r=15',
-    '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-pix_fmt', 'yuv420p',
+    // One key frame per second lets a new viewer see the picture right away.
+    '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-pix_fmt', 'yuv420p', '-bf', '0', '-g', '15',
     '-f', 'nut', 'pipe:1',
   ], { stdio: ['ignore', 'pipe', 'pipe'] });
   // ChildProcess reports spawn failures asynchronously. Without this listener
@@ -3013,14 +3082,13 @@ function createBlackMediaSource() {
 function waitForMediaSource(source, timeoutMs = 3000) {
   let cleanup = () => {};
   const waiting = new Promise((resolve, reject) => {
-    let received = false;
-    const onData = (chunk) => {
-      if (chunk?.length) { received = true; cleanup(); resolve({ bytes: chunk.length }); }
-    };
-    const onError = (error) => { if (!received) { cleanup(); reject(error); } };
-    const onClose = (code, signal) => { if (!received) { cleanup(); reject(new Error(`FFmpeg exited before producing media (code=${code}, signal=${signal || 'none'})`)); } };
-    cleanup = () => { source.stream.off('data', onData); source.sourceProcess.off('error', onError); source.sourceProcess.off('close', onClose); };
-    source.stream.on('data', onData);
+    // Only look, never read: the first bytes are the container header, and the
+    // demuxer cannot open the stream without them.
+    const onReadable = () => { if (source.stream.readableLength > 0) { cleanup(); resolve({ bytes: source.stream.readableLength }); } };
+    const onError = (error) => { cleanup(); reject(error); };
+    const onClose = (code, signal) => { cleanup(); reject(new Error(`FFmpeg exited before producing media (code=${code}, signal=${signal || 'none'})`)); };
+    cleanup = () => { source.stream.off('readable', onReadable); source.sourceProcess.off('error', onError); source.sourceProcess.off('close', onClose); };
+    source.stream.on('readable', onReadable);
     source.sourceProcess.once('error', onError);
     source.sourceProcess.once('close', onClose);
   });
@@ -3423,16 +3491,32 @@ async function joinMediaVoiceWithDiagnostics(client, streamer, guildId, channelI
     }
     if (events.samples.length < 12 && (isOwn || (!isState && guildMatches))) events.samples.push({ type: packet.t, guildId: data.guild_id ?? null, channelId: data.channel_id ?? null, endpoint: data.endpoint ?? null, hasToken: Boolean(data.token), hasSessionId: Boolean(data.session_id), isOwn });
   };
-  const onVoiceState = (data) => { events.voiceState += 1; if (events.samples.length < 12) events.samples.push({ type: 'streamer:VOICE_STATE_UPDATE', guildId: data?.guild_id ?? null, channelId: data?.channel_id ?? null, hasSessionId: Boolean(data?.session_id) }); };
-  const onVoiceServer = (data) => { events.voiceServer += 1; if (events.samples.length < 12) events.samples.push({ type: 'streamer:VOICE_SERVER_UPDATE', guildId: data?.guild_id ?? null, endpoint: data?.endpoint ?? null, hasToken: Boolean(data?.token) }); };
+  let refusalTimer = null;
+  let closeReason = null;
+  let watchedSocket = null;
+  // The library opens its socket while it handles the second of these events.
+  const watchSocket = () => setImmediate(() => {
+    const socket = streamer?.voiceConnection?.ws;
+    if (!socket || socket === watchedSocket) return;
+    watchedSocket = socket;
+    socket.addEventListener?.('close', (event) => { closeReason = [`code ${event.code}`, event.reason].filter(Boolean).join(': '); });
+  });
+  const onVoiceState = (data) => { watchSocket(); events.voiceState += 1; if (events.samples.length < 12) events.samples.push({ type: 'streamer:VOICE_STATE_UPDATE', guildId: data?.guild_id ?? null, channelId: data?.channel_id ?? null, hasSessionId: Boolean(data?.session_id) }); };
+  const onVoiceServer = (data) => { watchSocket(); events.voiceServer += 1; if (events.samples.length < 12) events.samples.push({ type: 'streamer:VOICE_SERVER_UPDATE', guildId: data?.guild_id ?? null, endpoint: data?.endpoint ?? null, hasToken: Boolean(data?.token) }); };
   client?.on?.('raw', onRaw);
   streamer?._gatewayEmitter?.on?.('VOICE_STATE_UPDATE', onVoiceState);
   streamer?._gatewayEmitter?.on?.('VOICE_SERVER_UPDATE', onVoiceServer);
   logMediaEvent('info', 'media.join.diagnostics_start', { ...context, diagnostics: mediaJoinDiagnostics(client, streamer, guildId, channelId, events) });
   try {
-    return await withTimeout(streamer.joinVoice(guildId, channelId), timeoutMs, 'Dedicated media voice connection timed out', {
-      onTimeout: () => { try { streamer.stopStream?.(); } catch {} try { streamer.voiceConnection?.stop?.(); } catch {} },
+    // The library does not report a refused socket; it just never gets ready.
+    const refused = new Promise((_, reject) => {
+      refusalTimer = setInterval(() => {
+        if (streamer.voiceConnection?._closed !== true) return;
+        closeReason ||= 'no close code';
+        reject(new Error(`Discord closed the media voice connection (${closeReason})`));
+      }, 100);
     });
+    return await withTimeout(Promise.race([streamer.joinVoice(guildId, channelId), refused]), timeoutMs, 'Dedicated media voice connection timed out');
   } catch (error) {
     const diagnostics = mediaJoinDiagnostics(client, streamer, guildId, channelId, events);
     logMediaEvent('error', 'media.join.diagnostics_failed', { ...context, error: error?.message || String(error), diagnostics });
@@ -3443,29 +3527,41 @@ async function joinMediaVoiceWithDiagnostics(client, streamer, guildId, channelI
     if (!diagnostics.voiceSocketStarted) waiting.push('voice-socket-not-started');
     if (diagnostics.voiceSocketStarted && !diagnostics.voiceSocketOpen) waiting.push('voice-socket-not-open');
     if (diagnostics.voiceSocketOpen && !diagnostics.webRtcReady) waiting.push('voice-websocket/WebRTC');
-    const detail = waiting.length ? waiting.join(', ') : 'unknown-join-stage';
+    const detail = closeReason ? 'voice-socket-closed-by-discord' : waiting.length ? waiting.join(', ') : 'unknown-join-stage';
     logMediaEvent('error', 'media.join.failure_classified', { ...context, stage: detail, hints: diagnostics.failureHints, diagnostics });
-    throw new Error(`${error?.message || String(error)} [stage=${detail}; hints=${diagnostics.failureHints.join('|') || 'none'}; diagnostics=${JSON.stringify(diagnostics)}]`);
+    // The full diagnostics are in media-events.log; people only need the stage.
+    throw new Error(closeReason ? error.message : `${error?.message || String(error)} (waiting for: ${detail})`);
   } finally {
+    clearInterval(refusalTimer);
     client?.off?.('raw', onRaw);
     streamer?._gatewayEmitter?.off?.('VOICE_STATE_UPDATE', onVoiceState);
     streamer?._gatewayEmitter?.off?.('VOICE_SERVER_UPDATE', onVoiceServer);
   }
 }
-async function resyncPrimaryVoiceForMedia(client, guildId, channelId, session) {
-  // A dedicated Streamer uses the same Discord gateway as the primary voice
-  // connection. Re-asserting the primary room immediately before the media
-  // handshake gives Discord a clean, current voice session/token pair instead
-  // of relying on a stale VOICE_STATE_UPDATE from the previous room.
-  const primary = await sendVoiceOpConfirmed(client, guildId, channelId, {
-    selfMute: !!session?.selfMute,
-    selfDeaf: !!session?.selfDeaf,
-    selfVideo: false,
-    selfStream: false,
-  }, 4500);
-  if (!primary.ok) throw new Error(`Primary voice resync failed: ${primary.error}`);
-  await new Promise((resolve) => setTimeout(resolve, 350));
-  return primary;
+// Discord hands out voice-server details only when an account enters a room. An
+// account that is already inside gets none, and the media handshake would wait
+// for a VOICE_SERVER_UPDATE that never comes. So it leaves and comes back.
+async function enterRoomWithStreamer(client, streamer, guildId, channelId, voiceFlags, context) {
+  const { account } = context;
+  beginRoomMove(account);
+  let left = null;
+  try {
+    const room = currentVoiceRoom(client);
+    if (room) {
+      left = await sendVoiceOpConfirmed(client, room.guildId, null, {}, 3000);
+      if (!left.ok) left = await sendVoiceOpConfirmed(client, room.guildId, null, {}, 3000);
+      if (!left.ok) throw new Error(`Could not re-enter the voice room for media: ${left.error}`);
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    }
+    return await joinMediaVoiceWithDiagnostics(client, streamer, guildId, channelId, MEDIA_JOIN_TIMEOUT_MS, context);
+  } catch (error) {
+    // A failed handshake must not cost the account its room.
+    if (left?.ok && !currentVoiceRoom(client) && getClient(account) === client) {
+      const back = await enterVoiceRoom(client, guildId, channelId, voiceFlags, 4000);
+      if (!back.ok) logMediaEvent('warn', 'media.room_not_restored', { ...context, guildId, channelId, error: back.error });
+    }
+    throw error;
+  } finally { endRoomMove(account); }
 }
 function waitForWebRtcReady(streamer, timeoutMs = 6000, isCurrent = () => true) {
   return new Promise((resolve, reject) => {
@@ -4000,7 +4096,7 @@ async function startSyntheticStreamUnqueued(name, guildId, mediaKind = 'go-live'
   if (!channel) return { ok: false, error: 'Voice channel is not available for streaming' };
   let primaryConnection = client.voice?.connection;
   const gatewayVoiceState = readGatewayVoiceState(client, guildId);
-  if (MEDIA_TRANSPORT_MODE === 'primary' && !primaryConnection
+  if (PRIMARY_MEDIA_TRANSPORT_USABLE && !primaryConnection
       && String(gatewayVoiceState?.channelId || '') === String(session.channelId)) {
     logMediaEvent('warn', 'media.primary_voice_session_refresh', { account: name, guildId, channelId: session.channelId, mediaKind, reason: 'gateway-in-room-without-live-connection' });
     const left = await sendVoiceOpConfirmed(client, guildId, null, {
@@ -4016,7 +4112,7 @@ async function startSyntheticStreamUnqueued(name, guildId, mediaKind = 'go-live'
   // Camera recovery is handled by ensurePrimaryVoiceConnectionReady() inside
   // startBuiltInGoLive(). Do not pre-join here and make it attempt a second
   // VoiceManager join when the first one failed or returned a stale connection.
-  if (MEDIA_TRANSPORT_MODE === 'primary' && mediaKind !== 'camera'
+  if (PRIMARY_MEDIA_TRANSPORT_USABLE && mediaKind !== 'camera'
       && (!primaryConnection || String(voiceConnectionChannelId(primaryConnection)) !== String(session.channelId))
       && typeof client.voice?.joinChannel === 'function') {
     try {
@@ -4039,13 +4135,13 @@ async function startSyntheticStreamUnqueued(name, guildId, mediaKind = 'go-live'
       primaryConnection = null;
     }
   }
-  // Prefer the already-authenticated primary voice connection. Opening a
-  // second Streamer voice connection on the same gateway is what produces the
-  // observed state=184/token=missing timeout: Discord can deliver the state
-  // event while omitting VOICE_SERVER_UPDATE for the competing transport.
+  // A usable primary connection is the only transport. Opening a second
+  // Streamer voice connection next to it is what produces the observed
+  // state=184/token=missing timeout: Discord can deliver the state event while
+  // omitting VOICE_SERVER_UPDATE for the competing transport.
   const primaryCheck = primaryMediaTransportCheck(primaryConnection, mediaKind, session.channelId);
   const canEstablishCameraVoice = mediaKind === 'camera' && !primaryConnection;
-  if (MEDIA_TRANSPORT_MODE === 'primary' && mediaKind === 'go-live' && primaryCheck.ok) {
+  if (PRIMARY_MEDIA_TRANSPORT_USABLE && mediaKind === 'go-live' && primaryCheck.ok) {
     try {
       loadNativeWebRtcAddon();
     } catch (error) {
@@ -4053,7 +4149,7 @@ async function startSyntheticStreamUnqueued(name, guildId, mediaKind = 'go-live'
       return failureResultFromError(error);
     }
   }
-  if (MEDIA_TRANSPORT_MODE === 'primary' && (primaryCheck.ok || canEstablishCameraVoice)) {
+  if (PRIMARY_MEDIA_TRANSPORT_USABLE && (primaryCheck.ok || canEstablishCameraVoice)) {
     logMediaEvent('info', 'media.primary_transport_selected', { account: name, guildId, channelId: session.channelId, mediaKind, method: primaryCheck.method || 'ensure-primary-voice' });
     const primaryResult = await startBuiltInGoLive(name, guildId, session, mediaKind, isCurrentRun);
     if (primaryResult.ok) {
@@ -4068,33 +4164,29 @@ async function startSyntheticStreamUnqueued(name, guildId, mediaKind = 'go-live'
       return primaryResult;
     }
   }
-  if (MEDIA_TRANSPORT_MODE === 'primary' && !dedicatedMediaFallbackAllowed(client)) {
+  if (PRIMARY_MEDIA_TRANSPORT_USABLE && !dedicatedMediaFallbackAllowed(client)) {
     const error = `Primary media transport unavailable (${primaryCheck.reason}); dedicated voice fallback is disabled to prevent a competing handshake`;
     logMediaEvent('error', 'media.primary_transport_unavailable', { account: name, guildId, channelId: session.channelId, mediaKind, reason: primaryCheck.reason, primaryConnectionPresent: !!client.voice?.connection });
     logMediaEvent('warn', 'media.dedicated_fallback_blocked', { account: name, guildId, channelId: session.channelId, mediaKind, reason: 'single-primary-transport-mode' });
     return { ok: false, error };
   }
-  if (MEDIA_TRANSPORT_MODE !== 'primary' || mediaKind === 'go-live') {
-    try {
-      loadNativeWebRtcAddon();
-    } catch (error) {
-      logMediaEvent('error', 'media.native_addon_unavailable', { account: name, guildId, channelId: session.channelId, mediaKind, error: error.message });
-      return failureResultFromError(error);
-    }
+  // Check the native addon before the account leaves its room for the handshake.
+  try {
+    loadNativeWebRtcAddon();
+  } catch (error) {
+    logMediaEvent('error', 'media.native_addon_unavailable', { account: name, guildId, channelId: session.channelId, mediaKind, error: error.message });
+    return failureResultFromError(error);
   }
-  const releasedPrimary = releasePrimaryVoiceForStreamer(client, { account: name, guildId, channelId: session.channelId });
-  if (releasedPrimary) {
+  if (releasePrimaryVoiceForStreamer(client, { account: name, guildId, channelId: session.channelId })) {
     logMediaEvent('info', 'media.primary_voice_released_for_streamer', { account: name, guildId, channelId: session.channelId, mediaKind });
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    if (!isCurrentRun()) return { ok: false, cancelled: true, error: 'Media start cancelled by a newer account operation' };
   }
-  logMediaEvent('info', 'media.dedicated_transport_selected', { account: name, guildId, channelId: session.channelId, mediaKind, mode: MEDIA_TRANSPORT_MODE, primaryConnectionPresent: !!client.voice?.connection, fallback: 'streamer-only' });
+  logMediaEvent('info', 'media.dedicated_transport_selected', { account: name, guildId, channelId: session.channelId, mediaKind, mode: 'streamer' });
   let lastError;
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     let streamer;
     let controller;
     let source;
-    let createdStreamer = false;
+    let active;
     let stage = 'module';
     try {
       const { Streamer, playStream } = await loadVideoStreamModule();
@@ -4102,31 +4194,30 @@ async function startSyntheticStreamUnqueued(name, guildId, mediaKind = 'go-live'
       logMediaEvent('info', 'media.module_ready', { account: name, guildId, channelId: session.channelId, mediaKind, attempt });
       // Each media run gets a fresh transport. Reusing a finished transport can
       // silently stop the next camera or Go Live session.
-      streamer = new Streamer(client);
+      streamer = createAccountStreamer(Streamer, client);
       stage = 'streamer-created';
       logMediaEvent('info', 'media.streamer_created', { account: name, guildId, channelId: session.channelId, mediaKind, attempt });
       registerAccountStreamer(name, streamer);
-      createdStreamer = true;
       installVoiceEventFilter(streamer, client.user?.id, guildId, session.channelId);
-      // The library calls signalVideo(false) from joinVoice(). Its default
-      // payload also sets self_deaf=true, which can override the account's
-      // primary voice state and break the dedicated media handshake. Keep the
-      // historical payload used by the working media path.
-      streamer.signalVideo = (enabled) => streamer.sendOpcode(4, {
-        guild_id: guildId,
-        channel_id: session.channelId,
-        self_mute: !!session.selfMute,
-        self_deaf: false,
-        self_video: !!enabled,
-      });
-      // A fresh Streamer can expose a placeholder voiceConnection before its
-      // gateway/WebRTC handshake is complete. Always call joinVoice for a new
-      // transport; checking only the object existence can skip the handshake
-      // and leave the media connection waiting until the timeout.
+      // The library calls signalVideo(false) from joinVoice() to enter the room
+      // and later to switch the camera flag. Its default payload deafens the
+      // account, so send our own. Only the first call may enter the room: an
+      // account that has since moved or left must not be pulled back by a flag.
+      let entered = false;
+      streamer.signalVideo = (enabled) => {
+        if (entered && String(readGatewayVoiceState(client, guildId)?.channelId || '') !== String(session.channelId)) return;
+        entered = true;
+        streamer.sendOpcode(4, {
+          guild_id: guildId,
+          channel_id: session.channelId,
+          self_mute: !!session.selfMute,
+          self_deaf: false,
+          self_video: !!enabled,
+        });
+      };
       stage = 'join-voice';
-      logMediaEvent('info', 'media.join.start', { account: name, guildId, channelId: session.channelId, mediaKind, attempt });
-      logMediaEvent('info', 'media.join.waiting_gateway', { account: name, guildId, channelId: session.channelId, mediaKind, attempt, timeoutMs: MEDIA_JOIN_TIMEOUT_MS });
-      await joinMediaVoiceWithDiagnostics(client, streamer, guildId, session.channelId, MEDIA_JOIN_TIMEOUT_MS, { account: name, mediaKind, attempt });
+      logMediaEvent('info', 'media.join.start', { account: name, guildId, channelId: session.channelId, mediaKind, attempt, timeoutMs: MEDIA_JOIN_TIMEOUT_MS });
+      await enterRoomWithStreamer(client, streamer, guildId, session.channelId, { selfMute: !!session.selfMute, selfDeaf: false }, { account: name, mediaKind, attempt });
       if (!isCurrentRun()) throw new Error('Media start cancelled by a newer account operation');
       logMediaEvent('info', 'media.join.ready', { account: name, guildId, channelId: session.channelId, mediaKind, attempt });
       controller = new AbortController();
@@ -4134,46 +4225,34 @@ async function startSyntheticStreamUnqueued(name, guildId, mediaKind = 'go-live'
       stage = 'ffmpeg-output';
       await waitForMediaSource(source);
       logMediaEvent('info', 'media.ffmpeg_ready', { account: name, guildId, channelId: session.channelId, mediaKind, attempt, pid: source.sourceProcess.pid });
-      const active = { streamer, controller, sourceProcess: source.sourceProcess, guildId, channelId: session.channelId, mediaKind, startedAt };
-      syntheticStreams.set(name, active);
-      const task = playStream(source.stream, streamer, { type: mediaKind, format: 'nut', width: 640, height: 360, frameRate: 15 }, controller.signal);
       if (!isCurrentRun()) throw new Error('Media start cancelled by a newer account operation');
+      active = { streamer, controller, sourceProcess: source.sourceProcess, guildId, channelId: session.channelId, mediaKind, startedAt };
+      syntheticStreams.set(name, active);
       stage = 'webrtc-ready';
+      const task = playStream(source.stream, streamer, { type: mediaKind, format: 'nut', width: 640, height: 360, frameRate: 15 }, controller.signal);
       active.task = task;
-      task.then(() => {
+      const ended = (reason, error) => {
         active.completedAt = Date.now();
-        if (syntheticStreams.get(name) === active) {
-          // The media transport ended; keep the primary voice session alive
-          // while a replacement transport is scheduled.
-          active.restarting = true;
-          stopSyntheticStream(name, { preserveRestartState: true });
-          active.restarting = false;
-          scheduleMediaRestart(name, active, 'media task ended');
-        }
-      }).catch((error) => {
-        logMediaEvent('error', 'media.runtime_failed', { account: name, guildId, channelId: session.channelId, mediaKind, error: error?.message || String(error) });
-        if (syntheticStreams.get(name) === active) {
-          // Runtime media failures must not turn into a voice-room leave.
-          active.restarting = true;
-          stopSyntheticStream(name, { preserveRestartState: true });
-          active.restarting = false;
-          scheduleMediaRestart(name, active, error?.message || 'media task failed', error);
-        }
-      });
+        // An intentional stop has already replaced or removed this transport.
+        if (syntheticStreams.get(name) !== active || controller.signal.aborted) return;
+        if (error) logMediaEvent('error', 'media.runtime_failed', { account: name, guildId, channelId: session.channelId, mediaKind, error: error?.message || String(error) });
+        // Runtime media failures must not turn into a voice-room leave: only the
+        // transport ends, and a replacement is scheduled.
+        stopSyntheticStream(name, { preserveRestartState: true });
+        scheduleMediaRestart(name, active, reason, error || reason);
+      };
+      task.then(() => ended('media task ended'), (error) => ended(error?.message || 'media task failed', error));
       await waitForMediaReadiness(streamer, mediaKind, MEDIA_WEBRTC_TIMEOUT_MS, isCurrentRun);
       logMediaEvent('info', 'media.webrtc_ready', { account: name, guildId, channelId: session.channelId, mediaKind, attempt });
       if (active.completedAt || syntheticStreams.get(name) !== active) throw new Error('Media transport stopped before activation');
-      const mediaState = mediaKind === 'camera'
-        ? { selfMute: !!session.selfMute, selfDeaf: false, selfVideo: true, selfStream: false }
-        : { selfMute: !!session.selfMute, selfDeaf: false, selfVideo: false, selfStream: true };
       // For Go Live, the library's STREAM_CREATE/STREAM_SERVER_UPDATE flow and
       // the ready stream WebRTC connection are the real Discord confirmation.
       // Do not send a second OP4 with self_stream: Streamer.signalStream() owns
       // that state, and a competing OP4 can cancel/replace the live stream.
       const confirmed = mediaKind === 'camera'
-        ? await sendVoiceOpConfirmed(client, guildId, session.channelId, mediaState, 3000)
-        // Go Live's stream transport owns the stream flag. Sending a second OP4
-        // here used to force selfDeaf=true and could override the selected state.
+        ? await sendVoiceOpConfirmed(client, guildId, session.channelId, {
+          selfMute: !!session.selfMute, selfDeaf: false, selfVideo: true, selfStream: false, confirmOmittedFalseFlags: ['selfStream'],
+        }, 3000)
         : { ok: true, confirmed: true, source: 'stream-transport' };
       if (!confirmed.ok) throw new Error(confirmed.error || 'Discord did not accept media state');
       mediaDesired.set(name, { guildId, channelId: session.channelId, mediaKind });
@@ -4182,26 +4261,26 @@ async function startSyntheticStreamUnqueued(name, guildId, mediaKind = 'go-live'
       return { ok: true };
     } catch (error) {
       lastError = error;
+      // Clean up only this failed media transport; the account stays in its room.
+      if (active && syntheticStreams.get(name) === active) syntheticStreams.delete(name);
+      markStreamerClosing(streamer);
       try { controller?.abort?.(); } catch {}
       try { source?.sourceProcess?.kill?.('SIGTERM'); } catch {}
-      // Clean up only this failed media transport. The account may still be
-      // connected to the primary voice room.
-      try { streamer?.stopStream?.(); } catch {}
-      try { streamer?.voiceConnection?.stop?.(); } catch {}
-      try { streamer?._gatewayEmitter?.removeAllListeners?.(); } catch {}
-      try { if (streamer) streamer._voiceConnection = undefined; } catch {}
-      if (syntheticStreams.get(name)?.streamer === streamer) syntheticStreams.delete(name);
-      if (createdStreamer && mediaStreamers.get(name) === streamer) mediaStreamers.delete(name);
-      if (mediaKind === 'camera' && !isNativeAddonFailure(error)) {
-        const reset = await resetFailedCameraState(client, client?.voice?.connection, guildId, session.channelId, session);
-        if (!reset?.ok) logMediaEvent('warn', 'media.camera_state_reset_unconfirmed', { account: name, guildId, channelId: session.channelId, error: reset?.error || 'Camera state reset was not confirmed' });
-      }
+      closeStreamer(streamer);
+      if (mediaStreamers.get(name) === streamer) mediaStreamers.delete(name);
       logMediaEvent('error', 'media.attempt_failed', { account: name, guildId, channelId: session.channelId, mediaKind, attempt, stage, error: error?.message || String(error) });
-      if (attempt < 2 && isCurrentRun() && !isHardMediaFailure(error)) await new Promise((resolve) => setTimeout(resolve, 1000));
-      else if (isHardMediaFailure(error)) break;
+      if (attempt === 2 || !isCurrentRun() || isHardMediaFailure(error)) break;
+      await new Promise((resolve) => setTimeout(resolve, 1000));
     }
   }
+  const superseded = !isCurrentRun();
   stopSyntheticStream(name);
+  // Do not leave a camera icon behind that has no video.
+  const room = currentVoiceRoom(client);
+  if (room?.selfVideo && room.channelId === String(session.channelId)) {
+    await enterVoiceRoom(client, guildId, session.channelId, { selfMute: !!session.selfMute, selfDeaf: false }, 3000);
+  }
+  if (superseded) return { ok: false, cancelled: true, error: 'Media start cancelled by a newer account operation' };
   return failureResultFromError(lastError || new Error(`Unable to start ${mediaKind}`));
 }
 async function withAccountLock(name, operation) {
@@ -4577,6 +4656,13 @@ async function connectOneWithRetry(token, name) {
     try { return await connectOne(normalizedToken, name); }
     catch (error) {
       lastError = error;
+      if (error?.code === 'ACCOUNT_CONNECTION_CONFLICT') {
+        // Give an already saved account a visible reason; do not list the
+        // duplicate as one more failed account.
+        const savedName = findCaseInsensitiveKey(savedAccountRecords, String(name || '').trim());
+        if (savedName && !clients.has(savedName)) recordFailedAccount(savedName, normalizedToken, error, 'duplicate');
+        throw error;
+      }
       const kind = discordErrorKind(error);
       if (kind === 'invalid-credential' || isCaptchaChallengeError(error) || isPermanentConnectionError(error)) break;
       if (attempt === maxAttempts - 1) break;
@@ -4651,12 +4737,11 @@ async function withProfileWriteLock(name, worker) {
 }
 function accountHasWorkInProgress(name) {
   const lower = String(name).toLocaleLowerCase();
-  const prefix = `${name}__`;
   return accountLocks.has(name) || accountOperations.has(operationKey(name))
     || pendingServerJoins.has(lower) || profileWriteLocks.has(lower)
     || syntheticStreams.has(name) || mediaStreamers.has(name)
     || pendingMediaRestarts.has(name) || pendingRoomMoves.has(name) || timedRoomRejoinTimers.has(name)
-    || [...pendingVoiceLeaves.keys()].some((key) => String(key).startsWith(prefix));
+    || [...pendingVoiceLeaves.values()].some((item) => item.name === String(name));
 }
 function cancelAccountOperation(name) {
   const operation = accountOperations.get(operationKey(name));
@@ -4806,7 +4891,11 @@ function canJoin(channel, memberOrId) {
   const permissions = channel?.permissionsFor?.(memberOrId);
   return (permissions?.has?.('VIEW_CHANNEL') ?? true) && (permissions?.has?.('CONNECT') ?? true);
 }
-function validateTarget(client, guildId, channelId) {
+function canExceedRoomLimit(channel, memberOrId) {
+  // Discord lets members with Move Members into a full room.
+  return channel?.permissionsFor?.(memberOrId)?.has?.('MOVE_MEMBERS') === true;
+}
+function validateTarget(client, guildId, channelId, { ignoreCapacity = false } = {}) {
   const guild = client?.guilds?.cache?.get?.(guildId);
   if (!guild) return { ok: false, error: 'Guild not found in this account' };
   const channel = guild.channels?.cache?.get?.(channelId);
@@ -4817,9 +4906,11 @@ function validateTarget(client, guildId, channelId) {
   const limit = Number(channel.userLimit || 0);
   const current = channel.members?.size || 0;
   const alreadyIn = guild.voiceStates?.cache?.get?.(client.user?.id)?.channelId === channelId;
-  if (!alreadyIn && limit > 0 && current >= limit) return { ok: false, error: 'Voice channel is full' };
+  if (!ignoreCapacity && !alreadyIn && limit > 0 && current >= limit && !canExceedRoomLimit(channel, me)) return { ok: false, error: 'Voice channel is full' };
   return { ok: true, guild, channel };
 }
+// How full a room is changes from minute to minute, so it cannot disqualify a
+// rotation: a full room is skipped by the move itself when its turn comes.
 function validateRotationTargetsForAccounts(accounts, guildId, channelIds) {
   const failures = [];
   for (const name of accounts) {
@@ -4829,7 +4920,7 @@ function validateRotationTargetsForAccounts(accounts, guildId, channelIds) {
       continue;
     }
     for (const channelId of channelIds) {
-      const target = validateTarget(client, String(guildId), String(channelId));
+      const target = validateTarget(client, String(guildId), String(channelId), { ignoreCapacity: true });
       if (!target.ok) failures.push({ name, channelId: String(channelId), ok: false, error: target.error });
     }
   }
@@ -4844,9 +4935,13 @@ function validateMediaTarget(client, guildId, channelId) {
   return target;
 }
 function readGatewayVoiceState(client, guildId) {
-  const state = client?.guilds?.cache?.get?.(guildId)?.voiceStates?.cache?.get?.(client.user?.id)
+  const guildStates = client?.guilds?.cache?.get?.(guildId)?.voiceStates?.cache;
+  const state = guildStates?.get?.(client.user?.id)
     || client?.voiceStates?.cache?.get?.(client.user?.id);
-  const connection = client?.voice?.connection;
+  // Discord's own voice states decide. A library connection can outlive the
+  // room (a new Gateway session drops the account without any event), so it is
+  // only consulted when this server has no voice-state cache at all.
+  const connection = typeof guildStates?.get === 'function' ? null : client?.voice?.connection;
   const connectedGuildId = connection?.channel?.guild?.id || connection?.channel?.guildId;
   const fallback = connection?.channel?.id && (!guildId || String(connectedGuildId) === String(guildId)) ? {
     channelId: connection.channel.id,
@@ -4871,6 +4966,26 @@ function readCachedGatewayVoiceState(client, guildId) {
   return client?.guilds?.cache?.get?.(guildId)?.voiceStates?.cache?.get?.(client.user?.id)
     || client?.voiceStates?.cache?.get?.(client.user?.id)
     || null;
+}
+// A Discord user is in at most one voice room, in whichever server that is.
+function currentVoiceRoom(client) {
+  const userId = client?.user?.id;
+  if (!userId) return null;
+  for (const guild of client.guilds?.cache?.values?.() || []) {
+    if (!guild.voiceStates?.cache?.get?.(userId)?.channelId) continue;
+    const state = readGatewayVoiceState(client, guild.id);
+    if (state?.channelId) return { ...state, guildId: String(guild.id), channelId: String(state.channelId) };
+  }
+  return null;
+}
+// Like readGatewayVoiceState(), but tells "not in a room" (channelId: null) from
+// "cannot tell yet" (null: Gateway reconnecting or the server is not loaded).
+function confirmedVoiceState(client, guildId) {
+  const state = readGatewayVoiceState(client, guildId);
+  if (state) return state;
+  const ready = client?.ws?.status === 0 || client?.isReady?.();
+  const known = typeof client?.guilds?.cache?.get?.(guildId)?.voiceStates?.cache?.get === 'function';
+  return ready && known ? { guildId, channelId: null } : null;
 }
 function getVoiceGuildCatalog(name, entry) {
   const cached = voiceGuildCatalogCache.get(name);
@@ -4938,8 +5053,7 @@ function buildClientSnapshots() {
   const snapshots = [...clients.entries()].map(([name, entry]) => {
     const user = entry.client?.user;
     const savedVoiceCandidate = sessionByName.get(name) || null;
-    const guilds = [...(entry.client?.guilds?.cache?.values?.() || [])];
-    const actualVoiceCandidate = guilds.map((guild) => readGatewayVoiceState(entry.client, guild.id)).find((voice) => voice?.channelId) || null;
+    const actualVoiceCandidate = currentVoiceRoom(entry.client);
     const pendingLeave = [...pendingVoiceLeaves.values()].find((item) => item.name === name);
     const pendingLeaveStillTargetsRoom = !!pendingLeave && (
       (actualVoiceCandidate && String(actualVoiceCandidate.guildId) === pendingLeave.guildId && String(actualVoiceCandidate.channelId) === pendingLeave.channelId)
@@ -4947,7 +5061,8 @@ function buildClientSnapshots() {
     );
     const savedVoice = pendingLeaveStillTargetsRoom ? null : savedVoiceCandidate;
     const actualVoice = pendingLeaveStillTargetsRoom ? null : actualVoiceCandidate;
-    const savedGuildVoice = savedVoice && entry.client ? readGatewayVoiceState(entry.client, savedVoice.guildId) : null;
+    // While this app is moving the account it is briefly outside any room.
+    const savedGuildVoice = savedVoice && entry.client && !pendingRoomMoves.has(name) ? confirmedVoiceState(entry.client, savedVoice.guildId) : null;
     // A cached VoiceState with channelId=null is authoritative: do not display
     // the last persisted room as though the account were still connected.
     // If the account joined another guild, prefer that active state instead.
@@ -4993,8 +5108,9 @@ function buildVoiceSessionSnapshots() {
     if (!entry?.client) continue;
     for (const session of (sessionsByName.get(name) || [])) {
       const ready = entry.client?.ws?.status === 0 || entry.client?.isReady?.();
-      const actual = ready ? readGatewayVoiceState(entry.client, session.guildId) : null;
-      if (actual && !actual.channelId) { removeSessionsForAccount(name, session.guildId); continue; }
+      const actual = ready ? confirmedVoiceState(entry.client, session.guildId) : null;
+      // Reading must not change anything: reconciliation removes stale sessions.
+      if (actual && !actual.channelId && !pendingRoomMoves.has(name)) continue;
       const guild = entry.client.guilds?.cache?.get?.(session.guildId);
       const channel = guild?.channels?.cache?.get?.(actual?.channelId || session.channelId);
       sessions.push({ ...session, ...(actual || {}), channelId: actual?.channelId || session.channelId, guildName: guild?.name || session.guildId, channelName: channel?.name || actual?.channelId || session.channelId, guildIcon: guild?.iconURL?.({ size: 64 }) || null, memberCount: channel?.members?.size || 0 });
@@ -5022,7 +5138,9 @@ function scheduleVoiceStateConfirmation(name, entry, guildId) {
   clearTimeout(pendingVoiceStateChecks.get(key));
   const timer = setTimeout(() => {
     pendingVoiceStateChecks.delete(key);
-    if (clients.get(name) !== entry || pendingMediaRestarts.has(name) || pendingRoomMoves.has(name)) return;
+    if (clients.get(name) !== entry) return;
+    // Our own moves leave and re-enter rooms on purpose; look again afterwards.
+    if (pendingRoomMoves.has(name)) { scheduleVoiceStateConfirmation(name, entry, guildId); return; }
     const ready = entry.client?.ws?.status === 0 || entry.client?.isReady?.();
     if (!ready) return;
     const cached = readCachedGatewayVoiceState(entry.client, guildId);
@@ -5035,6 +5153,8 @@ function scheduleVoiceStateConfirmation(name, entry, guildId) {
         deferPersist: true,
       });
     } else if (voiceSessions.has(key)) {
+      // The account was taken out of the room, so its media has nowhere to go.
+      stopSyntheticStream(name, { silent: true });
       removeSessionsForAccount(name, guildId, { deferPersist: true });
     }
   }, 1500);
@@ -5056,7 +5176,16 @@ function handleGatewayVoiceState(name, entry, oldState, newState) {
   pendingVoiceStateChecks.delete(key);
   const previous = voiceSessions.get(key);
   const active = syntheticStreams.get(name);
-  if (previous?.channelId && previous.channelId !== channelId && active) stopSyntheticStream(name, { leaveVoice: true });
+  if (previous?.channelId && previous.channelId !== channelId && active) {
+    // Someone moved the account while it was live. Close the old transport
+    // locally: its goodbye messages name the old room and would pull the account
+    // back (or out of voice). Then bring the media up again in the new room.
+    stopSyntheticStream(name, { silent: true });
+    scheduleMediaRecovery(name, {
+      guildId, channelId, mediaKind: active.mediaKind,
+      desiredState: { selfMute: observed.selfMute === true, selfDeaf: false, selfVideo: active.mediaKind === 'camera', selfStream: active.mediaKind === 'go-live' },
+    }, 'account was moved to another room');
+  }
   const state = {
     selfMute: observed.selfMute,
     selfDeaf: observed.selfDeaf,
@@ -5127,18 +5256,6 @@ function refreshCachedVoiceRoomCounts(name, client, oldState, newState) {
   }
   if (changed) scheduleCatalogEvent(guildId, name);
 }
-async function waitForConfirmedVoiceChannel(client, guildId, channelId, connection = null, timeoutMs = 6000) {
-  const deadline = Date.now() + timeoutMs;
-  let last = null;
-  while (Date.now() < deadline) {
-    const observed = readGatewayVoiceState(client, guildId);
-    const returnedChannel = voiceConnectionChannelId(connection);
-    last = observed || (returnedChannel ? { channelId: returnedChannel } : null);
-    if (String(observed?.channelId || returnedChannel || '') === String(channelId)) return { ok: true, state: observed || { channelId } };
-    await new Promise((resolve) => setTimeout(resolve, 200));
-  }
-  return { ok: false, state: last, error: `Discord did not confirm the target room ${channelId} in time` };
-}
 async function confirmLiveMediaTarget(client, guildId, channelId, delayMs = 120) {
   const read = () => {
     const rawTarget = validateMediaTarget(client, guildId, channelId);
@@ -5199,28 +5316,22 @@ function upsertSession(name, guildId, channelId, opts = {}) {
 }
 function removeSessionsForAccount(name, guildId, opts = {}) {
   if (guildId) voiceSessions.delete(sessionKey(name, guildId));
-  else for (const key of voiceSessions.keys()) if (key.startsWith(`${name}__`)) voiceSessions.delete(key);
+  else for (const key of voiceSessions.keys()) if (keyBelongsToAccount(key, name)) voiceSessions.delete(key);
   if (opts.deferPersist) scheduleSessionPersistence();
   else persistSessions();
   emitLive('session.removed', { name, guildId });
 }
 function reconcileVoiceSessions() {
   for (const [name, entry] of clients.entries()) {
-    if (!entry?.client) continue;
+    const client = entry?.client;
+    // An account that is changing rooms, or waiting to be brought back into its
+    // room, settles its own session.
+    if (!client || pendingRoomMoves.has(name) || accountOperations.has(operationKey(name)) || voiceRestoreTimers.has(name)) continue;
+    if (client.ws?.status !== 0 && !client.isReady?.()) continue;
     for (const session of [...voiceSessions.values()].filter((item) => item.name === name)) {
-      const actual = readGatewayVoiceState(entry.client, session.guildId);
-      if (!actual || !actual.channelId) {
-        // A dedicated media transport can briefly report no voice state while
-        // its replacement Streamer is being created. Keep the confirmed
-        // session during the bounded restart window.
-        if (pendingMediaRestarts.has(name) && session.channelId) continue;
-        if (entry.client?.ws?.status !== 0 && !entry.client?.isReady?.()) continue;
-        const active = syntheticStreams.get(name);
-        if (active && active.guildId === session.guildId && active.channelId === session.channelId) {
-          upsertSession(name, session.guildId, session.channelId, { selfMute: session.selfMute, selfDeaf: false, selfVideo: active.mediaKind === 'camera', selfStream: active.mediaKind === 'go-live' });
-          continue;
-        }
-        stopSyntheticStream(name, { leaveVoice: true });
+      const actual = readGatewayVoiceState(client, session.guildId);
+      if (!actual?.channelId) {
+        stopSyntheticStream(name, { silent: true });
         // The account may have been dragged/kicked by another user. Remove
         // only the stale session; an active room rotation must keep ownership
         // so its next tick can join the account to the next configured room.
@@ -5231,120 +5342,160 @@ function reconcileVoiceSessions() {
       const observed = { ...actual, selfVideo: active?.mediaKind === 'camera' ? true : actual.selfVideo, selfStream: active?.mediaKind === 'go-live' ? true : actual.selfStream };
       const changed = observed.channelId !== session.channelId || observed.selfMute !== !!session.selfMute || observed.selfDeaf !== !!session.selfDeaf || observed.selfVideo !== !!session.selfVideo || observed.selfStream !== !!session.selfStream;
       if (changed) {
-        if (observed.channelId !== session.channelId) stopSyntheticStream(name, { leaveVoice: true });
+        if (observed.channelId !== session.channelId) stopSyntheticStream(name, { silent: true });
         upsertSession(name, session.guildId, observed.channelId, observed);
       }
     }
   }
 }
+// Being in a voice room is a Gateway matter: OP4 puts the account there and
+// Discord's own voice-state event confirms it. A voice socket is only needed to
+// send media, so none is opened here. Since March 2026 Discord closes the socket
+// of any client without DAVE encryption (close code 4017) in every room except
+// Stage, which made each join wait for a timeout before it counted as done.
+function enterVoiceRoom(client, guildId, channelId, flags = {}, timeoutMs = 6000) {
+  return sendVoiceOpConfirmed(client, guildId, channelId, {
+    selfMute: !!flags.selfMute, selfDeaf: !!flags.selfDeaf, selfVideo: false, selfStream: false,
+    // Discord may leave out media flags that are off.
+    confirmOmittedFalseFlags: ['selfVideo', 'selfStream'],
+  }, timeoutMs);
+}
 async function moveAccount(name, guildId, channelId, opts = {}) {
-  pendingRoomMoves.add(name);
+  beginRoomMove(name);
   try { return await withAccountLock(name, () => moveAccountLocked(name, guildId, channelId, opts)); }
-  finally { pendingRoomMoves.delete(name); }
+  finally { endRoomMove(name); }
 }
 async function moveAccountLocked(name, guildId, channelId, opts = {}) {
-  return (async () => {
-    const client = getClient(name);
-    if (!client) return { name, ok: false, error: 'Account is not connected' };
-    if (typeof opts.isCurrent === 'function' && !opts.isCurrent()) {
-      return { name, ok: false, stale: true, error: 'Voice move was stopped before it started' };
-    }
-    const operation = beginAccountOperation(name, guildId, opts.operationType || 'move');
-    if (typeof opts.isCurrent === 'function' && !opts.isCurrent()) {
-      endAccountOperation(operation);
-      return { name, ok: false, stale: true, error: 'Voice move was stopped before it started' };
-    }
+  const client = getClient(name);
+  if (!client) return { name, ok: false, error: 'Account is not connected' };
+  const cancelled = () => typeof opts.isCurrent === 'function' && !opts.isCurrent();
+  if (cancelled()) return { name, ok: false, stale: true, error: 'Voice move was stopped before it started' };
+  // While the Gateway reconnects, cached voice states are leftovers: they cannot
+  // prove that the account is in a room, and OP4 cannot be sent.
+  const shardStatus = getGatewayShard(client)?.status;
+  if (shardStatus !== undefined && shardStatus !== 0) return { name, ok: false, error: `Gateway not ready (status=${shardStatus})`, channelId };
+  const operation = beginAccountOperation(name, guildId, opts.operationType || 'move');
+  const superseded = () => !operationIsCurrent(operation) || cancelled();
+  const staleResult = { name, ok: false, stale: true, error: 'Voice move was superseded by a newer request' };
+  try {
     const target = validateTarget(client, guildId, channelId);
-    if (!target.ok) { endAccountOperation(operation); return { name, ok: false, error: target.error }; }
-    const queuedLeave = pendingVoiceLeaves.get(sessionKey(name, guildId));
+    if (!target.ok) return { name, ok: false, error: target.error };
+    const key = sessionKey(name, guildId);
+    const queuedLeave = pendingVoiceLeaves.get(key);
     const cancelQueuedLeaveAfterConfirmedMove = () => {
-      const key = sessionKey(name, guildId);
       if (!queuedLeave || pendingVoiceLeaves.get(key) !== queuedLeave || !clearPendingVoiceLeave(name, guildId)) return;
       logMediaEvent('info', 'voice.leave_cancelled_by_room_move', { account: name, guildId, queuedChannelId: queuedLeave.channelId, targetChannelId: String(channelId) });
     };
-    const saved = voiceSessions.get(sessionKey(name, guildId));
+    const saved = voiceSessions.get(key);
     const observed = readGatewayVoiceState(client, guildId);
-    const current = { ...(saved || {}), ...(observed || {}) };
-    for (const key of ['selfMute', 'selfDeaf', 'selfVideo', 'selfStream']) if (typeof observed?.[key] !== 'boolean' && typeof saved?.[key] === 'boolean') current[key] = saved[key];
-    const hasCanonicalConnection = client.voice?.connection
-      && String(voiceConnectionChannelId(client.voice.connection)) === String(channelId)
-      && (client.voice.connection.status == null || client.voice.connection.status === 0);
-    const activeStreamer = syntheticStreams.get(name);
-    const hasActiveStreamerConnection = activeStreamer?.streamer
-      && String(activeStreamer.guildId) === String(guildId)
-      && String(activeStreamer.channelId) === String(channelId)
-      && mediaTransportReadyForTarget(name, guildId, channelId, activeStreamer.mediaKind, activeStreamer, client);
-    if (current?.channelId === channelId && (hasCanonicalConnection || hasActiveStreamerConnection)) {
-      cancelQueuedLeaveAfterConfirmedMove();
-      endAccountOperation(operation);
-      return { name, ok: true, alreadyIn: true, channelId };
-    }
+    const previousRoom = observed?.channelId ? { ...observed, guildId: String(guildId), channelId: String(observed.channelId) } : currentVoiceRoom(client);
+    const cycle = activeStateCycleForAccount(name, guildId);
+    const cycleState = cycle ? stateCycleStateForAccount(cycle, name) : null;
     // Moving rooms is deliberately a voice-membership operation only. Media
     // state is re-applied by the independent state-cycle task after the move.
-    const desired = normalizeVoiceState({ ...(current || {}), ...opts, selfVideo: false, selfStream: false });
-    // The primary discord.js voice state owns room membership. A media
-    // Streamer must be torn down without sending its own OP4 leave request;
-    // doing so races the move below and can suppress VOICE_SERVER_UPDATE for
-    // the next media connection.
-    // A room change invalidates pending retries too, including when a failed
-    // media start left no active Streamer object behind.
-    stopSyntheticStream(name, { silent: true });
-    // Prefer VoiceManager.joinChannel(). It owns the complete
-    // VOICE_STATE_UPDATE/VOICE_SERVER_UPDATE handshake and stores the
-    // canonical connection in client.voice.connection. Sending OP4 here and
-    // then creating a Streamer creates competing handshakes on one Gateway
-    // identity; Discord can deliver the state event to one transport and the
-    // server event to the other.
-    let result;
-    const voiceChannel = client.guilds?.cache?.get?.(guildId)?.channels?.cache?.get?.(channelId);
-    if (voiceChannel && typeof client.voice?.joinChannel === 'function') {
-      try {
-        const connection = await withTimeout(client.voice.joinChannel(voiceChannel, {
-          selfMute: !!desired.selfMute,
-          selfDeaf: false,
-          selfVideo: false,
-        }), MEDIA_JOIN_TIMEOUT_MS, 'Primary voice connection did not become ready', {
-          onTimeout: () => cleanupTimedOutPrimaryVoice(client, channelId),
-          onSettledAfterTimeout: () => cleanupTimedOutPrimaryVoice(client, channelId),
-        });
-        hardenVoiceConnection(client.voice?.connection || connection);
-        result = { ok: true, connection };
-      } catch (error) {
-        result = { ok: false, error: error?.message || 'Primary voice connection failed' };
-      }
-    } else {
-      result = await sendVoiceOpConfirmed(client, guildId, channelId, { ...desired, selfVideo: false, selfStream: false });
-    }
-    if (!operationIsCurrent(operation) || (typeof opts.isCurrent === 'function' && !opts.isCurrent())) {
-      endAccountOperation(operation);
-      return { name, ok: false, stale: true, error: 'Voice move was superseded by a newer request' };
-    }
-    if (result.ok) {
-      const confirmation = await waitForConfirmedVoiceChannel(client, guildId, channelId, result.connection);
-      if (!operationIsCurrent(operation) || (typeof opts.isCurrent === 'function' && !opts.isCurrent())) {
-        endAccountOperation(operation);
-        return { name, ok: false, stale: true, error: 'Voice move was superseded by a newer request' };
-      }
-      const confirmed = confirmation.state;
-      if (!confirmation.ok) {
-        logMediaEvent('warn', 'voice.room_move_unconfirmed', { account: name, guildId, channelId, observedChannelId: confirmed?.channelId || null, error: confirmation.error });
-        endAccountOperation(operation);
-        return { name, ok: false, error: confirmation.error, channelId };
-      }
+    // keepVoiceFlags: automation changes the room, never the mute/deafen the
+    // account has at this moment. Outside a room the running cycle knows best.
+    const known = previousRoom || (opts.keepVoiceFlags ? cycleState : null) || saved || {};
+    const desired = voiceRecoveryState(opts.keepVoiceFlags && (previousRoom || cycleState)
+      ? { selfMute: known.selfMute, selfDeaf: known.selfDeaf }
+      : { selfMute: opts.selfMute ?? known.selfMute, selfDeaf: opts.selfDeaf ?? known.selfDeaf });
+    if (String(observed?.channelId || '') === String(channelId)) {
       cancelQueuedLeaveAfterConfirmedMove();
-      for (const key of [...voiceSessions.keys()]) if (key.startsWith(`${name}__`) && key !== sessionKey(name, guildId)) voiceSessions.delete(key);
-      const actual = confirmed;
-      upsertSession(name, guildId, channelId, { ...desired, ...(actual || {}), selfVideo: false, selfStream: false });
-      const cycle = activeStateCycleForAccount(name, guildId);
-      const cycleState = cycle ? stateCycleStateForAccount(cycle, name) : null;
-      const mediaKind = cycleState?.selfStream === true ? 'go-live' : cycleState?.selfVideo === true ? 'camera' : null;
-      if (mediaKind) {
-        scheduleMediaRecovery(name, { guildId, channelId, mediaKind, desiredState: cycleState }, 'voice room changed during state cycle');
+      const active = syntheticStreams.get(name);
+      const live = !!active && mediaTransportReadyForTarget(name, guildId, channelId, active.mediaKind, active, client);
+      const flagsMatch = desired.selfMute === !!observed.selfMute && desired.selfDeaf === !!observed.selfDeaf;
+      if (live || flagsMatch) {
+        if (!saved) upsertSession(name, guildId, channelId, observed);
+        return { name, ok: true, alreadyIn: true, channelId };
+      }
+      const applied = await enterVoiceRoom(client, guildId, channelId, desired, 4000);
+      if (superseded()) return staleResult;
+      if (!applied.ok) return { name, ok: false, alreadyIn: true, channelId, error: `The account is in the room, but Discord did not confirm mute/deafen: ${applied.error}` };
+      upsertSession(name, guildId, channelId, desired);
+      return { name, ok: true, alreadyIn: true, stateUpdated: true, channelId };
+    }
+    // A room change invalidates pending retries too, including when a failed
+    // media start left no active Streamer object behind. Everything is closed
+    // locally: another OP4 here would race the one that moves the account.
+    stopSyntheticStream(name, { silent: true });
+    disconnectPrimaryVoiceLocally(client);
+    let result = await enterVoiceRoom(client, guildId, channelId, desired);
+    if (superseded()) return staleResult;
+    const fromOtherServer = previousRoom && previousRoom.guildId !== String(guildId);
+    if (!result.ok && fromOtherServer && getGatewayShard(client)?.status === 0) {
+      // A direct jump between servers can be dropped. Leave first, then join.
+      const left = await sendVoiceOpConfirmed(client, previousRoom.guildId, null, {}, 3000);
+      if (superseded()) return staleResult;
+      if (left.ok) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        if (superseded()) return staleResult;
+        result = await enterVoiceRoom(client, guildId, channelId, desired);
+        if (superseded()) return staleResult;
+        // Do not leave the account outside every room because the new one failed.
+        if (!result.ok && !currentVoiceRoom(client)) await enterVoiceRoom(client, previousRoom.guildId, previousRoom.channelId, previousRoom, 3000);
       }
     }
+    if (!result.ok) {
+      logMediaEvent('warn', 'voice.room_move_unconfirmed', { account: name, guildId, channelId, observedChannelId: currentVoiceRoom(client)?.channelId || null, error: result.error });
+      return { name, ok: false, error: result.error, channelId };
+    }
+    cancelQueuedLeaveAfterConfirmedMove();
+    // One voice room per account across Discord: forget rooms in other servers.
+    for (const other of [...voiceSessions.values()]) {
+      if (other.name === name && String(other.guildId) !== String(guildId)) removeSessionsForAccount(name, other.guildId);
+    }
+    upsertSession(name, guildId, channelId, desired);
+    const mediaKind = cycleState?.selfStream === true ? 'go-live' : cycleState?.selfVideo === true ? 'camera' : null;
+    if (mediaKind) {
+      scheduleMediaRecovery(name, { guildId, channelId, mediaKind, desiredState: cycleState }, 'voice room changed during state cycle');
+    }
+    return { name, ok: true, error: null, channelId };
+  } finally {
     endAccountOperation(operation);
-    return { name, ok: result.ok, error: result.ok ? null : result.error, channelId };
-  })();
+  }
+}
+// The only way back into a saved room: used after login and whenever Discord
+// starts a new Gateway session, which drops the account from its room silently.
+async function restoreSavedVoiceRoom(entry, reason, attempt = 0) {
+  const client = entry?.client;
+  const accountName = () => [...clients.entries()].find(([, value]) => value === entry)?.[0] || null;
+  const name = accountName();
+  if (!name || !client?.user?.id || currentVoiceRoom(client)) return null;
+  const session = [...voiceSessions.values()].filter((item) => item.name === name && item.channelId).at(-1);
+  if (!session) return null;
+  const { guildId, channelId } = session;
+  const key = sessionKey(name, guildId);
+  const stillWanted = () => clients.get(name) === entry
+    && String(voiceSessions.get(key)?.channelId || '') === String(channelId) && !pendingVoiceLeaves.has(key);
+  if (!stillWanted()) return null;
+  const liveKind = syntheticStreams.get(name)?.mediaKind || null;
+  clearTimeout(voiceRestoreTimers.get(name));
+  voiceRestoreTimers.delete(name);
+  const result = await withResultRetry(() => moveAccount(name, guildId, channelId, {
+    selfMute: !!session.selfMute, selfDeaf: !!session.selfDeaf, operationType: 'restore', isCurrent: stillWanted,
+  }));
+  if (result.ok) {
+    logMediaEvent('info', 'voice.restore.ready', { account: name, guildId, channelId, reason, attempt });
+    if (liveKind && !pendingMediaRestarts.has(name)) {
+      scheduleMediaRecovery(name, { guildId, channelId, mediaKind: liveKind, desiredState: { selfMute: !!session.selfMute, selfDeaf: false, selfVideo: liveKind === 'camera', selfStream: liveKind === 'go-live' } }, 'Discord started a new session');
+    }
+    return result;
+  }
+  logMediaEvent('warn', 'voice.restore.failed', { account: name, guildId, channelId, reason, attempt, error: result.error });
+  if (result.stale || !stillWanted() || currentVoiceRoom(client)) return result;
+  const delay = VOICE_RESTORE_RETRY_DELAYS_MS[attempt];
+  if (delay && (retryableError(result) || /full/i.test(String(result.error || '')))) {
+    const timer = setTimeout(() => {
+      voiceRestoreTimers.delete(name);
+      restoreSavedVoiceRoom(entry, reason, attempt + 1).catch((error) => logMediaEvent('warn', 'voice.restore.failed', { account: name, error: error?.message || String(error) }));
+    }, delay);
+    timer.unref?.();
+    voiceRestoreTimers.set(name, timer);
+    return result;
+  }
+  removeSessionsForAccount(name, guildId);
+  emitLive('session.restore.failed', { name, guildId, channelId, error: redact(result.error || 'Voice room could not be restored') });
+  return result;
 }
 
 function renamePersistedAccount(oldName, newName) {
@@ -5418,6 +5569,11 @@ function normalizeConnectedAccountNames() {
   return changed;
 }
 
+// The account is already here (or on its way in): retrying cannot help, and the
+// credential is not a failed one.
+function connectionConflict(message) {
+  return Object.assign(new Error(message), { code: 'ACCOUNT_CONNECTION_CONFLICT', status: 409 });
+}
 async function connectOne(token, name) {
   if (typeof token !== 'string' || !token.trim()) throw new Error('A Discord token is required');
   let finalName = String(name || '').trim().slice(0, 48);
@@ -5425,14 +5581,14 @@ async function connectOne(token, name) {
   const tokenConnectionKey = connectionTokenKey(normalizedToken);
   const requestedNameKey = finalName.toLocaleLowerCase();
   const existing = [...clients.entries()].find(([, entry]) => String(entry.token || '').trim().toLowerCase() === normalizedToken.toLowerCase());
-  if (existing) throw new Error(`Duplicate token: already connected as ${existing[0]}`);
-  if (connectingTokens.has(tokenConnectionKey)) throw new Error('Duplicate token: connection already in progress');
+  if (existing) throw connectionConflict(`Duplicate token: already connected as ${existing[0]}`);
+  if (connectingTokens.has(tokenConnectionKey)) throw connectionConflict('Duplicate token: connection already in progress');
   if (requestedNameKey && connectingAccountNames.has(requestedNameKey)) {
-    throw new Error(`Connection already in progress for account ${finalName}`);
+    throw connectionConflict(`Connection already in progress for account ${finalName}`);
   }
   if (requestedNameKey) {
     const existingName = [...clients.keys()].find((accountName) => accountName.toLocaleLowerCase() === requestedNameKey);
-    if (existingName) throw new Error(`An account named ${existingName} is already connected`);
+    if (existingName) throw connectionConflict(`An account named ${existingName} is already connected`);
   }
   connectingTokens.add(tokenConnectionKey);
   if (requestedNameKey) connectingAccountNames.add(requestedNameKey);
@@ -5482,6 +5638,13 @@ async function connectOne(token, name) {
     connectingTokens.delete(tokenConnectionKey);
     if (requestedNameKey) connectingAccountNames.delete(requestedNameKey);
   }
+  // Another token of an already connected user would open a second Gateway
+  // session for it, and the two would take the voice room from each other.
+  const sameUser = client.user?.id && [...clients.entries()].find(([, item]) => String(item.client?.user?.id || '') === String(client.user.id));
+  if (sameUser) {
+    try { await client.destroy?.(); } catch {}
+    throw connectionConflict(`هذا الحساب متصل مسبقًا باسم "${sameUser[0]}"؛ لا يمكن تشغيل نفس الحساب مرتين`);
+  }
   const generatedAlias = /^account-\d+$/i.test(finalName);
   if (!finalName || generatedAlias) {
     const discordName = client.user?.globalName || client.user?.username || client.user?.tag || client.user?.id;
@@ -5499,7 +5662,7 @@ async function connectOne(token, name) {
   const duplicateName = [...clients.keys()].find((accountName) => accountName.toLowerCase() === finalName.toLowerCase());
   if (duplicateName) {
     try { await client.destroy(); } catch {}
-    throw new Error(`An account named ${duplicateName} is already connected; disconnect it with the Discord self-command before reconnecting`);
+    throw connectionConflict(`An account named ${duplicateName} is already connected; disconnect it with the Discord self-command before reconnecting`);
   }
   const entry = { client, token: normalizedToken, savedAt: Date.now(), connectedAt: Date.now(), lastSeenAt: Date.now(), lastError: null };
   // Event handlers below read finalName, so a later rename must reach them.
@@ -5529,14 +5692,20 @@ async function connectOne(token, name) {
     refreshCachedVoiceRoomCounts(finalName, client, oldState, newState);
   });
   const reportGatewayHealth = () => { if (!isCurrentClient()) return; entry.lastSeenAt = Date.now(); emitLive('account.health.changed', { account: accountHealth(finalName, entry) }); };
-  const onGatewayReady = () => {
+  const onGatewayReady = async (newSession) => {
     if (!isCurrentClient()) return;
     reportGatewayHealth();
     rememberGatewaySession(finalName, client);
-    flushPendingVoiceLeavesForAccount(finalName).catch((error) => logMediaEvent('warn', 'voice.leave_retry_failed', { account: finalName, error: error?.message || String(error) }));
+    try { await flushPendingVoiceLeavesForAccount(finalName); }
+    catch (error) { logMediaEvent('warn', 'voice.leave_retry_failed', { account: finalName, error: error?.message || String(error) }); }
+    if (!newSession || !isCurrentClient()) return;
+    // A resumed session keeps its room; a new one starts outside every room.
+    syncInitialGatewayVoiceState(finalName, entry);
+    await restoreSavedVoiceRoom(entry, 'new-gateway-session');
   };
-  client.on?.('shardReady', onGatewayReady);
-  client.on?.('shardResume', onGatewayReady);
+  const runGatewayReady = (newSession) => onGatewayReady(newSession).catch((error) => logMediaEvent('warn', 'voice.restore.failed', { account: finalName, error: error?.message || String(error) }));
+  client.on?.('shardReady', () => runGatewayReady(true));
+  client.on?.('shardResume', () => runGatewayReady(false));
   const onShardDisconnect = (event) => {
     if (!isCurrentClient()) return;
     if (isInvalidCredentialClose(event)) {
@@ -5571,31 +5740,10 @@ async function connectOne(token, name) {
   emitLive('account.connected', { account: accountHealth(finalName, entry), client: buildClientSnapshots().find((item) => item.name === finalName) || null });
   scheduleCatalogEvent(null, finalName);
 
-  // Restore only the channel state; media capture remains browser-owned and must be
-  // explicitly re-enabled by the user after reconnecting. Use VoiceManager here
-  // as well: sending OP4 alone restores Discord's visible state but does not
-  // create client.voice.connection, which would force the next media start into
-  // the competing dedicated Streamer fallback.
+  // Restore only the room; camera and Go Live must be re-enabled by the user (or
+  // by the account's state cycle) after a reconnect.
   setTimeout(() => {
-    if (!isCurrentClient()) return;
-    for (const session of voiceSessions.values()) {
-      if (session.name !== finalName) continue;
-      const channel = client.guilds?.cache?.get?.(session.guildId)?.channels?.cache?.get?.(session.channelId);
-      if (!channel || typeof client.voice?.joinChannel !== 'function') {
-        logMediaEvent('warn', 'voice.restore.unavailable', { account: finalName, guildId: session.guildId, channelId: session.channelId, reason: 'VoiceManager or channel unavailable' });
-        return;
-      }
-      client.voice.joinChannel(channel, {
-        selfMute: !!session.selfMute,
-        selfDeaf: !!session.selfDeaf,
-        selfVideo: false,
-      }).then(() => {
-        hardenVoiceConnection(client.voice?.connection);
-        logMediaEvent('info', 'voice.restore.ready', { account: finalName, guildId: session.guildId, channelId: session.channelId });
-      }).catch((error) => {
-        logMediaEvent('warn', 'voice.restore.failed', { account: finalName, guildId: session.guildId, channelId: session.channelId, error: error?.message || String(error) });
-      });
-    }
+    restoreSavedVoiceRoom(entry, 'login').catch((error) => logMediaEvent('warn', 'voice.restore.failed', { account: finalName, error: error?.message || String(error) }));
   }, 1200).unref?.();
 
   return {
@@ -6622,55 +6770,74 @@ async function requestVoiceLeave(name, guildId) {
     const pending = pendingVoiceLeaves.get(key);
     const shard = getGatewayShard(client);
     const gatewayReady = !!shard && shard.status === 0;
-    const current = readGatewayVoiceState(client, guildId) || voiceSessions.get(key);
+    // With a live Gateway Discord's own state decides; a saved session only
+    // counts while that state is unknown.
+    const current = (gatewayReady ? confirmedVoiceState(client, guildId) : readGatewayVoiceState(client, guildId)) || voiceSessions.get(key);
     // A manual leave only removes the current room session. Keep the account
     // in its active rotation so the next tick can join it again.
     if (!current?.channelId) {
-      if (pending && !gatewayReady) return { name, ok: true, deferred: true, pendingGateway: true, channelId: pending.channelId, voiceState: pending.voiceState };
+      if (pending && !gatewayReady) return { name, ok: true, deferred: true, pendingGateway: true, guildId, channelId: pending.channelId, voiceState: pending.voiceState };
       clearPendingVoiceLeave(name, guildId);
       removeSessionsForAccount(name, guildId);
-      return { name, ok: true, alreadyLeft: true };
+      return { name, ok: true, alreadyLeft: true, guildId };
     }
     const channelId = String(current.channelId);
     const voiceState = normalizeVoiceState(current);
+    const queueUntilReconnected = (event, details) => {
+      disconnectPrimaryVoiceLocally(client);
+      queuePendingVoiceLeave(name, guildId, channelId, voiceState);
+      removeSessionsForAccount(name, guildId);
+      logMediaEvent('info', event, { account: name, guildId, channelId, ...details });
+      return { name, ok: true, deferred: true, pendingGateway: true, guildId, channelId, voiceState };
+    };
     // Stop only local media resources here. `leaveVoice: true` used to invoke
     // Streamer.leaveVoice() as a second Gateway operation, which failed when
     // the Gateway was disconnected and could race the explicit OP4 below.
     stopSyntheticStream(name, { silent: true });
-    if (!gatewayReady) {
-      disconnectPrimaryVoiceLocally(client);
-      queuePendingVoiceLeave(name, guildId, channelId, voiceState);
-      removeSessionsForAccount(name, guildId);
-      logMediaEvent('info', 'voice.leave_queued_gateway_not_ready', { account: name, guildId, channelId, gatewayStatus: shard?.status ?? null });
-      return { name, ok: true, deferred: true, pendingGateway: true, channelId, voiceState };
-    }
+    if (!gatewayReady) return queueUntilReconnected('voice.leave_queued_gateway_not_ready', { gatewayStatus: shard?.status ?? null });
     clearPendingVoiceLeave(name, guildId);
-    const result = await sendVoiceOpConfirmed(client, guildId, null, {}, 2500);
+    // A lost event must not turn into "still in the room": ask once more.
+    let result = await sendVoiceOpConfirmed(client, guildId, null, {}, 2500);
+    if (!result.ok && getGatewayShard(client)?.status === 0) result = await sendVoiceOpConfirmed(client, guildId, null, {}, 2500);
     if (result.ok) {
-      removeSessionsForAccount(name, guildId);
-      return { name, ok: true, channelId, voiceState };
-    }
-    if (/Gateway not ready|No active gateway shard/i.test(String(result.error || ''))) {
       disconnectPrimaryVoiceLocally(client);
-      queuePendingVoiceLeave(name, guildId, channelId, voiceState);
       removeSessionsForAccount(name, guildId);
-      logMediaEvent('info', 'voice.leave_queued_gateway_race', { account: name, guildId, channelId, error: result.error });
-      return { name, ok: true, deferred: true, pendingGateway: true, channelId, voiceState };
+      return { name, ok: true, guildId, channelId, voiceState };
     }
-    return { name, ok: false, channelId, voiceState, error: result.error || 'Discord did not confirm leaving the voice room' };
+    if (/Gateway not ready|No active gateway shard/i.test(String(result.error || ''))) return queueUntilReconnected('voice.leave_queued_gateway_race', { error: result.error });
+    return { name, ok: false, guildId, channelId, voiceState, error: result.error || 'Discord did not confirm leaving the voice room' };
   });
+}
+// Every server in which the account is, was last seen, or still has to leave.
+function voiceLeaveGuildIds(name) {
+  const guildIds = new Set();
+  const room = currentVoiceRoom(getClient(name));
+  if (room) guildIds.add(room.guildId);
+  for (const item of [...voiceSessions.values(), ...pendingVoiceLeaves.values()]) {
+    if (item.name === name && item.guildId) guildIds.add(String(item.guildId));
+  }
+  return [...guildIds];
+}
+async function leaveCurrentVoiceRoom(name) {
+  if (!getClient(name)) return { name, ok: false, error: 'Account is not connected' };
+  const guildIds = voiceLeaveGuildIds(name);
+  if (!guildIds.length) return { name, ok: true, alreadyLeft: true };
+  const results = [];
+  for (const guildId of guildIds) results.push(await requestVoiceLeave(name, guildId));
+  return results.find((result) => !result.ok) || results.find((result) => !result.alreadyLeft) || results[0];
 }
 app.post('/api/voice/leave', async (req, res) => {
   const accounts = cleanAccounts(req.body?.accounts);
+  // Without a server the account leaves the room it is in, wherever that is.
   const guildId = String(req.body?.guildId || '');
-  if (!accounts.length || !guildId) return fail(res, new Error('accounts and guildId are required'), 400);
+  if (!accounts.length) return fail(res, new Error('accounts are required'), 400);
   // Leaving stays idempotent and fast; if Discord is disconnected, return a
   // queued status immediately and retry with bounded backoff after reconnect.
   const release = await acquireAutomationCommandLocks(accounts);
   try {
     const conflict = timedRoomConflict(accounts, guildId);
     if (conflict) return fail(res, new Error(conflict), 409);
-    const results = await mapWithConcurrency(accounts, 12, (name) => requestVoiceLeave(name, guildId));
+    const results = await mapWithConcurrency(accounts, 12, (name) => (guildId ? requestVoiceLeave(name, guildId) : leaveCurrentVoiceRoom(name)));
     emitLive('operation.completed', { operation: 'leave', results, summary: summary(results) });
     return ok(res, { results, summary: summary(results) });
   } finally { release(); }

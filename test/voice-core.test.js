@@ -1995,24 +1995,19 @@ test('Discord rot succeeds and keeps room rotation when the first state applicat
     members: { me: {} }, voiceStates: { cache: new Map() },
   };
   const ws = new EventEmitter();
-  const shard = { status: 0, send() { throw new Error('Gateway must not be used before it is ready'); } };
+  // Room entry is one OP4 confirmed by Discord's own voice state. The Gateway
+  // drops right after it, so the first voice-state change of the cycle fails.
+  const shard = { status: 0, send(payload) {
+    assert.equal(shard.status, 0, 'Gateway must not be used before it is ready');
+    guild.voiceStates.cache.set(userId, { id: userId, guildId, channelId: payload.d.channel_id, selfMute: false, selfDeaf: false });
+    shard.status = 5;
+  } };
   ws.shards = { first: () => shard };
   const client = new EventEmitter();
   client.user = { id: userId };
   client.ws = ws;
   client.guilds = { cache: new Map([[guildId, guild]]) };
-  client.voice = {
-    connection: null,
-    async joinChannel(channel) {
-      const connection = new EventEmitter();
-      connection.channel = { id: channel.id, guild };
-      connection.status = 0;
-      this.connection = connection;
-      guild.voiceStates.cache.set(userId, { id: userId, guildId, channelId: channel.id, selfMute: false, selfDeaf: false });
-      shard.status = 5;
-      return connection;
-    },
-  };
+  client.voice = { connection: null, joinChannel() { throw new Error('plain presence must not open a voice socket'); } };
   process.env.DISCORD_COMMAND_CHANNEL_ID = '';
   process.env.DISCORD_COMMAND_PREFIX = '!';
   Math.random = () => 0;
@@ -2024,7 +2019,7 @@ test('Discord rot succeeds and keeps room rotation when the first state applicat
       guild, channel: { id: `rot-state-failure-text-${suffix}`, guild }, author: { id: userId },
       react: async (emoji) => reacted.push(emoji),
     }), true);
-    assert.equal(client.voice.connection.channel.id, firstRoomId, 'the initial room move succeeded before state application failed');
+    assert.equal(guild.voiceStates.cache.get(userId).channelId, firstRoomId, 'the initial room move succeeded before state application failed');
     assert.ok([...rotations.values()].some((task) => (task.accounts || []).includes(account)), 'room rotation remains active even when optional state setup fails');
     assert.ok([...stateCycles.values()].some((task) => (task.accounts || []).includes(account)), 'voice-state cycling does not control the rot reaction');
     assert.deepEqual(reacted, ['⏳', '✅']);
