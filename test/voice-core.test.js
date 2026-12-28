@@ -2841,7 +2841,11 @@ test('connection failures show the Discord reason and honor the longest rate-lim
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
   const script = `
     let calls = 0;
-    global.fetch = async () => { calls += 1; return new Response(JSON.stringify({ message: 'You need to verify your account', code: 40002 }), { status: 403 }); };
+    // The Discord web page that sets the cookies is not an API call and is not counted.
+    global.fetch = async (url) => {
+      if (!String(url).startsWith('https://discord.com/api/')) return new Response('<html></html>', { status: 200 });
+      calls += 1; return new Response(JSON.stringify({ message: 'You need to verify your account', code: 40002 }), { status: 403 });
+    };
     require('./server').connectOneWithRetry('fake-token-for-test', 'preflight').then(() => process.exit(1), (error) => {
       require('fs').writeFileSync(process.env.DATA_DIR + '/result.json', JSON.stringify({ calls, message: error.message }));
       process.exit(0);

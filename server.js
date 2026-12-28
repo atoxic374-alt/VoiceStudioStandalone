@@ -102,11 +102,13 @@ const MEDIA_RETRY_STATE_FILE = path.join(DATA_DIR, 'media-retry-state.json');
 const PORTABLE_BACKUP_FILE = path.join(DATA_DIR, 'voice-studio-portable-backup.json');
 const PORTABLE_BACKUP_MARKER = path.join(DATA_DIR, '.voice-studio-portable-backup-applied');
 fs.mkdirSync(DATA_DIR, { recursive: true });
-const { createHumanBehaviorSuite, cookiesFromResponse } = require('./humanBehaviorModule');
+const { createHumanBehaviorSuite, cookiesFromResponse, fetchDiscordWebCookies, isReservedAccountName, loadCatalogOverride } = require('./humanBehaviorModule');
 const humanSuite = createHumanBehaviorSuite({
   dataDir: DATA_DIR,
   filePath: path.join(DATA_DIR, 'discord-client-profiles.json'),
   contextFilePath: path.join(DATA_DIR, 'account-session-contexts.json'),
+  // Optional: a newer device catalog without a code change (see README, "الأجهزة المحاكاة وحدودها").
+  ...loadCatalogOverride(path.join(DATA_DIR, 'device-catalog.json')),
   loginQueueOptions: {
     minGapMs: 1400,
     maxGapMs: 3800,
@@ -4620,6 +4622,33 @@ function takeAccountOffline(name, reason) {
   recordFailedAccount(name, token, new Error(reason), 'connection-failed');
   emitLive('account.offline', { name, error: reason });
 }
+/**
+ * Discord sets __dcfduid and __sdcfduid when its web page loads, not on API answers.
+ * An account that has none yet loads the page once, before its device options are
+ * built, so that its API calls carry the cookies a browser would send.
+ */
+const RESERVED_ACCOUNT_NAME_MESSAGE = 'A name of 16 hexadecimal characters is reserved for accounts without a name; choose another name';
+/** Says at start-up how old the device catalog check is, and how many saved devices still use an older revision. */
+function logDeviceCatalogStatus() {
+  const status = humanSuite.profiles.catalogStatus();
+  console.log(`[devices] catalog revision ${status.revision}; ${status.unverified ? 'values were not checked in full against Discord' : `values checked ${status.reviewedAt}`}`);
+  if (status.ageDays !== null && status.ageDays > 60) console.warn(`[devices] the catalog check is ${status.ageDays} days old; update device-catalog.json`);
+  const older = humanSuite.profiles.devicesFromOlderCatalog().length;
+  if (older > 0) console.log(`[devices] ${older} saved device(s) use an older revision; their version fields are refreshed when the account connects`);
+}
+async function warmUpDiscordCookies(accountName) {
+  // Never throws: a missing page cookie must not stop the connection.
+  try {
+    const profiles = humanSuite.profiles;
+    if (profiles.getAccountContextSummary(accountName).cookieKeys.includes('__dcfduid')) return;
+    const pageCookies = await fetchDiscordWebCookies(profiles.getOrCreateProfile(accountName));
+    if (Object.keys(pageCookies).length > 0) profiles.updateAccountCookies(accountName, pageCookies);
+    // Names only: the values are session identifiers and stay out of the logs.
+    console.log(`[cookies] Discord web page set: ${Object.keys(pageCookies).join(', ') || 'none'}`);
+  } catch (error) {
+    console.warn(`[cookies] Discord web page cookies skipped: ${error.message}`);
+  }
+}
 /** Asks Discord whose token this is: the cheapest way to see whether it is still accepted. */
 function requestTokenOwner(token, clientOptions) {
   const headers = Object.entries(clientOptions.http?.headers || {}).filter(([, value]) => value !== undefined);
@@ -5657,7 +5686,8 @@ function normalizeConnectedAccountNames() {
   let changed = false;
   for (const [oldName, entry] of [...clients.entries()]) {
     if (!/^account-\d+$/i.test(oldName)) continue;
-    const preferred = String(entry.client?.user?.globalName || entry.client?.user?.username || entry.client?.user?.tag || entry.client?.user?.id || '').trim().slice(0, 48);
+    const preferredRaw = String(entry.client?.user?.globalName || entry.client?.user?.username || entry.client?.user?.tag || entry.client?.user?.id || '').trim().slice(0, 48);
+    const preferred = isReservedAccountName(preferredRaw) ? `${preferredRaw}-acct` : preferredRaw;
     if (!preferred || preferred === oldName || [...clients.keys()].some((name) => name !== oldName && name.toLocaleLowerCase() === preferred.toLocaleLowerCase())) continue;
     // The rename is cosmetic, so wait until nothing is running under the old name.
     if (accountHasWorkInProgress(oldName)) continue;
@@ -5700,6 +5730,7 @@ async function connectOne(token, name) {
   connectingTokens.add(tokenConnectionKey);
   if (requestedNameKey) connectingAccountNames.add(requestedNameKey);
   const profileAccountName = finalName || hashSecret(tokenConnectionKey).slice(0, 16);
+  await warmUpDiscordCookies(profileAccountName);
   const clientOptions = humanSuite.profiles.makeClientOptions(
     profileAccountName,
     {
@@ -5722,7 +5753,7 @@ async function connectOne(token, name) {
         // Validate through REST first. Revoked tokens fail here without allocating
         // a Gateway/WebSocket session, which is much cheaper during bulk restore.
         const response = await requestTokenOwner(normalizedToken, clientOptions);
-        // Discord's cookies are kept with the device, as a browser keeps them.
+        // Any cookie that this answer sets is kept with the device too, as a browser keeps it.
         const setCookies = cookiesFromResponse(response);
         if (Object.keys(setCookies).length > 0) humanSuite.profiles.updateAccountCookies(profileAccountName, setCookies);
         if (!response.ok) throw await discordPreflightError(response);
@@ -5762,7 +5793,9 @@ async function connectOne(token, name) {
   if (!finalName || generatedAlias) {
     const discordName = client.user?.globalName || client.user?.username || client.user?.tag || client.user?.id;
     const previousName = finalName;
-    const preferredName = String(discordName || `account-${clients.size + 1}`).trim().slice(0, 48);
+    const discordDerivedName = String(discordName || `account-${clients.size + 1}`).trim().slice(0, 48);
+    // A Discord name of the reserved shape would share the device of an unnamed account.
+    const preferredName = isReservedAccountName(discordDerivedName) ? `${discordDerivedName}-acct` : discordDerivedName;
     if (generatedAlias && !renamePersistedAccount(previousName, preferredName)) {
       finalName = uniqueSavedAccountName(preferredName, normalizedToken);
       renamePersistedAccount(previousName, finalName);
@@ -6850,6 +6883,7 @@ app.post('/api/ts/check-membership', async (req, res) => {
 app.post('/api/discord/connect', async (req, res) => {
   const release = await acquireAutomationCommandLock(TIMED_ROOM_LIFECYCLE_LOCK);
   if (timedRoomOverride) { release(); return fail(res, new Error('الاتصال بحسابات جديدة متوقف أثناء أمر time؛ استخدم time off أولًا'), 409); }
+  if (isReservedAccountName(req.body?.name)) { release(); return fail(res, new Error(RESERVED_ACCOUNT_NAME_MESSAGE), 400); }
   const reservation = reserveAccountConnectSlots(1);
   if (!reservation.accepted) { release(); return fail(res, new Error(reservation.message), 402, { accountLimit: limit, suggestedLimit: limit + 10 }); }
   try {
@@ -6875,6 +6909,10 @@ app.post('/api/discord/connect-bulk', async (req, res) => {
     while (cursor < acceptedItems.length) {
       const index = cursor++;
       const item = acceptedItems[index] || {};
+      if (isReservedAccountName(item.name)) {
+        results[index] = { ok: false, name: item.name, error: RESERVED_ACCOUNT_NAME_MESSAGE };
+        continue;
+      }
       results[index] = await connectOneWithRetry(item.token, item.name)
         .then((result) => ({ ok: true, ...result }))
         .catch((error) => ({ ok: false, name: item.name || `bulk-${index + 1}`, error: error.message }));
@@ -8500,8 +8538,8 @@ app.use('/api', (error, _req, res, next) => {
 });
 app.get('/{*splat}', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 if (require.main === module) {
-  app.listen(PORT, '0.0.0.0', () => { console.log(`Voice Studio listening on http://localhost:${PORT}`); console.log(`[storage] dataDir=${DATA_DIR}; accountFile=${resolveDataFile('accounts.enc')}; activeTokensFile=${ACTIVE_TOKENS_FILE}; failedTokensFile=${FAILED_TOKENS_FILE}`); persistAccountSnapshots(); setInterval(() => { try { reconcileVoiceSessions(); } catch (error) { console.warn('[voice] session reconciliation failed:', error.message); } }, VOICE_RECONCILE_INTERVAL_MS).unref?.(); startVoiceWatchdog(); startupRestorePromise = restoreStartupState(); startupRestorePromise.catch((error) => console.warn('[restore] restore failed:', redact(error?.message || error))); });
-  const persistBeforeExit = () => { try { persistConnectedAccounts(); persistAccountSnapshots(); persistSessions(); persistAutomationTasks(); persistPlayingSessions(); } catch (error) { console.warn('[storage] final persistence failed:', error.message); } };
+  app.listen(PORT, '0.0.0.0', () => { console.log(`Voice Studio listening on http://localhost:${PORT}`); logDeviceCatalogStatus(); console.log(`[storage] dataDir=${DATA_DIR}; accountFile=${resolveDataFile('accounts.enc')}; activeTokensFile=${ACTIVE_TOKENS_FILE}; failedTokensFile=${FAILED_TOKENS_FILE}`); persistAccountSnapshots(); setInterval(() => { try { reconcileVoiceSessions(); } catch (error) { console.warn('[voice] session reconciliation failed:', error.message); } }, VOICE_RECONCILE_INTERVAL_MS).unref?.(); startVoiceWatchdog(); startupRestorePromise = restoreStartupState(); startupRestorePromise.catch((error) => console.warn('[restore] restore failed:', redact(error?.message || error))); });
+  const persistBeforeExit = () => { try { humanSuite.flushRhythm(); persistConnectedAccounts(); persistAccountSnapshots(); persistSessions(); persistAutomationTasks(); persistPlayingSessions(); } catch (error) { console.warn('[storage] final persistence failed:', error.message); } };
   process.once('SIGTERM', () => { persistBeforeExit(); process.exit(0); });
   process.once('SIGINT', () => { persistBeforeExit(); process.exit(0); });
 }

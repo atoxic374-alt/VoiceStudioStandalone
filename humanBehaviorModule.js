@@ -6,16 +6,23 @@ const crypto = require('crypto');
 
 const DEFAULT_PROFILE_STORE_PATH = path.join(__dirname, 'discord-client-profiles.json');
 
+// Values checked on 2026-12-28 (UTC) against public sources:
+//  - Chrome stable 160.0.8195.45 (Windows and macOS): Google Version History API.
+//  - Discord web build number 700817: BUILD_NUMBER in the discord.com/login page.
+// The web build number applies to every browser entry. Not checked, and kept as they were:
+// the Edge build, the Safari and Firefox versions, and the Discord desktop client version
+// with its build number (no public source reachable from here).
+// The id names a device family, not a version. Stored devices find their entry by id.
 const PROFILE_CATALOG = [
   {
     id: 'win10-chrome-131',
     os: 'Windows',
     osVersion: '10',
     browser: 'Chrome',
-    browserVersion: '131.0.0.0',
+    browserVersion: '160.0.8195.45',
     browserUserAgent:
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-    clientBuildNumber: 348920,
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Safari/537.36',
+    clientBuildNumber: 700817,
     locale: 'en-US',
     timezone: 'America/New_York',
     releaseChannel: 'stable',
@@ -27,10 +34,11 @@ const PROFILE_CATALOG = [
     os: 'Windows',
     osVersion: '10',
     browser: 'Edge',
-    browserVersion: '131.0.0.0',
+    // Edge's own build is not verified: its Chromium major and build are taken from Chrome.
+    browserVersion: '160.0.8195.45',
     browserUserAgent:
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0',
-    clientBuildNumber: 348920,
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Safari/537.36 Edg/160.0.0.0',
+    clientBuildNumber: 700817,
     locale: 'en-GB',
     timezone: 'Europe/London',
     releaseChannel: 'stable',
@@ -62,10 +70,10 @@ const PROFILE_CATALOG = [
     os: 'Mac OS X',
     osVersion: '14.7.1',
     browser: 'Chrome',
-    browserVersion: '131.0.0.0',
+    browserVersion: '160.0.8195.45',
     browserUserAgent:
-      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-    clientBuildNumber: 348920,
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Safari/537.36',
+    clientBuildNumber: 700817,
     locale: 'en-US',
     timezone: 'America/Los_Angeles',
     releaseChannel: 'stable',
@@ -80,7 +88,7 @@ const PROFILE_CATALOG = [
     browserVersion: '18.1.1',
     browserUserAgent:
       'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_1_1) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1.1 Safari/605.1.15',
-    clientBuildNumber: 348920,
+    clientBuildNumber: 700817,
     locale: 'en-US',
     timezone: 'America/New_York',
     releaseChannel: 'stable',
@@ -96,7 +104,7 @@ const PROFILE_CATALOG = [
     browserVersion: '133.0',
     browserUserAgent:
       'Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0',
-    clientBuildNumber: 348920,
+    clientBuildNumber: 700817,
     locale: 'en-US',
     timezone: 'Europe/Berlin',
     releaseChannel: 'stable',
@@ -104,6 +112,14 @@ const PROFILE_CATALOG = [
     device: '',
   },
 ];
+
+/**
+ * Bumped whenever a catalog value changes. A device stores the revision it was made
+ * from; when the catalog moves on, the version fields of the device are refreshed the
+ * next time the account connects (identity fields such as OS, locale, time zone and
+ * device id are never changed).
+ */
+const CATALOG_REVISION = 2;
 
 function clamp(value, min, max) {
   if (!Number.isFinite(value)) return min;
@@ -114,11 +130,20 @@ function hashKey(input) {
   return crypto.createHash('sha256').update(String(input || '')).digest('hex');
 }
 
+/**
+ * A 16-character hex value is a key that the server makes for an account that
+ * has no name yet (hash of its token). Names of that shape would take such a key
+ * and share its device, so the server refuses them as account names.
+ */
+function isReservedAccountName(name) {
+  return /^[a-f0-9]{16}$/i.test(String(name || '').trim());
+}
+
 function normalizeAccountKey(accountKey) {
   const raw = String(accountKey || '').trim();
   if (!raw) return '';
-  // A 16-character hex value is already a key (the server derives keys this way
-  // before an account has its name). Kept as is: see the note in the summary.
+  // Keys of unnamed accounts are passed through unchanged. Names of this shape
+  // are refused by the server (see isReservedAccountName), so the two never meet.
   if (/^[a-f0-9]{16}$/i.test(raw)) return raw.toLowerCase();
   return hashKey(raw).slice(0, 16);
 }
@@ -176,6 +201,78 @@ function cookiesFromResponse(response) {
     if (match && match[2]) found[match[1]] = match[2];
   }
   return found;
+}
+
+/**
+ * Headers of a browser loading the Discord web page (a document navigation). Only
+ * the browser profiles use them: how the desktop client loads that page is not
+ * verified, so its page load is not simulated.
+ */
+function buildPageHeadersForProfile(profile) {
+  const p = profile || PROFILE_CATALOG[0];
+  return {
+    'User-Agent': p.browserUserAgent,
+    accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+    'accept-language': buildAcceptLanguage(p.locale || 'en-US'),
+    'sec-fetch-dest': 'document',
+    'sec-fetch-mode': 'navigate',
+    'sec-fetch-site': 'none',
+    'sec-fetch-user': '?1',
+    'upgrade-insecure-requests': '1',
+    ...buildSecChUaHeaders(p),
+  };
+}
+
+/**
+ * Gets the cookies that Discord sets when its web page is loaded. Discord sets
+ * __dcfduid and __sdcfduid on that page, not on API answers, so an account that
+ * has none yet loads the page once before its first API call. Returns only the
+ * cookies Discord actually sent (possibly none); a failure is not an error here.
+ */
+async function fetchDiscordWebCookies(profile, options = {}) {
+  // Not simulated for the desktop profile: its page load is not verified (see buildPageHeadersForProfile).
+  if (String(profile?.browser || '').toLowerCase() === 'discord client') return {};
+  const fetchImpl = options.fetchImpl || fetch;
+  try {
+    const response = await fetchImpl('https://discord.com/login', {
+      method: 'GET',
+      headers: buildPageHeadersForProfile(profile),
+      // Read the answer that sets the cookies, not the page it redirects to.
+      redirect: 'manual',
+      signal: AbortSignal.timeout(options.timeoutMs || 10000),
+    });
+    return cookiesFromResponse(response);
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Reads an optional device catalog from a JSON file, so that the Discord client
+ * versions can be updated without a code change. The file holds the whole catalog:
+ * { "revision": 2, "reviewedAt": "2026-12-01", "catalog": [ ...entries... ] }.
+ * Returns the options for createHumanBehaviorSuite, or {} if there is no usable file.
+ */
+function loadCatalogOverride(filePath, warn = console.warn) {
+  try {
+    if (!fs.existsSync(filePath)) return {};
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const entries = Array.isArray(parsed?.catalog)
+      ? parsed.catalog.filter((entry) => entry && typeof entry.id === 'string' && typeof entry.browserUserAgent === 'string' && typeof entry.browser === 'string' && typeof entry.os === 'string')
+      : [];
+    if (entries.length === 0) {
+      warn(`[devices] ${path.basename(filePath)} has no usable entries; the built-in catalog is used`);
+      return {};
+    }
+    return {
+      catalog: entries,
+      catalogRevision: Number.isFinite(parsed.revision) ? parsed.revision : CATALOG_REVISION,
+      catalogReviewedAt: typeof parsed.reviewedAt === 'string' ? parsed.reviewedAt : null,
+    };
+  } catch (error) {
+    warn(`[devices] ${path.basename(filePath)} could not be read (${error.message}); the built-in catalog is used`);
+    return {};
+  }
 }
 
 /** Hour of the day, with minutes as a fraction, on the clock of a time zone (server clock if unknown). */
@@ -552,8 +649,42 @@ class ClientProfileStore {
       Array.isArray(options.catalog) && options.catalog.length > 0
         ? options.catalog
         : PROFILE_CATALOG;
+    this.catalogRevision = Number.isFinite(options.catalogRevision) ? options.catalogRevision : CATALOG_REVISION;
+    // null means the values were not checked in full against Discord's live client.
+    this.catalogReviewedAt = options.catalogReviewedAt || null;
     this.profiles = {};
     this._load();
+  }
+
+  /** Whether the catalog values are known to be current, and how old the last check is. */
+  catalogStatus(now = Date.now()) {
+    const reviewed = this.catalogReviewedAt ? Date.parse(this.catalogReviewedAt) : NaN;
+    const ageDays = Number.isFinite(reviewed) ? Math.floor((now - reviewed) / 86400000) : null;
+    return {
+      revision: this.catalogRevision,
+      reviewedAt: this.catalogReviewedAt,
+      ageDays,
+      unverified: ageDays === null,
+    };
+  }
+
+  /** Devices made from an older catalog revision, by key hash (their version fields are not yet refreshed). */
+  devicesFromOlderCatalog() {
+    return Object.entries(this.profiles)
+      .filter(([, record]) => Number(record?.catalogRevision || 0) < this.catalogRevision)
+      .map(([keyHash]) => keyHash);
+  }
+
+  /** Copies the version fields of the catalog entry onto a device. Identity fields stay as they are. */
+  _refreshDeviceVersions(record, accountKey) {
+    const entry = this.catalog.find((item) => item.id === record.profileId);
+    if (!entry) return false;
+    const fresh = this._pickCatalogEntry(String(accountKey || '').trim() || DEFAULT_ACCOUNT_KEY, record.profileId);
+    for (const field of ['browser', 'browserVersion', 'browserUserAgent', 'clientVersion', 'clientBuildNumber']) {
+      if (fresh[field] !== undefined) record[field] = fresh[field];
+    }
+    if (entry.clientVersion === undefined) delete record.clientVersion;
+    return true;
   }
 
   _load() {
@@ -624,10 +755,22 @@ class ClientProfileStore {
     if (!this.profiles[keyHash]) {
       // The values of a catalog entry describe one device, so an account gets all of them.
       const { id, ...device } = this._pickCatalogEntry(String(accountKey || '').trim() || DEFAULT_ACCOUNT_KEY, hints.profileId);
-      this.profiles[keyHash] = { keyHash, profileId: id, ...device, createdAt: now, lastUsedAt: now };
+      this.profiles[keyHash] = {
+        keyHash,
+        profileId: id,
+        ...device,
+        catalogRevision: this.catalogRevision,
+        createdAt: now,
+        lastUsedAt: now,
+      };
     } else {
-      this._normalizeStoredProfile(this.profiles[keyHash]);
-      this.profiles[keyHash].lastUsedAt = now;
+      const record = this.profiles[keyHash];
+      this._normalizeStoredProfile(record);
+      if (Number(record.catalogRevision || 0) < this.catalogRevision) {
+        this._refreshDeviceVersions(record, accountKey);
+        record.catalogRevision = this.catalogRevision;
+      }
+      record.lastUsedAt = now;
     }
     this._save();
     return this.profiles[keyHash];
@@ -858,6 +1001,8 @@ class StaggeredLoginQueue {
 
 // After this long without a step an account counts as rested.
 const REST_MS = 15 * 60_000;
+// The longest time a rhythm change may stay only in memory before it is written.
+const RHYTHM_SAVE_MS = 5000;
 
 class HumanBehaviorSimulator {
   constructor(options = {}) {
@@ -887,27 +1032,62 @@ class HumanBehaviorSimulator {
         activityFactor,
         sessionStartedAt: Number(stored?.sessionStartedAt) || now,
         lastStepAt: Number(stored?.lastStepAt) || now,
-        savedAt: 0,
       });
     }
     return this.accountStates.get(key);
   }
 
-  /** Writes the rhythm of an account at most every 30 seconds. */
+  /**
+   * Keeps the rhythm of an account on its device record. The file is written at most
+   * every RHYTHM_SAVE_MS, and a change that is not yet on disk is written by a timer
+   * or by flushRhythm() when the process is asked to stop.
+   */
   _persistRhythm(accountKey, state) {
     const key = accountStoreKey(accountKey);
     const record = this.profileStore.profiles?.[key];
     if (!record) return;
-    const now = Date.now();
-    if (now - state.savedAt < 30000) return;
-    state.savedAt = now;
     record.rhythm = { sessionStartedAt: state.sessionStartedAt, lastStepAt: state.lastStepAt };
-    this.profileStore._save();
+    this._rhythmDirty = true;
+    const now = Date.now();
+    const wait = RHYTHM_SAVE_MS - (now - (this._rhythmSavedAt || 0));
+    if (wait <= 0) {
+      this.flushRhythm();
+      return;
+    }
+    if (!this._rhythmTimer) {
+      this._rhythmTimer = setTimeout(() => {
+        this._rhythmTimer = null;
+        this.flushRhythm();
+      }, wait);
+      this._rhythmTimer.unref?.();
+    }
   }
 
-  /** The time zone of the account's simulated device, or null if it has no device yet. */
+  /** Writes any rhythm change that has not reached the file yet. Safe to call at any time. */
+  flushRhythm() {
+    if (this._rhythmTimer) {
+      clearTimeout(this._rhythmTimer);
+      this._rhythmTimer = null;
+    }
+    if (!this._rhythmDirty) return false;
+    this._rhythmDirty = false;
+    this._rhythmSavedAt = Date.now();
+    this.profileStore._save();
+    return true;
+  }
+
+  /**
+   * The time zone of the account's device. An account without a device gets the one
+   * its device would get (from the catalog, by name), never the server clock.
+   */
   _timeZoneFor(accountKey) {
-    return this.profileStore.profiles?.[accountStoreKey(accountKey)]?.timezone || null;
+    const stored = this.profileStore.profiles?.[accountStoreKey(accountKey)]?.timezone;
+    if (stored) return stored;
+    try {
+      return this.profileStore.getOrCreateProfile(accountKey).timezone || null;
+    } catch {
+      return null;
+    }
   }
 
   renameAccount(oldAccountKey, newAccountKey) {
@@ -1007,6 +1187,10 @@ function createHumanBehaviorSuite(options = {}) {
       simulator.forgetAccount(name);
       profileStore.forget(name);
     },
+    /** Writes the rhythm changes that are still in memory (call before the process stops). */
+    flushRhythm() {
+      return simulator.flushRhythm();
+    },
     PROFILE_CATALOG,
     sleep,
     clamp,
@@ -1018,12 +1202,17 @@ function createHumanBehaviorSuite(options = {}) {
     buildSecChUaHeaders,
     buildAcceptLanguage,
     cookiesFromResponse,
+    buildPageHeadersForProfile,
+    fetchDiscordWebCookies,
+    isReservedAccountName,
   };
 }
 
 module.exports = {
   DEFAULT_PROFILE_STORE_PATH,
   PROFILE_CATALOG,
+  CATALOG_REVISION,
+  RHYTHM_SAVE_MS,
   ClientProfileStore,
   AccountSessionContextStore,
   StaggeredLoginQueue,
@@ -1039,4 +1228,8 @@ module.exports = {
   buildSecChUaHeaders,
   buildAcceptLanguage,
   cookiesFromResponse,
+  buildPageHeadersForProfile,
+  fetchDiscordWebCookies,
+  isReservedAccountName,
+  loadCatalogOverride,
 };
