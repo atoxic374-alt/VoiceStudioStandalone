@@ -107,7 +107,6 @@ const humanSuite = createHumanBehaviorSuite({
   dataDir: DATA_DIR,
   filePath: path.join(DATA_DIR, 'discord-client-profiles.json'),
   contextFilePath: path.join(DATA_DIR, 'account-session-contexts.json'),
-  profileSecret: process.env.DATA_ENCRYPTION_KEY || process.env.APP_PASSWORD || 'voice-studio-profiles',
   loginQueueOptions: {
     minGapMs: 1400,
     maxGapMs: 3800,
@@ -450,7 +449,8 @@ function cleanAccountRecords(records) {
     if (seenTokens.has(tokenKey) || seenNames.has(nameKey)) continue;
     seenTokens.add(tokenKey);
     seenNames.add(nameKey);
-    result.push({ name, token, savedAt: Number(item?.savedAt) || Date.now() });
+    // The last successful login. An account that was written into the file by hand has none.
+    result.push({ name, token, savedAt: Number(item?.savedAt) || null });
   }
   return result;
 }
@@ -627,7 +627,7 @@ function recordFailedAccount(name, token, error, status = 'failed') {
 function forgetPersistedAccount(name) {
   removeAccountRecordByName(savedAccountRecords, name);
   removeAccountRecordByName(failedAccountRecords, name);
-  humanSuite.profiles.forget(name);
+  humanSuite.forgetAccount(name);
 }
 
 app.set('trust proxy', 1);
@@ -5170,13 +5170,13 @@ function buildClientSnapshots() {
     };
   });
   const connectedNames = new Set(snapshots.map((item) => item.name.toLocaleLowerCase()));
-  for (const [name] of savedAccountRecords) {
+  for (const [name, { savedAt }] of savedAccountRecords) {
     if (connectedNames.has(name.toLocaleLowerCase())) continue;
     const failure = failedAccountRecords.get(name);
     snapshots.push({
       name, username: name, displayName: name, nickname: name, id: null, avatar: null,
       status: 'offline',
-      health: { name, state: 'degraded', credentialState: failure?.status || null, gatewayStatus: null, username: name, lastError: failure?.error || 'Not connected; saved account retained.' },
+      health: { name, state: 'degraded', credentialState: failure?.status || null, gatewayStatus: null, username: name, lastError: failure?.error || 'Not connected; saved account retained.', lastLoginAt: savedAt, lastAttemptAt: failure?.lastAttemptAt || null },
       voice: null,
     });
   }
@@ -5662,7 +5662,7 @@ function normalizeConnectedAccountNames() {
     // The rename is cosmetic, so wait until nothing is running under the old name.
     if (accountHasWorkInProgress(oldName)) continue;
     if (!renamePersistedAccount(oldName, preferred)) continue;
-    humanSuite.profiles.migrateAccountName(oldName, preferred);
+    humanSuite.renameAccount(oldName, preferred);
     entry.renameTo?.(preferred);
     clearConnectedAccountCache(oldName);
     renameJoinProcess(oldName, preferred);
@@ -5713,8 +5713,7 @@ async function connectOne(token, name) {
       // Discord can limit joining for hours. The library would wait in silence and
       // join much later; this way the person is told how long the limit lasts.
       rejectOnRateLimit: ({ method, route }) => method === 'post' && route.startsWith('/invites/'),
-    },
-    { token: normalizedToken }
+    }
   );
   const client = new Client(clientOptions);
   try {
@@ -5725,7 +5724,7 @@ async function connectOne(token, name) {
         const response = await requestTokenOwner(normalizedToken, clientOptions);
         if (!response.ok) throw await discordPreflightError(response);
         await client.login(normalizedToken);
-        await humanSuite.behavior.pauseAfterReady(client);
+        await humanSuite.behavior.pauseAfterReady(profileAccountName);
       },
       { accountName: profileAccountName }
     );
@@ -5768,7 +5767,7 @@ async function connectOne(token, name) {
   }
   finalName = uniqueSavedAccountName(finalName, normalizedToken);
   if (finalName && finalName !== profileAccountName) {
-    humanSuite.profiles.migrateAccountName(profileAccountName, finalName);
+    humanSuite.renameAccount(profileAccountName, finalName);
   }
   const duplicateName = [...clients.keys()].find((accountName) => accountName.toLowerCase() === finalName.toLowerCase());
   if (duplicateName) {
@@ -6507,12 +6506,7 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
     if (incomingContext && typeof incomingContext === 'object') {
       applyContextPayloadToAccount(account, incomingContext);
     }
-    const activeCtx = humanSuite?.profileStore?.getAccountSessionContext?.(account) || null;
-    if (activeCtx?.sessionId && !client.sessionId) {
-      try { client.sessionId = activeCtx.sessionId; } catch {}
-    } else if (client.sessionId && activeCtx && activeCtx.sessionId !== client.sessionId && typeof humanSuite?.profileStore?.updateAccountSessionId === 'function') {
-      humanSuite.profileStore.updateAccountSessionId(account, client.sessionId);
-    }
+    rememberGatewaySession(account, client);
     const invite = options.invite || await resolveInviteCached(client, inviteCode);
     const guildId = String(invite?.guild?.id || '').trim();
     const inviteGuildName = String(invite?.guild?.name || 'Discord server');
@@ -6561,6 +6555,7 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
           if (captchaRqtoken) headers['X-Captcha-Rqtoken'] = captchaRqtoken;
           if (captchaSessionId) headers['X-Captcha-Session-Id'] = captchaSessionId;
           answer = await client.api.invites(inviteCode).post({
+            DiscordContext: { location: 'Markdown Link' },
             data: { session_id: client.sessionId || undefined },
             headers,
           });
@@ -7753,17 +7748,28 @@ function getAccountTokenEntry(accountName) {
 }
 
 // options.rateLimitBudgetMs: how long to wait in total when Discord answers 429.
+// options.retries: how often to try again after an outage or a timeout.
+// options.canContinue: false after a wait ends the retries.
 async function discordUserRest(accountName, endpoint, options = {}) {
   let budgetMs = Math.max(0, Number(options.rateLimitBudgetMs) || 0);
+  let failures = 0;
   for (;;) {
     try { return await discordUserRestOnce(accountName, endpoint, options); }
     catch (error) {
-      // Never earlier than Discord asked for; without a budget the caller decides.
-      const waitMs = error?.status === 429 ? Math.max(500, discordRetryAfterMs(error)) : 0;
-      if (!waitMs || waitMs > budgetMs) throw error;
-      budgetMs -= waitMs;
-      options.onRateLimit?.(waitMs);
+      let waitMs;
+      if (error?.status === 429) {
+        // Never earlier than Discord asked for; without a budget the caller decides.
+        waitMs = Math.max(500, discordRetryAfterMs(error));
+        if (waitMs > budgetMs) throw error;
+        budgetMs -= waitMs;
+        options.onRateLimit?.(waitMs);
+      } else {
+        if (failures >= (options.retries || 0) || discordErrorKind(error) !== 'temporary') throw error;
+        waitMs = retryDelayWithJitter(failures, 2000);
+        failures += 1;
+      }
       await new Promise((resolve) => setTimeout(resolve, waitMs));
+      if (options.canContinue?.() === false) throw error;
     }
   }
 }
@@ -7827,7 +7833,7 @@ function formatPrimaryGuild(pg) {
   return { guildId, enabled: pg.identity_enabled === true, tag: pg.tag || null, badge, badgeUrl: guildTagBadgeUrl(guildId, badge) };
 }
 
-async function checkAccountNitro(accountName, { force = false } = {}) {
+async function checkAccountNitro(accountName, { force = false, ...request } = {}) {
   const found = getAccountTokenEntry(accountName);
   if (!found) {
     return { ok: false, name: accountName, premiumType: 0, tier: 'unknown', label: 'غير متصل', canSetBanner: false, error: 'Account is not connected' };
@@ -7839,7 +7845,7 @@ async function checkAccountNitro(accountName, { force = false } = {}) {
   }
   try {
     const identity = captureAccountIdentity(found.name);
-    const me = await discordUserRest(found.name, '/users/@me', { identity });
+    const me = await discordUserRest(found.name, '/users/@me', { ...request, identity });
     if (!currentIdentityName(identity)) throw identityChangedError(found.name);
     const info = describeNitroTier(me?.premium_type);
     const primaryGuild = formatPrimaryGuild(me?.primary_guild || me?.clan);
@@ -7963,6 +7969,8 @@ async function runProfileRotationTick({ manual = false, accountsOverride = null,
   profileRotationRunning = true;
   const run = profileRotationRun;
   const stopped = () => run !== profileRotationRun;
+  // An account that misses its turn waits for the next one, a day by default.
+  const retrying = { retries: 2, rateLimitBudgetMs: 30_000, canContinue: () => !stopped() };
   emitProfileRotation();
 
   const batchUsedAvatars = new Set();
@@ -8003,7 +8011,7 @@ async function runProfileRotationTick({ manual = false, accountsOverride = null,
         }
 
         if (shouldBanner && hasBanners) {
-          const nitro = await checkAccountNitro(accountName, { force: false });
+          const nitro = await checkAccountNitro(accountName, retrying);
           if (nitro.canSetBanner) {
             pickedBanner = drawNextProfileAsset('banners', batchUsedBanners, orderMode);
             if (pickedBanner) {
@@ -8019,7 +8027,7 @@ async function runProfileRotationTick({ manual = false, accountsOverride = null,
         }
 
         if (Object.keys(patchPayload).length > 0) {
-          await withProfileWriteLock(accountName, () => discordUserRest(accountName, '/users/@me', { identity, method: 'PATCH', body: patchPayload, timeoutMs: 25_000 }));
+          await withProfileWriteLock(accountName, () => discordUserRest(accountName, '/users/@me', { ...retrying, identity, method: 'PATCH', body: patchPayload, timeoutMs: 25_000 }));
           if (patchPayload.avatar) itemResult.avatarChanged = true;
           if (patchPayload.banner) itemResult.bannerChanged = true;
           // Refresh cached avatar/banner metadata after successful update

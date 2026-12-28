@@ -1,6 +1,6 @@
 // Overview: every account, where it is, and what needs attention.
 import { accountStatus, accountTitle, isOnline, modeOf, onlineClients, post, store } from '../core.js';
-import { count, ltr, serverText, t } from '../i18n.js';
+import { count, formatDateTime, ltr, serverText, t } from '../i18n.js';
 import { runOperation } from '../operations.js';
 import { allTasks, tasksOf } from '../tasks.js';
 import { avatar, button, byId, chip, countdown, empty, errorText, fillSelect, h, icon, nameLine, renderList, setText, toast, withBusy } from '../ui.js';
@@ -37,8 +37,15 @@ function taskChip(task) {
     task.paused ? t('task.paused') : countdown(task.nextAt));
 }
 
+// Since when an account does not work, and whether it is still being tried.
+function lastConnections({ lastLoginAt, lastAttemptAt }) {
+  return [['dashboard.lastLogin', lastLoginAt], ['dashboard.lastAttempt', lastAttemptAt]]
+    .filter(([, at]) => at).map(([key, at]) => t(key, { time: formatDateTime(at) })).join(' · ');
+}
+
 function accountRow({ client, title, status, members, tasks }) {
   const { voice } = client;
+  const connections = isOnline(client) ? '' : lastConnections(client.health || {});
   const mode = modeOf(voice);
   const problem = status === 'ready' || status === 'room' ? tasks.find((task) => task.error)?.error : client.health?.lastError;
   return h('div', { class: 'row account-row' },
@@ -54,7 +61,8 @@ function accountRow({ client, title, status, members, tasks }) {
       tasks.map(taskChip)),
     voice && button(t('voice.leave'), { icon: 'leave', tone: 'danger small', dataset: { act: 'leave' }, onclick: () => leaveRoom([client.name]) }),
     status === 'verification' && h('a', { class: 'button small', href: '#accounts' }, icon('link'), h('span', {}, t('accounts.relinkAction'))),
-    problem && h('p', { class: 'row-problem' }, serverText(problem)));
+    problem && h('p', { class: 'row-problem' }, serverText(problem)),
+    connections && h('p', { class: 'row-info' }, connections));
 }
 
 const sorters = {

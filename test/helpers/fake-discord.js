@@ -111,6 +111,7 @@ class FakeDiscord {
       },
     };
     const sessionId = `session-${++this.counter}`;
+    shard.sessionId = sessionId; // as the library's own shard does on READY
     this.online.set(user.id, { client, shard, sessionId, user });
     client.ws.shards.set(0, shard);
     client.ws.status = 0;
@@ -246,8 +247,9 @@ class FakeDiscord {
     const method = String(init.method || 'GET').toUpperCase();
     const { pathname, searchParams } = new URL(url);
     const endpoint = pathname.replace(/^\/api\/v\d+/, '');
-    const user = [...this.users.values()].find(({ token }) => token === new Headers(init.headers).get('authorization'));
-    const request = { method, endpoint, user: user?.username, body: init.body ? JSON.parse(init.body) : null };
+    const headers = new Headers(init.headers);
+    const user = [...this.users.values()].find(({ token }) => token === headers.get('authorization'));
+    const request = { method, endpoint, user: user?.username, body: init.body ? JSON.parse(init.body) : null, context: headers.get('x-context-properties') };
     this.requests.push(request);
     for (const answer of this.answers) { const response = answer(request); if (response) return response; }
     if (!user) return json(401, { message: '401: Unauthorized', code: 0 });

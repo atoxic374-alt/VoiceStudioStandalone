@@ -237,29 +237,39 @@ describe('workflows with a simulated Discord', { concurrency: 32 }, () => {
     await until(() => clicks.length === 2, 'the added account to press the same button itself', 1500);
   });
 
-  test('profile images: a long interval waits, and stop ends the running batch', async () => {
+  test('profile images: a long interval waits, a short outage costs no turn, and stop ends the running batch', async () => {
     connect('image-a', 'image-b');
     const changes = () => requestsOf('image-a', 'PATCH').length + requestsOf('image-b', 'PATCH').length;
     const pixel = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
     await post('/api/profile/media/upload', { kind: 'avatar', files: ['1.png', '2.png', '3.png'].map((name) => ({ name, dataUrl: pixel })) });
     const rotation = async () => (await get('/api/profile/status')).rotation;
+    let outages = 1;
+    discord.answers.push(({ user, method }) => (user === 'image-a' && method === 'PATCH' && outages-- > 0 ? FakeDiscord.json(503, { message: 'Service Unavailable' }) : undefined));
 
     await post('/api/profile/rotation/start', { accounts: ['image-a'], intervalMs: 30 * 24 * 60 * 60 * 1000, applyBanner: false });
     await until(async () => (await rotation()).lastResults.length === 1, 'the first image');
+    assert.equal((await rotation()).lastResults[0].avatarChanged, true, 'the image is tried again at once, not in 30 days');
     await sleep(500);
-    assert.equal(changes(), 1, 'an interval longer than a timer can hold must not run at once');
+    assert.equal(changes(), 2, 'an interval longer than a timer can hold must not run at once');
     assert.ok((await rotation()).nextAt - Date.now() > 29 * 24 * 60 * 60 * 1000);
 
     await post('/api/profile/rotation/run-now', { accounts: ['image-a'], orderMode: 'random', applyBanner: false });
     assert.equal((await rotation()).orderMode, 'sequential', 'a single random run does not change the saved order');
 
     await post('/api/profile/rotation/start', { accounts: ['image-a', 'image-b'], intervalMs: 600_000, applyBanner: false });
-    await until(() => changes() === 3, 'the first account of the batch');
+    await until(() => changes() === 4, 'the first account of the batch');
     const { snapshot } = await post('/api/profile/rotation/stop');
     assert.equal(snapshot.rotation.active, false);
     await until(async () => !(await rotation()).running, 'the batch to end');
-    assert.equal(changes(), 3, 'stop must also stop the accounts that were still waiting');
+    assert.equal(changes(), 4, 'stop must also stop the accounts that were still waiting');
     assert.equal((await rotation()).nextAt, null);
+
+    outages = 1;
+    await post('/api/profile/rotation/start', { accounts: ['image-a'], intervalMs: 600_000, applyBanner: false });
+    await until(() => changes() === 5, 'the image that fails');
+    await post('/api/profile/rotation/stop');
+    await until(async () => !(await rotation()).running, 'the batch to end');
+    assert.equal(changes(), 5, 'stop also ends the retries');
   });
 
   test('the API answers every request as JSON', async () => {

@@ -123,6 +123,8 @@ export const MESSAGES = {
   'dashboard.sort.account': ['الحساب', 'Account'],
   'dashboard.sort.server': ['السيرفر', 'Server'],
   'dashboard.sort.members': ['عدد الأعضاء', 'Room members'],
+  'dashboard.lastLogin': ['آخر دخول ناجح: {time}', 'Last successful login: {time}'],
+  'dashboard.lastAttempt': ['آخر محاولة: {time}', 'Last attempt: {time}'],
   'dashboard.noAccounts': ['لا توجد حسابات حتى الآن.', 'There are no accounts yet.'],
   'dashboard.connectFirst': ['اربط أول حساب', 'Connect the first account'],
   'backup.title': ['نسخة للنقل', 'Backup for moving'],

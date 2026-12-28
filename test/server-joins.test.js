@@ -53,6 +53,7 @@ describe('one account', { concurrency: 32 }, () => {
     assert.deepEqual({ status, needs, rulesAccepted, answers, problems }, { status: 'done', needs: null, rulesAccepted: false, answers: [], problems: [] });
     assert.equal(postJoin.tag.status, 'done');
     assert.equal(discord.requests.some(({ user, endpoint }) => user === 'open' && /onboarding|verification|requests/.test(endpoint)), false, 'nothing is asked for that this server does not have');
+    assert.deepEqual(discord.requests.filter(({ user, context }) => user === 'open' && context).map(({ endpoint }) => endpoint), ['/invites/open'], 'no other request claims to be a join');
   });
 
   test('accepts the rules, takes the first answer of a required question, and shows both', async () => {
@@ -272,7 +273,7 @@ test('a removed account leaves no session data for the next one with its name', 
   const linkShared = (owner) => post('/api/discord/connect', { name: 'shared', token: discord.addUser(owner, { guilds: [app.places.HUB] }).token });
   await linkShared('first-owner');
   const [first] = stored();
-  assert.ok(first.sessionId);
+  assert.equal(first.sessionId, server.clients.get('shared').client.sessionId);
   discord.say('first-owner', 'disconnect', app.places.CHAT);
   await until(() => !server.clients.has('shared'), 'the removal');
   assert.deepEqual(stored(), []);

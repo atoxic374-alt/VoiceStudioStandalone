@@ -301,7 +301,7 @@ a.stat:hover { border-color: var(--gold-line); }
 
 .account-row { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.1fr) minmax(0, 1.2fr) 100px; }
 .account-row > .button { justify-self: end; }
-.account-row > .row-problem { grid-column: 1 / -1; }
+.account-row > :is(.row-info, .row-problem) { grid-column: 1 / -1; }
 /* One grid for the whole list, so the columns of all rows line up. */
 #sessionsList { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr) auto auto; }
 #sessionsList > * { grid-column: 1 / -1; }

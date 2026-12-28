@@ -163,6 +163,7 @@ test('cleans saved account records before they can affect the account count', ()
     { name: 'Alpha', token: 'token-a' },
     { name: 'Gamma', token: 'token-c' },
   ]);
+  assert.equal(records[0].savedAt, null, 'the time of a login that never was is not made up');
 });
 
 test('writes account names and plaintext tokens to a restricted JSON mirror', () => {
@@ -3227,6 +3228,46 @@ test('profileStore keeps legacy Discord Client profiles and migration contexts c
   assert.equal(targetCtx.profileId, targetProfile.profileId);
   assert.equal(targetCtx.contextProperties.locale, targetProfile.locale);
   assert.equal(targetCtx.contextProperties.timezone, targetProfile.timezone);
+});
+
+test('what is kept about an account has one key, follows a new name, and goes with the account', (t) => {
+  const { createHumanBehaviorSuite, normalizeAccountKey } = require('../humanBehaviorModule');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-account-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const { profileStore, contextStore, simulator, ...suite } = createHumanBehaviorSuite({ dataDir: tmpDir });
+  const kept = () => [profileStore.profiles, contextStore.contexts, Object.fromEntries(simulator.accountStates)].map(Object.keys);
+  const alice = normalizeAccountKey('alice');
+
+  profileStore.makeClientOptions('temp');
+  assert.equal(profileStore.getAccountContextSummary('temp').sessionId, null, 'only Discord assigns a session');
+  simulator.stepDelayMs('temp', 'onStep');
+  const pace = simulator.accountStates.get(normalizeAccountKey('temp'));
+  suite.renameAccount('temp', 'alice');
+  assert.deepEqual(kept(), [[alice], [alice], [alice]]);
+  assert.equal(simulator.accountStates.get(alice), pace);
+  for (const file of fs.readdirSync(tmpDir)) assert.equal(fs.statSync(path.join(tmpDir, file)).mode & 0o777, 0o600, file);
+
+  simulator.stepDelayMs('temp', 'onStep');
+  suite.renameAccount('temp', 'alice');
+  assert.equal(simulator.accountStates.get(alice), pace, 'the account that has the name keeps its pace');
+
+  suite.forgetAccount('alice');
+  profileStore.makeClientOptions('');
+  simulator.stepDelayMs('', 'onStep');
+  suite.forgetAccount('');
+  assert.deepEqual(kept(), [[], [], []]);
+});
+
+test('the steps of an account slow down while it is busy and recover after a rest', (t) => {
+  const { HumanBehaviorSimulator } = require('../humanBehaviorModule');
+  const simulator = new HumanBehaviorSimulator({ profileStore: {} });
+  const minutes = (count) => t.mock.timers.tick(count * 60_000);
+  t.mock.timers.enable({ apis: ['Date'] });
+  for (let step = 0; step < 18; step += 1) { simulator.stepDelayMs('alice', 'rotStep'); minutes(10); }
+  assert.equal(simulator.getSessionFatigueMultiplier('alice'), 1.45);
+  minutes(6);
+  simulator.stepDelayMs('alice', 'rotStep');
+  assert.equal(simulator.getSessionFatigueMultiplier('alice'), 1);
 });
 
 test('the voice connection of the login library is used only when it can encrypt calls', () => {
