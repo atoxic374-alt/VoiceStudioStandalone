@@ -5729,7 +5729,9 @@ async function connectOne(token, name) {
   }
   connectingTokens.add(tokenConnectionKey);
   if (requestedNameKey) connectingAccountNames.add(requestedNameKey);
-  const profileAccountName = finalName || hashSecret(tokenConnectionKey).slice(0, 16);
+  const knownSavedName = offlineSavedAccountName(tokenUserId(normalizedToken), normalizedToken);
+  const profileAccountName = knownSavedName || finalName || hashSecret(tokenConnectionKey).slice(0, 16);
+  let activeProfileName = profileAccountName;
   await warmUpDiscordCookies(profileAccountName);
   const clientOptions = humanSuite.profiles.makeClientOptions(
     profileAccountName,
@@ -5787,6 +5789,12 @@ async function connectOne(token, name) {
   if (savedName) {
     const keepsName = !finalName || /^account-\d+$/i.test(finalName);
     if (keepsName || !renamePersistedAccount(savedName, finalName)) finalName = savedName;
+    else if (savedName !== activeProfileName && savedName !== finalName) {
+      humanSuite.renameAccount(savedName, finalName);
+    } else if (activeProfileName !== finalName) {
+      humanSuite.renameAccount(activeProfileName, finalName);
+      activeProfileName = finalName;
+    }
     savedAccountRecords.set(finalName, { ...savedAccountRecords.get(finalName), token: normalizedToken });
   }
   const generatedAlias = /^account-\d+$/i.test(finalName);
@@ -5802,8 +5810,9 @@ async function connectOne(token, name) {
     } else finalName = preferredName;
   }
   finalName = uniqueSavedAccountName(finalName, normalizedToken);
-  if (finalName && finalName !== profileAccountName) {
-    humanSuite.renameAccount(profileAccountName, finalName);
+  if (finalName && finalName !== activeProfileName) {
+    humanSuite.renameAccount(activeProfileName, finalName);
+    activeProfileName = finalName;
   }
   const duplicateName = [...clients.keys()].find((accountName) => accountName.toLowerCase() === finalName.toLowerCase());
   if (duplicateName) {

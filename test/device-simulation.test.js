@@ -272,3 +272,44 @@ test('Discord cookies are read from Set-Cookie headers', () => {
   assert.deepEqual(cookiesFromResponse(response), { __dcfduid: 'abc123', __sdcfduid: 'def456' });
   assert.deepEqual(cookiesFromResponse({}), {});
 });
+
+test('renaming onto a name that already has a device on disk keeps that account\'s saved rhythm', (t) => {
+  const dir = tempDir(t, 'dev-sim-rename-rhythm-');
+  const first = createHumanBehaviorSuite({ dataDir: dir });
+  first.profiles.makeClientOptions('bob', {}, {});
+  const bobStarted = Date.now() - 90 * 60000;
+  first.simulator._getAccountState('bob').sessionStartedAt = bobStarted;
+  first.simulator.stepDelayMs('bob', 'onStep', 800);
+  first.simulator._persistRhythm('bob', first.simulator._getAccountState('bob'));
+  first.flushRhythm();
+
+  // Simulate a restart where bob's rhythm is on disk but not yet loaded into memory.
+  const second = createHumanBehaviorSuite({ dataDir: dir });
+  second.profiles.makeClientOptions('alice', {}, {});
+  const aliceStarted = Date.now() - 5 * 60000;
+  second.simulator._getAccountState('alice').sessionStartedAt = aliceStarted;
+
+  second.renameAccount('alice', 'bob');
+
+  const bobAfter = second.simulator._getAccountState('bob');
+  assert.ok(Math.abs(bobAfter.sessionStartedAt - bobStarted) < 1000, 'bob must keep his own saved rhythm');
+});
+
+test('a device whose profileId is missing from a newer catalog keeps its old catalogRevision', (t) => {
+  const dir = tempDir(t, 'dev-sim-missing-entry-');
+  const entryA = {
+    id: 'entry-a', os: 'Windows', osVersion: '10', browser: 'Chrome', browserVersion: '1.0.0.0',
+    browserUserAgent: 'UA-A', clientBuildNumber: 1000, locale: 'en-US', timezone: 'UTC',
+    releaseChannel: 'stable', platform: 'Desktop', device: '',
+  };
+  const entryB = { ...entryA, id: 'entry-b', browserUserAgent: 'UA-B' };
+
+  const old = createHumanBehaviorSuite({ dataDir: dir, catalog: [entryA], catalogRevision: 1 });
+  old.profiles.getOrCreateProfile('zoe');
+
+  const replaced = createHumanBehaviorSuite({ dataDir: dir, catalog: [entryB], catalogRevision: 2 });
+  const after = replaced.profiles.getOrCreateProfile('zoe');
+  assert.equal(after.catalogRevision, 1);
+  assert.equal(replaced.profiles.devicesFromOlderCatalog().length, 1);
+});
+

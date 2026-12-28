@@ -767,8 +767,9 @@ class ClientProfileStore {
       const record = this.profiles[keyHash];
       this._normalizeStoredProfile(record);
       if (Number(record.catalogRevision || 0) < this.catalogRevision) {
-        this._refreshDeviceVersions(record, accountKey);
-        record.catalogRevision = this.catalogRevision;
+        if (this._refreshDeviceVersions(record, accountKey)) {
+          record.catalogRevision = this.catalogRevision;
+        }
       }
       record.lastUsedAt = now;
     }
@@ -1091,11 +1092,19 @@ class HumanBehaviorSimulator {
   }
 
   renameAccount(oldAccountKey, newAccountKey) {
-    const state = this.accountStates.get(accountStoreKey(oldAccountKey));
+    const oldKey = accountStoreKey(oldAccountKey);
     const newKey = accountStoreKey(newAccountKey);
+    if (!oldKey || !newKey || oldKey === newKey) return;
+    const state = this.accountStates.get(oldKey);
     this.forgetAccount(oldAccountKey);
-    // An account that already has the new name keeps its own.
-    if (state && !this.accountStates.has(newKey)) this.accountStates.set(newKey, state);
+    const targetHasProfile = Boolean(
+      this.profileStore?.profiles &&
+      Object.prototype.hasOwnProperty.call(this.profileStore.profiles, newKey)
+    );
+    // An account that already has the new name (in memory or on disk) keeps its own rhythm.
+    if (state && !this.accountStates.has(newKey) && !targetHasProfile) {
+      this.accountStates.set(newKey, state);
+    }
   }
 
   /** Each account keeps its own pace: the rhythm of its device time zone, not the server's clock. */
