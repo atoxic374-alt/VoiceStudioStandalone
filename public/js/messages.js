@@ -715,6 +715,8 @@ export const SERVER_MESSAGES = {
     [/^أُرسل طلب الانضمام، وينتظر موافقة إدارة السيرفر/, 'The join request was sent and waits for the staff of the server. The status here follows once it is accepted.'],
     [/^جاري قبول القوانين والإجابة عن أسئلة السيرفر/, 'Accepting the rules and answering the questions of the server…'],
     [/^يسأل السيرفر أسئلة تحتاج إجابة مكتوبة منك/, 'The server asks questions that need a written answer from you.'],
+    [/^لم يرسل Discord قوانين هذا السيرفر/, 'Discord did not send the rules of this server. Open it with this account in the Discord app.'],
+    [/^في نموذج السيرفر سؤال مطلوب بلا خيارات/, 'The form of the server has a required question without choices. Complete it with this account in the Discord app.'],
     [/^لم يرد Discord في الوقت المحدد$/, 'Discord did not answer in time'],
     [/^اكتملت العضوية في (.+)$/, 'The membership in $1 is complete'],
     [/^دخل الحساب ضيفًا/, 'The account joined as a guest and leaves the server together with the room. Use a normal invite link to stay a member.'],

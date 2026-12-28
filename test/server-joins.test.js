@@ -100,6 +100,21 @@ describe('one account', { concurrency: 32 }, () => {
     assert.match((await record('written')).problems[0].text, /إجابة مكتوبة/);
   });
 
+  test('does not accept rules that did not arrive or a question without choices', async () => {
+    for (const [code, form, reason] of [
+      ['noform', null, /لم يرسل Discord قوانين/],
+      ['nochoices', [{ field_type: 'MULTIPLE_CHOICE', label: 'Where from?', required: true, choices: [] }], /بلا خيارات/],
+    ]) {
+      const guild = serverFor(code, { admission: 'rules' });
+      await link(code);
+      discord.answers.push(({ method, endpoint }) => (method === 'GET' && endpoint.startsWith(`/guilds/${guild.id}/member-verification`) ? FakeDiscord.json(200, { version: '1', form_fields: form }) : undefined));
+      const answer = await enter(code, code);
+      assert.deepEqual([answer.verified, answer.needs, answer.rulesAccepted], [true, 'rules', false], JSON.stringify(answer));
+      assert.match((await record(code)).problems[0].text, reason);
+      assert.equal(requestsOf(code, 'PUT', /requests/).length, 0);
+    }
+  });
+
   test('sends a request for approval and goes on when the staff agrees', async () => {
     const form = [{ field_type: 'TERMS', label: 'Rules', required: true, values: ['Be kind'] }, { field_type: 'MULTIPLE_CHOICE', label: 'Where are you from?', required: true, choices: ['Riyadh', 'Kuwait'] }, { field_type: 'TEXT_INPUT', label: 'Anything to add?', required: false }];
     const guild = serverFor('approval', { admission: 'approval', form, questions: QUESTIONS });
@@ -238,6 +253,20 @@ describe('several accounts', () => {
     const order = discord.requests.filter(({ method, endpoint }) => method === 'POST' && endpoint === '/invites/many').map(({ user }) => user);
     assert.deepEqual(order, ['one', 'two', 'three']);
     assert.equal(eventsOf('join.run').at(-1).run.active, false);
+  });
+
+  test('stopping ends the wait of a retry and sends no second request', async () => {
+    serverFor('waiting');
+    await link('p1', 'p2');
+    refuse('waiting', () => FakeDiscord.json(429, { message: 'You are being rate limited.', retry_after: 15, global: false }, { 'retry-after': '15' }));
+    await start(['p1', 'p2'], 'waiting');
+    await until(async () => /Rate Limit/.test((await record('p1')).message), 'the wait');
+    const stoppedAt = Date.now();
+    await post('/api/ts/joins/stop');
+    const end = await finished();
+    assert.ok(Date.now() - stoppedAt < 5000, 'the wait ended early');
+    assert.deepEqual(statuses(end), ['p1:stopped', 'p2:stopped']);
+    assert.deepEqual([end.run.done, invitesUsed('p1'), invitesUsed('p2')], [0, 1, 0]);
   });
 
   test('stop when Discord finds three joins in a row suspicious', async () => {

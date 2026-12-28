@@ -6431,10 +6431,10 @@ const MEMBERSHIP_NEEDS_TEXT = {
 const newConditions = () => ({ rulesAccepted: false, answers: [], problems: [] });
 
 async function answerServerQuestions(client, guildId) {
-  const { enabled, prompts = [], responses = [] } = await client.api.guilds(guildId).onboarding.get();
-  const questions = enabled ? prompts.filter((prompt) => prompt.in_onboarding) : [];
+  const { enabled, prompts, responses } = await client.api.guilds(guildId).onboarding.get() || {};
+  const questions = enabled && Array.isArray(prompts) ? prompts.filter((prompt) => prompt?.in_onboarding && Array.isArray(prompt.options)) : [];
   if (!questions.length) return [];
-  const chosen = new Set(responses); // Someone who was a member before keeps these.
+  const chosen = new Set(Array.isArray(responses) ? responses : []); // Someone who was a member before keeps these.
   const answers = [];
   for (const { title, required, options } of questions) {
     if (!required || !options.length || options.some(({ id }) => chosen.has(id))) continue;
@@ -6451,11 +6451,14 @@ async function answerServerQuestions(client, guildId) {
 // Sends the form with the rules. Discord answers APPROVED, or SUBMITTED if the staff decides.
 async function acceptServerRules(client, guildId, inviteCode) {
   const form = await client.api.guilds(guildId)['member-verification'].get({ query: { with_guild: false, invite_code: inviteCode } });
+  // Rules that did not arrive are not accepted unseen.
+  if (!Array.isArray(form?.form_fields)) throw Object.assign(new Error('لم يرسل Discord قوانين هذا السيرفر. افتحه بهذا الحساب في تطبيق Discord.'), { explained: true });
   const answers = [];
   const fields = form.form_fields.map((field) => {
     if (field.field_type === 'TERMS') return { ...field, response: true };
     if (!field.required) return field;
     if (field.field_type !== 'MULTIPLE_CHOICE') throw Object.assign(new Error('يسأل السيرفر أسئلة تحتاج إجابة مكتوبة منك.'), { explained: true });
+    if (!Array.isArray(field.choices) || !field.choices.length) throw Object.assign(new Error('في نموذج السيرفر سؤال مطلوب بلا خيارات. أكمله بهذا الحساب في تطبيق Discord.'), { explained: true });
     answers.push({ question: field.label, answer: field.choices[0] });
     return { ...field, response: 0 };
   });
@@ -6523,6 +6526,7 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
   let guildInfo = null;
   let step = 'invite';
   let captchaSolved = false;
+  const isStopped = () => options.isStopped?.() === true;
   const emitJoinProcess = (nextStep, status, message, extra = {}) => {
     step = nextStep;
     recordJoinProcess(currentIdentityName(identity) || account, { inviteCode: String(inviteCode || ''), guild: guildInfo, step, status, message: String(message || ''), wanted, needs: null, ...conditions, ...extra });
@@ -6589,6 +6593,11 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
     for (let attempt = 1; attempt <= TS_JOIN_MAX_ATTEMPTS; attempt += 1) {
       // Pauses and retries can outlive the connection this request started with.
       if (getClient(account) !== client) { lastError = Object.assign(identityChangedError(account), { explained: true }); break; }
+      // Stopping the run lets a request that was sent finish, but sends no further one.
+      if (attempt > 1 && isStopped()) {
+        emitJoinProcess(step, 'stopped', '');
+        return { ok: false, stopped: true, name: account, joined: false, verified: false, captchaSolved, attempts: attempt - 1, durationMs: Date.now() - startedAt, guild: guildInfo };
+      }
       let answer = null;
       try {
         emitJoinProcess('join', 'running', attempt === 1 ? `جاري الدخول إلى ${inviteGuildName}...` : `إعادة محاولة الدخول (${attempt}/${TS_JOIN_MAX_ATTEMPTS})...`, { attempt, captchaRequired, captchaSolved });
@@ -6610,6 +6619,7 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
       } catch (error) {
         lastError = error;
         const captcha = extractCaptchaPayload(error);
+        if (captcha) captchaSolved = false; // Discord asks again, so an earlier answer did not count.
         if (captcha && CAPTCHA_SERVICE_CONFIGURED && attempt < TS_JOIN_MAX_ATTEMPTS) {
           captchaRequired = true;
           emitJoinProcess('captcha_detected', 'running', 'تم اكتشاف كابتشا — جاري الحل التلقائي...', {
@@ -6645,14 +6655,14 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
           const waitMs = Math.max(1500, discordRetryAfterMs(error) || 4000);
           if (waitMs > MAX_JOIN_WAIT_MS) break;
           emitJoinProcess('join', 'running', `تأخير مؤقت (Rate Limit) — انتظار ${Math.ceil(waitMs / 1000)} ث...`, { attempt });
-          await new Promise((r) => setTimeout(r, waitMs));
+          await waitUntil(isStopped, waitMs);
           continue;
         }
         // An answer from Discord is final. Only a request that got none is sent again.
         const status = httpStatusOf(error);
         if ((status && status < 500) || !retryableError(error)) break;
         emitJoinProcess('join', 'running', 'إعادة المحاولة بعد خطأ مؤقت...', { attempt });
-        await new Promise((r) => setTimeout(r, retryDelayWithJitter(attempt - 1, 1000, 12_000)));
+        await waitUntil(isStopped, retryDelayWithJitter(attempt - 1, 1000, 12_000));
         continue;
       }
 
@@ -6711,7 +6721,8 @@ function startServerJoins(accountNames, { inviteCode, invite, context, postJoin 
       if (!joinOf(name)) { run.done += 1; continue; } // The account was removed meanwhile.
       run.current = name;
       changed();
-      const result = await joinServerForAccount(name, inviteCode, { invite, context, postJoin, runId: run.id });
+      const result = await joinServerForAccount(name, inviteCode, { invite, context, postJoin, runId: run.id, isStopped: () => run.stopping });
+      if (result.stopped) continue;
       if (result.verified) await runPostJoinSteps(name, result, postJoin, identity);
       requested = !result.alreadyJoined;
       run.done += 1;
