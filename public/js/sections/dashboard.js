@@ -127,7 +127,7 @@ async function unlockBackup() {
     drawBackup(contents);
     byId('backupLock').hidden = true;
     byId('backupContents').hidden = false;
-    byId('backupDownload').focus();
+    byId('backupContents').querySelector('.actions button:enabled').focus();
   } catch (error) {
     feedback(byId('backupFeedback'), errorText(error), 'error');
     field.select();
@@ -144,7 +144,7 @@ function drawBackup({ accounts, offline, tasks, playing, images, accountsUnreada
   withImages.disabled = !images.count;
   setText(byId('backupImagesText'), images.count ? t('backup.images', { count: count(images.count, 'image'), size: formatBytes(images.bytes) }) : t('backup.noImages'));
   const problems = [
-    accountsUnreadable && t('backup.unreadable'),
+    accountsUnreadable ? t('backup.unreadable') : !accounts && t('backup.empty'),
     images.lost > 0 && t('backup.lost', { count: count(images.lost, 'image') }),
     !key && t('backup.noKey'),
   ].filter(Boolean);

@@ -147,6 +147,7 @@ export const MESSAGES = {
   'backup.playing': ['إعدادات Playing', 'Playing setups'],
   'backup.images': ['صور الأفتار والبنر وموعد تبديلها ({count}، {size})', 'Avatars, banners and their schedule ({count}, {size})'],
   'backup.noImages': ['لا توجد صور مرفوعة', 'No images are uploaded'],
+  'backup.empty': ['لا توجد حسابات محفوظة بعد، فلا شيء لتنزيله.', 'No account is saved yet, so there is nothing to download.'],
   'backup.lost': ['صور في القائمة وملفاتها غير موجودة على الخادم، فلن تكون في النسخة: {count}.', 'In the list, but their files are gone from the server, so the backup is without them: {count}.'],
   'backup.unreadable': ['تعذر فتح ملف الحسابات المحفوظة على هذا الخادم، فالنسخة فيها الحسابات المتصلة الآن فقط. أصلح مفتاح التشفير أولًا.', 'The saved account file could not be opened on this server, so the backup only holds the accounts that are connected now. Correct the encryption key first.'],
   'backup.noKey': ['لم تُضبط كلمة مرور ولا مفتاح تشفير على هذا الخادم، فالملف مشفّر بمفتاح معروف في الكود. لا تعطه لأحد.', 'This server has no password and no encryption key, so the file is encrypted with a key that is known from the code. Never give it to anyone.'],
