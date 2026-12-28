@@ -13,6 +13,9 @@ const {
   logNormalDelay,
   normalizeAccountKey,
   cookiesFromResponse,
+  isReservedAccountName,
+  fetchDiscordWebCookies,
+  loadCatalogOverride,
 } = require('../humanBehaviorModule');
 
 function tempDir(t, name) {
@@ -124,6 +127,136 @@ test('the rhythm of an account survives a restart', (t) => {
 test('names are hashed into keys, and a key passes through unchanged', () => {
   assert.match(normalizeAccountKey('alice'), /^[a-f0-9]{16}$/);
   assert.equal(normalizeAccountKey('0123456789abcdef'), '0123456789abcdef');
+});
+
+test('a name of the key shape is reserved, so it can never share the device of an unnamed account', (t) => {
+  assert.equal(isReservedAccountName('0123456789abcdef'), true);
+  assert.equal(isReservedAccountName(' ABCDEF0123456789 '), true);
+  assert.equal(isReservedAccountName('alice'), false);
+  assert.equal(isReservedAccountName('0123456789abcde'), false);
+  // An unnamed account's device stays on its own key, and a named one on its own.
+  const suite = createHumanBehaviorSuite({ dataDir: tempDir(t, 'dev-sim-reserved-') });
+  const unnamedKey = '0123456789abcdef';
+  suite.profiles.makeClientOptions(unnamedKey, {}, {});
+  assert.ok(suite.profiles.profiles[unnamedKey]);
+  assert.equal(suite.profiles.profiles[normalizeAccountKey('alice')], undefined);
+});
+
+test('the web page sets the Discord cookies, and only the cookies it actually sends are kept', async () => {
+  const calls = [];
+  const fakeFetch = async (url, init) => {
+    calls.push({ url, init });
+    return { headers: { getSetCookie: () => ['__dcfduid=web-duid; Path=/', '__sdcfduid=web-sduid; Path=/'] } };
+  };
+  const profile = PROFILE_CATALOG.find((entry) => entry.id === 'win10-chrome-131');
+  const cookies = await fetchDiscordWebCookies(profile, { fetchImpl: fakeFetch });
+  assert.deepEqual(cookies, { __dcfduid: 'web-duid', __sdcfduid: 'web-sduid' });
+  assert.equal(calls[0].url, 'https://discord.com/login');
+  assert.equal(calls[0].init.method, 'GET');
+  assert.equal(calls[0].init.redirect, 'manual');
+  assert.equal(calls[0].init.headers['sec-fetch-mode'], 'navigate');
+  assert.equal(calls[0].init.headers['User-Agent'], profile.browserUserAgent);
+  assert.equal(calls[0].init.headers.Authorization, undefined);
+  assert.equal(calls[0].init.headers['x-super-properties'], undefined);
+
+  const silent = await fetchDiscordWebCookies(profile, { fetchImpl: async () => ({ headers: { getSetCookie: () => [] } }) });
+  assert.deepEqual(silent, {});
+  const failing = await fetchDiscordWebCookies(profile, { fetchImpl: async () => { throw new Error('offline'); } });
+  assert.deepEqual(failing, {});
+  // The desktop profile's page load is not simulated (not verified), so it asks for no cookies here.
+  const desktop = PROFILE_CATALOG.find((entry) => entry.id === 'win10-discord-130');
+  assert.deepEqual(await fetchDiscordWebCookies(desktop, { fetchImpl: fakeFetch }), {});
+  assert.equal(calls.length, 1);
+});
+
+test('cookies stored for an account are sent on its API calls', (t) => {
+  const suite = createHumanBehaviorSuite({ dataDir: tempDir(t, 'dev-sim-cookie-header-') });
+  suite.profiles.updateAccountCookies('quinn', { __dcfduid: 'DUID-Q', __sdcfduid: 'SDUID-Q' });
+  const opts = suite.profiles.makeClientOptions('quinn', {}, {});
+  assert.equal(opts.http.headers.Cookie, '__dcfduid=DUID-Q; __sdcfduid=SDUID-Q');
+});
+
+test('rhythm changes inside the save window reach the file on flush, and at most one write waits', (t) => {
+  const dir = tempDir(t, 'dev-sim-flush-');
+  const file = path.join(dir, 'discord-client-profiles.json');
+  const suite = createHumanBehaviorSuite({ dataDir: dir });
+  suite.profiles.makeClientOptions('hana', {}, {});
+  suite.simulator.stepDelayMs('hana', 'onStep', 800);
+  const key = normalizeAccountKey('hana');
+  const onDisk = () => JSON.parse(fs.readFileSync(file, 'utf8')).profiles[key].rhythm;
+  const written = onDisk();
+  assert.ok(written, 'the first change is written at once');
+
+  const state = suite.simulator._getAccountState('hana');
+  state.lastStepAt = Date.now() - 1000;
+  suite.simulator._persistRhythm('hana', state);
+  assert.equal(onDisk().lastStepAt, written.lastStepAt, 'inside the window the file is not rewritten yet');
+  assert.equal(suite.simulator._rhythmDirty, true);
+
+  assert.equal(suite.flushRhythm(), true);
+  assert.equal(onDisk().lastStepAt, state.lastStepAt);
+  assert.equal(suite.flushRhythm(), false, 'nothing is written twice');
+  suite.simulator.forgetAccount('hana');
+});
+
+test('an account without a device gets the time zone of its device, not the server clock', (t) => {
+  const suite = createHumanBehaviorSuite({ dataDir: tempDir(t, 'dev-sim-tz-') });
+  const zone = suite.simulator._timeZoneFor('nodevice-yet');
+  assert.ok(zone, 'a time zone is always known');
+  assert.equal(zone, suite.profiles.profiles[normalizeAccountKey('nodevice-yet')].timezone);
+});
+
+test('a device from an older catalog gets new version fields only; its identity stays', (t) => {
+  const dir = tempDir(t, 'dev-sim-refresh-');
+  const entry = (userAgent) => ({
+    id: 'test-chrome', os: 'Windows', osVersion: '10', browser: 'Chrome', browserVersion: '1.0.0.0',
+    browserUserAgent: userAgent, clientBuildNumber: 1000, locale: 'de-DE', timezone: 'Europe/Berlin',
+    releaseChannel: 'stable', platform: 'Desktop', device: '',
+  });
+  const old = createHumanBehaviorSuite({ dataDir: dir, catalog: [entry('UA-OLD')], catalogRevision: 1 });
+  const before = { ...old.profiles.getOrCreateProfile('ina') };
+  assert.equal(before.catalogRevision, 1);
+  assert.equal(old.profiles.devicesFromOlderCatalog().length, 0);
+
+  const updated = createHumanBehaviorSuite({ dataDir: dir, catalog: [entry('UA-NEW')], catalogRevision: 2 });
+  assert.equal(updated.profiles.devicesFromOlderCatalog().length, 1);
+  const after = updated.profiles.getOrCreateProfile('ina');
+  assert.equal(after.browserUserAgent, 'UA-NEW');
+  assert.equal(after.catalogRevision, 2);
+  assert.equal(after.timezone, before.timezone);
+  assert.equal(after.locale, before.locale);
+  assert.equal(after.os, before.os);
+  assert.equal(after.profileId, before.profileId);
+  assert.equal(updated.profiles.devicesFromOlderCatalog().length, 0);
+});
+
+test('the catalog reports whether its values were checked, and how old the check is', (t) => {
+  const unverified = createHumanBehaviorSuite({ dataDir: tempDir(t, 'dev-sim-status-a-') }).profiles.catalogStatus();
+  assert.equal(unverified.unverified, true);
+  assert.equal(unverified.ageDays, null);
+  const dated = createHumanBehaviorSuite({ dataDir: tempDir(t, 'dev-sim-status-b-'), catalogReviewedAt: '2026-01-01' });
+  const status = dated.profiles.catalogStatus(Date.parse('2026-01-11T12:00:00Z'));
+  assert.equal(status.unverified, false);
+  assert.equal(status.ageDays, 10);
+});
+
+test('a catalog file replaces the built-in catalog only when it has usable entries', (t) => {
+  const dir = tempDir(t, 'dev-sim-catalog-file-');
+  const file = path.join(dir, 'device-catalog.json');
+  const warnings = [];
+  assert.deepEqual(loadCatalogOverride(file, (m) => warnings.push(m)), {});
+
+  fs.writeFileSync(file, JSON.stringify({ revision: 7, reviewedAt: '2026-12-01', catalog: [{ id: 'a', os: 'Linux', browser: 'Firefox', browserUserAgent: 'UA' }, { broken: true }] }));
+  const loaded = loadCatalogOverride(file, (m) => warnings.push(m));
+  assert.equal(loaded.catalogRevision, 7);
+  assert.equal(loaded.catalogReviewedAt, '2026-12-01');
+  assert.deepEqual(loaded.catalog.map((item) => item.id), ['a']);
+
+  fs.writeFileSync(file, '{ not json');
+  assert.deepEqual(loadCatalogOverride(file, (m) => warnings.push(m)), {});
+  fs.writeFileSync(file, JSON.stringify({ catalog: [] }));
+  assert.deepEqual(loadCatalogOverride(file, (m) => warnings.push(m)), {});
+  assert.equal(warnings.length, 2);
 });
 
 test('Discord cookies are read from Set-Cookie headers', () => {
