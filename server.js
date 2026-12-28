@@ -5749,6 +5749,13 @@ async function connectOne(token, name) {
     }
   );
   const client = new Client(clientOptions);
+  // Discord flags an account with this Gateway event (for example, asking for a verified phone).
+  // Report it, so the owner knows the account needs attention instead of failing silently.
+  client.on('raw', (packet) => {
+    if (packet?.t !== 'USER_REQUIRED_ACTION_UPDATE') return;
+    const required = String(packet.d?.required_action || 'unknown');
+    console.warn(`[accounts] ${profileAccountName}: Discord requires an action on this account (${required})`);
+  });
   try {
     await humanSuite.loginQueue.enqueue(
       async () => {
