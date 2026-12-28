@@ -102,7 +102,7 @@ const MEDIA_RETRY_STATE_FILE = path.join(DATA_DIR, 'media-retry-state.json');
 const PORTABLE_BACKUP_FILE = path.join(DATA_DIR, 'voice-studio-portable-backup.json');
 const PORTABLE_BACKUP_MARKER = path.join(DATA_DIR, '.voice-studio-portable-backup-applied');
 fs.mkdirSync(DATA_DIR, { recursive: true });
-const { createHumanBehaviorSuite, cookiesFromResponse, fetchDiscordWebCookies, isReservedAccountName, loadCatalogOverride } = require('./humanBehaviorModule');
+const { createHumanBehaviorSuite, cookiesFromResponse, fetchDiscordWebCookies, isReservedAccountName, loadCatalogOverride, PROFILE_CATALOG } = require('./humanBehaviorModule');
 const humanSuite = createHumanBehaviorSuite({
   dataDir: DATA_DIR,
   filePath: path.join(DATA_DIR, 'discord-client-profiles.json'),
@@ -6190,6 +6190,7 @@ const pendingServerJoins = new Set();
 // page to finish a step in the Discord app, and phones pause a page in the background.
 const joinProcesses = new Map(); // lower-case account name -> its latest process
 let joinRun = null; // the accounts that join one after another: { id, active, stopping, refused, guild, total, done, current }
+let joinRunStop = null; // aborts the waits of the account that is joining now
 const inviteResolutionCache = new Map();
 const INVITE_CACHE_TTL_MS = Math.max(5000, Number(process.env.TS_INVITE_CACHE_TTL_MS || 45_000));
 const TS_JOIN_CONCURRENCY = Math.max(1, Math.min(10, Number(process.env.TS_JOIN_CONCURRENCY || 3)));
@@ -6223,7 +6224,7 @@ async function solveDiscordCaptcha(challenge, accountName, client) {
   }
   const pageUrl = 'https://discord.com/channels/@me';
   const userAgent = client?.options?.http?.headers?.['User-Agent']
-    || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+    || PROFILE_CATALOG.find((entry) => entry.selectable !== false && entry.browserUserAgent)?.browserUserAgent;
   const deadline = Date.now() + CAPTCHA_TIMEOUT_MS;
 
   if (CAPTCHA_PROVIDER === 'capsolver' && CAPTCHA_API_KEY) {
@@ -6359,18 +6360,22 @@ function renameJoinProcess(oldName, newName) {
 // The library's own acceptInvite() throws after every successful join: it asks for an
 // invite flag by a name its current version (3.7.2) no longer has. This is the request
 // it sends, and Discord's answer also says whether the server has rules to accept.
-async function acceptDiscordInvite(client, inviteCode) {
+/** Posts the invite. A 429 keeps the time Discord named, whichever request sent it. `extra` adds to the request (e.g. headers). */
+async function postDiscordInvite(client, inviteCode, extra = {}) {
   let retryAfterMs = 0;
   const onResponse = (request, response) => {
     if (response.status === 429 && request.method === 'post' && request.path === `/invites/${inviteCode}`) retryAfterMs = retryAfterValueMs(response.headers.get('retry-after'));
   };
   client.on('apiResponse', onResponse);
   try {
-    return await client.api.invites(inviteCode).post({ DiscordContext: { location: 'Markdown Link' }, data: { session_id: client.sessionId } });
+    return await client.api.invites(inviteCode).post({ DiscordContext: { location: 'Markdown Link' }, data: { session_id: client.sessionId }, ...extra });
   } catch (error) {
     if (retryAfterMs) error.retryAfterMs = retryAfterMs;
     throw error;
   } finally { client.off('apiResponse', onResponse); }
+}
+function acceptDiscordInvite(client, inviteCode) {
+  return postDiscordInvite(client, inviteCode);
 }
 
 /** The HTTP status of a failed request. Without a JSON answer the library has it in `code`. */
@@ -6396,6 +6401,16 @@ function joinFailure(error) {
   return { needs: null, text: discordErrorDetails(error, 'Discord invite join failed') };
 }
 
+/** Waits for `ms`, unless the run is stopped meanwhile. Resolves true if the time passed. */
+function pauseUnlessStopped(ms, signal) {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const finish = (passed) => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); resolve(passed); };
+    const onAbort = () => finish(false);
+    const timer = setTimeout(() => finish(true), ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 async function waitUntil(check, timeoutMs) {
   for (const deadline = Date.now() + timeoutMs; ;) {
     const value = check();
@@ -6441,7 +6456,8 @@ async function answerServerQuestions(client, guildId) {
     chosen.add(options[0].id);
     answers.push({ question: title, answer: options[0].title });
   }
-  const seen = (items) => Object.fromEntries(items.map(({ id }) => [id, Date.now()]));
+  const now = Date.now();
+  const seen = (items) => Object.fromEntries(items.map(({ id }) => [id, now]));
   await client.api.guilds(guildId)['onboarding-responses'].post({ data: {
     onboarding_responses: [...chosen], onboarding_prompts_seen: seen(questions), onboarding_responses_seen: seen(questions.flatMap(({ options }) => options)),
   } });
@@ -6452,11 +6468,14 @@ async function answerServerQuestions(client, guildId) {
 async function acceptServerRules(client, guildId, inviteCode) {
   const form = await client.api.guilds(guildId)['member-verification'].get({ query: { with_guild: false, invite_code: inviteCode } });
   const answers = [];
+  if (!Array.isArray(form?.form_fields)) throw Object.assign(new Error('لم يرسل Discord نموذج قوانين السيرفر بصيغة صحيحة.'), { explained: true });
   const fields = form.form_fields.map((field) => {
     if (field.field_type === 'TERMS') return { ...field, response: true };
     if (!field.required) return field;
     if (field.field_type !== 'MULTIPLE_CHOICE') throw Object.assign(new Error('يسأل السيرفر أسئلة تحتاج إجابة مكتوبة منك.'), { explained: true });
-    answers.push({ question: field.label, answer: field.choices[0] });
+    const choice = Array.isArray(field.choices) && field.choices.length ? field.choices[0] : undefined;
+    if (choice === undefined) throw Object.assign(new Error('يسأل السيرفر سؤالًا بلا خيارات، ولا يمكن الإجابة عنه تلقائيًا.'), { explained: true });
+    answers.push({ question: field.label, answer: choice });
     return { ...field, response: 0 };
   });
   const request = await client.api.guilds(guildId).requests['@me'].put({ data: { version: form.version, form_fields: fields } });
@@ -6589,6 +6608,7 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
     for (let attempt = 1; attempt <= TS_JOIN_MAX_ATTEMPTS; attempt += 1) {
       // Pauses and retries can outlive the connection this request started with.
       if (getClient(account) !== client) { lastError = Object.assign(identityChangedError(account), { explained: true }); break; }
+      if (options.signal?.aborted) { lastError = Object.assign(new Error('أوقف المستخدم الدخول قبل اكتماله.'), { explained: true }); break; }
       let answer = null;
       try {
         emitJoinProcess('join', 'running', attempt === 1 ? `جاري الدخول إلى ${inviteGuildName}...` : `إعادة محاولة الدخول (${attempt}/${TS_JOIN_MAX_ATTEMPTS})...`, { attempt, captchaRequired, captchaSolved });
@@ -6599,11 +6619,7 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
           if (captchaKey) headers['X-Captcha-Key'] = captchaKey;
           if (captchaRqtoken) headers['X-Captcha-Rqtoken'] = captchaRqtoken;
           if (captchaSessionId) headers['X-Captcha-Session-Id'] = captchaSessionId;
-          answer = await client.api.invites(inviteCode).post({
-            DiscordContext: { location: 'Markdown Link' },
-            data: { session_id: client.sessionId || undefined },
-            headers,
-          });
+          answer = await postDiscordInvite(client, inviteCode, { headers });
         } else {
           answer = await acceptDiscordInvite(client, inviteCode);
         }
@@ -6612,6 +6628,7 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
         const captcha = extractCaptchaPayload(error);
         if (captcha && CAPTCHA_SERVICE_CONFIGURED && attempt < TS_JOIN_MAX_ATTEMPTS) {
           captchaRequired = true;
+          captchaSolved = false; // This captcha is not solved yet; a failure now must say so.
           emitJoinProcess('captcha_detected', 'running', 'تم اكتشاف كابتشا — جاري الحل التلقائي...', {
             attempt,
             captchaRequired: true,
@@ -6645,14 +6662,14 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
           const waitMs = Math.max(1500, discordRetryAfterMs(error) || 4000);
           if (waitMs > MAX_JOIN_WAIT_MS) break;
           emitJoinProcess('join', 'running', `تأخير مؤقت (Rate Limit) — انتظار ${Math.ceil(waitMs / 1000)} ث...`, { attempt });
-          await new Promise((r) => setTimeout(r, waitMs));
+          if (!await pauseUnlessStopped(waitMs, options.signal)) { lastError = Object.assign(new Error('أوقف المستخدم الدخول قبل اكتماله.'), { explained: true }); break; }
           continue;
         }
         // An answer from Discord is final. Only a request that got none is sent again.
         const status = httpStatusOf(error);
         if ((status && status < 500) || !retryableError(error)) break;
         emitJoinProcess('join', 'running', 'إعادة المحاولة بعد خطأ مؤقت...', { attempt });
-        await new Promise((r) => setTimeout(r, retryDelayWithJitter(attempt - 1, 1000, 12_000)));
+        if (!await pauseUnlessStopped(retryDelayWithJitter(attempt - 1, 1000, 12_000), options.signal)) { lastError = Object.assign(new Error('أوقف المستخدم الدخول قبل اكتماله.'), { explained: true }); break; }
         continue;
       }
 
@@ -6691,6 +6708,8 @@ function startServerJoins(accountNames, { inviteCode, invite, context, postJoin 
   const run = { id: crypto.randomUUID(), active: true, stopping: false, refused: false, guild, total: accountNames.length, done: 0, current: null };
   const changed = () => emitLive('join.run', { run: { ...run } });
   joinRun = run;
+  const stop = new AbortController();
+  joinRunStop = stop;
   // The accounts of this run come first in the list, in their order.
   const earlier = [...joinProcesses.values()].filter((join) => !accountNames.some((name) => joinOf(name) === join));
   joinProcesses.clear();
@@ -6711,7 +6730,7 @@ function startServerJoins(accountNames, { inviteCode, invite, context, postJoin 
       if (!joinOf(name)) { run.done += 1; continue; } // The account was removed meanwhile.
       run.current = name;
       changed();
-      const result = await joinServerForAccount(name, inviteCode, { invite, context, postJoin, runId: run.id });
+      const result = await joinServerForAccount(name, inviteCode, { invite, context, postJoin, runId: run.id, signal: stop.signal });
       if (result.verified) await runPostJoinSteps(name, result, postJoin, identity);
       requested = !result.alreadyJoined;
       run.done += 1;
@@ -6722,13 +6741,14 @@ function startServerJoins(accountNames, { inviteCode, invite, context, postJoin 
   };
   work().catch((error) => console.error('[join] run failed:', redact(error?.message || error))).finally(() => {
     Object.assign(run, { active: false, current: null });
+    if (joinRunStop === stop) joinRunStop = null;
     changed();
   });
   return run;
 }
 app.get('/api/ts/joins', (_req, res) => ok(res, { run: joinRun, processes: [...joinProcesses.values()] }));
 app.post('/api/ts/joins/stop', (_req, res) => {
-  if (joinRun?.active) { joinRun.stopping = true; emitLive('join.run', { run: { ...joinRun } }); }
+  if (joinRun?.active) { joinRun.stopping = true; joinRunStop?.abort(); emitLive('join.run', { run: { ...joinRun } }); }
   return ok(res, { run: joinRun });
 });
 app.post('/api/ts/joins/clear', (_req, res) => {

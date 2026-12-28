@@ -249,6 +249,20 @@ describe('several accounts', () => {
     assert.deepEqual([end.run.refused, statuses(end)], [true, ['w1:failed', 'w2:failed', 'w3:failed', 'w4:stopped', 'w5:stopped']]);
   });
 
+  test('a stop cuts the wait of an account that Discord limited', async () => {
+    serverFor('slow');
+    await link('lone');
+    refuse('slow', () => FakeDiscord.json(429, { message: 'You are being rate limited.', retry_after: 15, global: false }, { 'retry-after': '15' }));
+    await start(['lone'], 'slow');
+    await until(async () => invitesUsed('lone') === 1, 'the first try', 10_000);
+    const began = Date.now();
+    await post('/api/ts/joins/stop');
+    const end = await finished();
+    assert.ok(Date.now() - began < 5000, 'the account did not wait out the limit');
+    assert.equal(invitesUsed('lone'), 1, 'no try after the stop');
+    assert.deepEqual(statuses(end), ['lone:failed']);
+  });
+
   test('a membership check sends no join request and keeps the reason of a refusal', async () => {
     const guild = serverFor('check');
     await link('member', 'stranger', 'refused');
