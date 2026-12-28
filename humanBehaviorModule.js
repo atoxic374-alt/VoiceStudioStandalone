@@ -905,6 +905,19 @@ class HumanBehaviorSimulator {
     this.profileStore._save();
   }
 
+  /** Writes the rhythm of every account now, without waiting for the 30-second throttle. Used on shutdown. */
+  flushRhythms() {
+    let changed = false;
+    for (const [key, state] of this.accountStates) {
+      const record = this.profileStore.profiles?.[key];
+      if (!record) continue;
+      record.rhythm = { sessionStartedAt: state.sessionStartedAt, lastStepAt: state.lastStepAt };
+      state.savedAt = Date.now();
+      changed = true;
+    }
+    if (changed) this.profileStore._save();
+  }
+
   /** The time zone of the account's simulated device, or null if it has no device yet. */
   _timeZoneFor(accountKey) {
     return this.profileStore.profiles?.[accountStoreKey(accountKey)]?.timezone || null;
@@ -997,6 +1010,10 @@ function createHumanBehaviorSuite(options = {}) {
     loginQueue,
     simulator,
     behavior: simulator,
+    /** Writes the pending rhythm of every account at once (called before the process exits). */
+    flush() {
+      simulator.flushRhythms();
+    },
     /** Everything kept about an account follows it to its new name... */
     renameAccount(oldName, newName) {
       simulator.renameAccount(oldName, newName);
