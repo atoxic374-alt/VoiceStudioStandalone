@@ -262,6 +262,19 @@ describe('several accounts', () => {
     assert.equal(invitesUsed('member') + invitesUsed('stranger'), 0);
   });
 
+  test('a stop ends a wait for the time Discord asks, at once', async () => {
+    serverFor('slow');
+    await link('slow1', 'slow2');
+    refuse('slow', () => FakeDiscord.json(429, { message: 'You are being rate limited.', retry_after: 15, global: false }, { 'retry-after': '15' }));
+    await start(['slow1', 'slow2'], 'slow');
+    await until(async () => /انتظار/.test((await record('slow1'))?.message || ''), 'the wait for Discord', 15_000);
+    const stoppedAt = Date.now();
+    await post('/api/ts/joins/stop');
+    const end = await finished();
+    assert.ok(Date.now() - stoppedAt < 5_000, 'the wait ended when the stop came');
+    assert.deepEqual(statuses(end), ['slow1:stopped', 'slow2:stopped']);
+  });
+
   test('clearing the list keeps nothing', async () => {
     const { run, processes } = await post('/api/ts/joins/clear');
     assert.deepEqual([run, processes], [null, []]);

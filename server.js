@@ -2777,7 +2777,8 @@ function isInvalidCredentialClose(event) {
 function isCaptchaChallengeError(error) {
   const code = String(error?.code || '').toUpperCase();
   const text = String(error?.error || error?.message || error || '').toLowerCase();
-  return code.includes('CAPTCHA_SOLVER_NOT_IMPLEMENTED') || /captcha|human verification required/.test(text);
+  // `captcha` is set by the library on an error that carries Discord's challenge.
+  return code.includes('CAPTCHA_SOLVER_NOT_IMPLEMENTED') || Boolean(error?.captcha) || /captcha|human verification required/.test(text);
 }
 function normalizeDiscordTokenInput(value) {
   let token = String(value ?? '').trim();
@@ -5743,6 +5744,9 @@ async function connectOne(token, name) {
       // this never deletes Discord messages or persisted accounts/sessions.
       makeCache: Options.cacheWithLimits({ ...Options.defaultMakeCacheSettings, MessageManager: 50 }),
       sweepers: { ...Options.defaultSweeperSettings, messages: { interval: 300, lifetime: 1800 } },
+      // The library's own CAPTCHA hook only throws "not implemented" and hides Discord's
+      // challenge (sitekey, rqdata). Zero retries hands the challenge to solveDiscordCaptcha.
+      captchaRetryLimit: 0,
       // Discord can limit joining for hours. The library would wait in silence and
       // join much later; this way the person is told how long the limit lasts.
       rejectOnRateLimit: ({ method, route }) => method === 'post' && route.startsWith('/invites/'),
@@ -6203,7 +6207,8 @@ const CAPTCHA_TIMEOUT_MS = Math.max(15_000, Number(process.env.CAPTCHA_TIMEOUT_M
 const CAPTCHA_SERVICE_CONFIGURED = Boolean((['capsolver', '2captcha'].includes(CAPTCHA_PROVIDER) && CAPTCHA_API_KEY) || CAPTCHA_WEBHOOK_URL);
 
 function extractCaptchaPayload(error) {
-  const raw = error?.rawError || error?.data || error?.response?.data || error;
+  // The library keeps Discord's captcha answer (sitekey, rqdata…) in `captcha`, not on the error.
+  const raw = error?.captcha || error?.rawError || error?.data || error?.response?.data || error;
   if (!raw || typeof raw !== 'object') return null;
   const sitekey = raw.captcha_sitekey || raw.sitekey || null;
   const rqdata = raw.captcha_rqdata || raw.rqdata || null;
@@ -6222,8 +6227,10 @@ async function solveDiscordCaptcha(challenge, accountName, client) {
     throw new Error('CAPTCHA challenge detected but missing captcha_sitekey');
   }
   const pageUrl = 'https://discord.com/channels/@me';
+  // The browser this account really sends (the catalog is kept current); never an old fixed one.
   const userAgent = client?.options?.http?.headers?.['User-Agent']
-    || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+    || humanSuite?.profiles?.getOrCreateProfile?.(accountName)?.browserUserAgent
+    || undefined;
   const deadline = Date.now() + CAPTCHA_TIMEOUT_MS;
 
   if (CAPTCHA_PROVIDER === 'capsolver' && CAPTCHA_API_KEY) {
@@ -6359,18 +6366,32 @@ function renameJoinProcess(oldName, newName) {
 // The library's own acceptInvite() throws after every successful join: it asks for an
 // invite flag by a name its current version (3.7.2) no longer has. This is the request
 // it sends, and Discord's answer also says whether the server has rules to accept.
-async function acceptDiscordInvite(client, inviteCode) {
+// `headers` carries a solved CAPTCHA, so the request after one is read the same way.
+async function acceptDiscordInvite(client, inviteCode, headers) {
   let retryAfterMs = 0;
   const onResponse = (request, response) => {
     if (response.status === 429 && request.method === 'post' && request.path === `/invites/${inviteCode}`) retryAfterMs = retryAfterValueMs(response.headers.get('retry-after'));
   };
   client.on('apiResponse', onResponse);
   try {
-    return await client.api.invites(inviteCode).post({ DiscordContext: { location: 'Markdown Link' }, data: { session_id: client.sessionId } });
+    return await client.api.invites(inviteCode).post({
+      DiscordContext: { location: 'Markdown Link' },
+      data: { session_id: client.sessionId || undefined },
+      ...(headers ? { headers } : {}),
+    });
   } catch (error) {
     if (retryAfterMs) error.retryAfterMs = retryAfterMs;
     throw error;
   } finally { client.off('apiResponse', onResponse); }
+}
+
+/** Waits for the time Discord asks; a stop from the operator ends the wait. False if stopped. */
+async function sleepUnlessStopped(ms, shouldStop = () => false) {
+  for (const deadline = Date.now() + ms; Date.now() < deadline;) {
+    if (shouldStop()) return false;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(250, deadline - Date.now())));
+  }
+  return !shouldStop();
 }
 
 /** The HTTP status of a failed request. Without a JSON answer the library has it in `code`. */
@@ -6436,7 +6457,7 @@ async function answerServerQuestions(client, guildId) {
   if (!questions.length) return [];
   const chosen = new Set(responses); // Someone who was a member before keeps these.
   const answers = [];
-  for (const { title, required, options } of questions) {
+  for (const { title, required, options = [] } of questions) {
     if (!required || !options.length || options.some(({ id }) => chosen.has(id))) continue;
     chosen.add(options[0].id);
     answers.push({ question: title, answer: options[0].title });
@@ -6451,11 +6472,13 @@ async function answerServerQuestions(client, guildId) {
 // Sends the form with the rules. Discord answers APPROVED, or SUBMITTED if the staff decides.
 async function acceptServerRules(client, guildId, inviteCode) {
   const form = await client.api.guilds(guildId)['member-verification'].get({ query: { with_guild: false, invite_code: inviteCode } });
+  if (!Array.isArray(form?.form_fields)) throw Object.assign(new Error('لم يرسل Discord قوانين السيرفر بالشكل المتوقع.'), { explained: true });
   const answers = [];
   const fields = form.form_fields.map((field) => {
     if (field.field_type === 'TERMS') return { ...field, response: true };
     if (!field.required) return field;
     if (field.field_type !== 'MULTIPLE_CHOICE') throw Object.assign(new Error('يسأل السيرفر أسئلة تحتاج إجابة مكتوبة منك.'), { explained: true });
+    if (!Array.isArray(field.choices) || !field.choices.length) throw Object.assign(new Error('يسأل السيرفر سؤالًا بلا خيارات؛ أكمله بهذا الحساب في تطبيق Discord.'), { explained: true });
     answers.push({ question: field.label, answer: field.choices[0] });
     return { ...field, response: 0 };
   });
@@ -6523,6 +6546,8 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
   let guildInfo = null;
   let step = 'invite';
   let captchaSolved = false;
+  let stoppedWhileWaiting = false;
+  const shouldStop = options.shouldStop || (() => false); // the operator's stop of the run
   const emitJoinProcess = (nextStep, status, message, extra = {}) => {
     step = nextStep;
     recordJoinProcess(currentIdentityName(identity) || account, { inviteCode: String(inviteCode || ''), guild: guildInfo, step, status, message: String(message || ''), wanted, needs: null, ...conditions, ...extra });
@@ -6599,17 +6624,14 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
           if (captchaKey) headers['X-Captcha-Key'] = captchaKey;
           if (captchaRqtoken) headers['X-Captcha-Rqtoken'] = captchaRqtoken;
           if (captchaSessionId) headers['X-Captcha-Session-Id'] = captchaSessionId;
-          answer = await client.api.invites(inviteCode).post({
-            DiscordContext: { location: 'Markdown Link' },
-            data: { session_id: client.sessionId || undefined },
-            headers,
-          });
+          answer = await acceptDiscordInvite(client, inviteCode, headers);
         } else {
           answer = await acceptDiscordInvite(client, inviteCode);
         }
       } catch (error) {
         lastError = error;
         const captcha = extractCaptchaPayload(error);
+        if (captcha) captchaSolved = false; // A new challenge counts as solved only once it is.
         if (captcha && CAPTCHA_SERVICE_CONFIGURED && attempt < TS_JOIN_MAX_ATTEMPTS) {
           captchaRequired = true;
           emitJoinProcess('captcha_detected', 'running', 'تم اكتشاف كابتشا — جاري الحل التلقائي...', {
@@ -6645,14 +6667,14 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
           const waitMs = Math.max(1500, discordRetryAfterMs(error) || 4000);
           if (waitMs > MAX_JOIN_WAIT_MS) break;
           emitJoinProcess('join', 'running', `تأخير مؤقت (Rate Limit) — انتظار ${Math.ceil(waitMs / 1000)} ث...`, { attempt });
-          await new Promise((r) => setTimeout(r, waitMs));
+          if (!await sleepUnlessStopped(waitMs, shouldStop)) { stoppedWhileWaiting = true; break; }
           continue;
         }
         // An answer from Discord is final. Only a request that got none is sent again.
         const status = httpStatusOf(error);
         if ((status && status < 500) || !retryableError(error)) break;
         emitJoinProcess('join', 'running', 'إعادة المحاولة بعد خطأ مؤقت...', { attempt });
-        await new Promise((r) => setTimeout(r, retryDelayWithJitter(attempt - 1, 1000, 12_000)));
+        if (!await sleepUnlessStopped(retryDelayWithJitter(attempt - 1, 1000, 12_000), shouldStop)) { stoppedWhileWaiting = true; break; }
         continue;
       }
 
@@ -6671,6 +6693,12 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
           : 'قبل Discord الدعوة ولم يصل تأكيد العضوية بعد. تتحدث الحالة هنا تلقائيًا عند وصوله.';
       emitJoinProcess('member', 'pending', text, { verified: false, needs });
       return { ok: true, name: account, joined: false, verified: false, alreadyJoined: false, captchaSolved, attempts: attempt, durationMs: Date.now() - startedAt, inviteCode, guild: guildInfo, needs, message: text, ...conditions };
+    }
+    if (stoppedWhileWaiting) {
+      // Nothing was sent again: the stop came while the wait for Discord ran.
+      const text = 'أوقفت العملية أثناء الانتظار قبل إعادة المحاولة.';
+      emitJoinProcess(step, 'stopped', text, { verified: false });
+      return { ok: false, name: account, joined: false, verified: false, stopped: true, captchaSolved, guild: guildInfo, durationMs: Date.now() - startedAt, error: text };
     }
     return failed(lastError);
   } catch (error) {
@@ -6711,7 +6739,7 @@ function startServerJoins(accountNames, { inviteCode, invite, context, postJoin 
       if (!joinOf(name)) { run.done += 1; continue; } // The account was removed meanwhile.
       run.current = name;
       changed();
-      const result = await joinServerForAccount(name, inviteCode, { invite, context, postJoin, runId: run.id });
+      const result = await joinServerForAccount(name, inviteCode, { invite, context, postJoin, runId: run.id, shouldStop: () => run.stopping });
       if (result.verified) await runPostJoinSteps(name, result, postJoin, identity);
       requested = !result.alreadyJoined;
       run.done += 1;
