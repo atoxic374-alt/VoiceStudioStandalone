@@ -2,7 +2,7 @@
 // task can be paused, changed, and lose or gain accounts.
 import { logActivity } from '../activity-log.js';
 import { chooseAccounts } from '../choose.js';
-import { api, findClient, guildList, isOnline, modeOf, post, refresh, roomName, store, titleOf, VOICE_MODES } from '../core.js';
+import { accountStatus, api, findClient, guildList, isOnline, modeOf, post, refresh, roomName, store, titleOf, VOICE_MODES } from '../core.js';
 import { count, formatDateTime, formatInterval, isolate, list, serverText, t } from '../i18n.js';
 import { loadTasks } from '../live.js';
 import { accountItems, createPicker } from '../picker.js';
@@ -263,7 +263,7 @@ function accountProblem(client) {
 }
 function accountNote(client) {
   if (tasksOf(client.name).some((task) => task.type === type)) return t('task.willReplace');
-  return client.voice ? isolate(client.voice.channelName) : t('status.ready');
+  return client.voice ? isolate(client.voice.channelName) : t(`status.${accountStatus(client)}`);
 }
 function formProblem(chosen) {
   if (!guildId) return t('voice.serverFirst');

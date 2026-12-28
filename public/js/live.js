@@ -131,7 +131,8 @@ const handlers = {
   'operation.account.updated': (event) => emit('state-progress', event),
   // A manual action also marks the tasks of the account until their next step.
   'operation.completed': (event) => { if (event.operationId) emit('state-completed', event); snapshotSoon(); tasksSoon(); },
-  'command.finished': (event) => { commandsSoon(); emit('command', event.record); },
+  'command.started': commandsSoon,
+  'command.finished': (event) => { commandsSoon(); snapshotSoon(); emit('command', event.record); },
   'timed-room.updated': commandsSoon,
   'media.outcome': () => { if (store.mediaLog) mediaLogSoon(); },
   'watchdog.repair': noteRepair,

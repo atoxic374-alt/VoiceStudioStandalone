@@ -132,21 +132,22 @@ test('restored legacy accountStatus paused flag keeps the account off', () => {
   assert.equal(rotationAccountPaused({ accountStatus: { legacy: { paused: false } } }, 'legacy'), false);
 });
 
-test('off cancels any in-flight voice operation for the account, not only rotation operations', () => {
+test('a pause ends what the task is doing with the account, not what was chosen by hand', () => {
   const account = 'pause-any-operation-account';
-  const operation = beginAccountOperation(account, 'pause-guild', 'state');
   const task = {
     id: 'pause-any-operation-task', type: 'rotation', active: true,
     guildId: 'pause-guild', accounts: [account], pausedAccounts: [], accountPauseState: {},
     accountNextAt: { [account]: Date.now() + 60_000 }, intervalMs: 60_000,
     accountTargets: {}, accountStatus: {}, runTick() {}, scheduleNext() {},
   };
-  try {
-    assert.equal(setRotationAccountPaused(task, account, true).ok, true);
-    assert.equal(operationIsCurrent(operation), false);
-    assert.equal(rotationAccountPaused(task, account), true);
-  } finally {
-    endAccountOperation(operation);
+  for (const [kind, goesOn] of [['rotation', false], ['state', true], ['time', true]]) {
+    const operation = beginAccountOperation(account, 'pause-guild', kind);
+    try {
+      assert.equal(setRotationAccountPaused(task, account, true).ok, true);
+      assert.equal(operationIsCurrent(operation), goesOn, kind);
+      assert.equal(rotationAccountPaused(task, account), true);
+      setRotationAccountPaused(task, account, false);
+    } finally { endAccountOperation(operation); }
   }
 });
 
@@ -448,11 +449,13 @@ test('recognizes a healthy dedicated Streamer transport before scheduling anothe
   const active = {
     mediaKind: 'go-live', guildId: 'guild-1', channelId: 'channel-1',
     streamer: { voiceConnection: { webRtcConn: { ready: true }, streamConnection: { webRtcConn: { ready: true } } } },
-    sourceProcess: { exitCode: null, killed: false },
+    picture: { stopped: false },
   };
   const client = { voice: { connection: null } };
   assert.equal(mediaTransportReadyForTarget(name, 'guild-1', 'channel-1', 'go-live', active, client), true);
   assert.equal(mediaTransportReadyForTarget(name, 'guild-1', 'channel-2', 'go-live', active, client), false);
+  active.picture.stopped = true;
+  assert.equal(mediaTransportReadyForTarget(name, 'guild-1', 'channel-1', 'go-live', active, client), false);
 });
 
 test('state-cycle ownership is discoverable for watchdog media monitoring', () => {
@@ -727,6 +730,22 @@ test('serializes media handshakes globally across accounts and applies global pa
   } finally {
     releaseFirst();
   }
+});
+
+test('a media start that hangs lets the next ones go ahead after a few seconds', async () => {
+  const { enqueueGlobalMediaStart, mediaQueueSnapshot } = require('../server');
+  let release;
+  const from = Date.now();
+  const hanging = enqueueGlobalMediaStart({ sequence: 900005, name: 'global-media-hanging-test', guildId: 'guild-test', mediaKind: 'camera', generation: 0 }, () => new Promise((resolve) => { release = resolve; }));
+  const others = ['a', 'b'].map((name, index) => enqueueGlobalMediaStart({ sequence: 900006 + index, name: `global-media-waiting-${name}-test`, guildId: 'guild-test', mediaKind: 'camera', generation: 0 }, async () => ({ ok: true, at: Date.now() - from })));
+  const [first, second] = await Promise.all(others);
+  assert.ok(first.at >= 5000 && first.at < 8000, `after ${first.at} ms`);
+  assert.ok(second.at - first.at < 3000, 'only the one that hangs is waited for');
+  assert.deepEqual([mediaQueueSnapshot().global.active, mediaQueueSnapshot().global.slow], [0, 1]);
+  release({ ok: true });
+  await hanging;
+  await new Promise(setImmediate);
+  assert.equal(mediaQueueSnapshot().global.slow, 0);
 });
 
 test('cancels a stale media start while it is waiting in the global queue', async () => {
@@ -1698,7 +1717,8 @@ test('Discord on is idempotent for an already-running rotation and state cycle',
   const previousPrefix = process.env.DISCORD_COMMAND_PREFIX;
   const savedClients = [...clients.entries()];
   const account = 'rotation-already-on';
-  const client = { user: { id: 'rotation-already-on-user' } };
+  const guild = { id: 'guild-x', channels: { cache: new Map([['room-1', { id: 'room-1', type: 2 }]]) }, voiceStates: { cache: new Map([['rotation-already-on-user', { channelId: 'room-1' }]]) } };
+  const client = { user: { id: 'rotation-already-on-user' }, guilds: { cache: new Map([['guild-x', guild]]) } };
   const rotationId = 'rotation-already-on-task';
   const cycleId = 'cycle-already-on-task';
   const rotation = { id: rotationId, active: true, running: false, guildId: 'guild-x', channels: [], accounts: [account], pausedAccounts: [] };
@@ -2323,7 +2343,8 @@ test('Discord on is a successful no-op when several rotation and state tasks are
   const savedClients = [...clients.entries()];
   const suffix = `${Date.now()}-${Math.random()}`;
   const account = `on-multiple-active-${suffix}`;
-  const client = { user: { id: `on-multiple-user-${suffix}` } };
+  const guild = { id: 'guild-0', channels: { cache: new Map([['room-1', { id: 'room-1', type: 2 }]]) }, voiceStates: { cache: new Map([[`on-multiple-user-${suffix}`, { channelId: 'room-1' }]]) } };
+  const client = { user: { id: `on-multiple-user-${suffix}` }, guilds: { cache: new Map([['guild-0', guild]]) } };
   const taskIds = [`rotation-a-${suffix}`, `rotation-b-${suffix}`];
   const cycleIds = [`cycle-a-${suffix}`, `cycle-b-${suffix}`];
   const rotationsForAccount = taskIds.map((id, index) => ({ id, active: true, guildId: `guild-${index}`, channels: [], accounts: [account], pausedAccounts: [] }));
@@ -2512,14 +2533,14 @@ test('timed room lock rejects conflicting voice changes and remains held through
       guildId, channelId, accounts: [account], startedAt: Date.now(), endsAt: Date.now() + 60_000,
       tasks: [{ taskId: task.id, account, kind: 'rotation', wasPaused: false }],
     }), true);
-    assert.match(timedRoomConflict([account], guildId), /مقيدة بأمر time/);
+    assert.match(timedRoomConflict([account], guildId), /الأمر time يثبّت/);
     assert.equal(timedRoomConflict([account], guildId, channelId, true), null);
     assert.equal(timedRoomConflict(['unrelated'], guildId), null);
     assert.equal((await startTimedRoomOverride({}, {}, { ok: true, durationMs: 60_000, channelId })).ok, false);
 
     const finishing = finishTimedRoomOverride('test');
     await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.match(timedRoomConflict([account], guildId, channelId, true), /مقيدة بأمر time/);
+    assert.match(timedRoomConflict([account], guildId, channelId, true), /الأمر time يثبّت/);
     task.running = false;
     await finishing;
     assert.equal(timedRoomConflict([account], guildId), null);
@@ -3073,6 +3094,24 @@ test('server client device binding validates records, enforces bound device, and
       out.wrongCookieStatus = (await login('client-pass-1', 'voice_studio_client_device=wrong')).status;
       out.sameDeviceStatus = (await login('client-pass-1', deviceCookie)).status;
 
+      const openBackup = (cookie, password) => fetch(base + '/api/storage/portable-backup/open', {
+        method: 'POST', headers: { 'content-type': 'application/json', 'x-voice-studio': '1', cookie }, body: JSON.stringify({ password }),
+      });
+      const ownerCookie = cookieHeader(await login('owner-pass-test'))[0].split(';')[0];
+      const opened = await openBackup(ownerCookie, 'backup-pass-test');
+      const [backupCookie] = cookieHeader(opened);
+      const download = async (cookie) => (await fetch(base + '/api/storage/portable-backup', { headers: { cookie } })).status;
+      out.backup = {
+        client: (await openBackup(authCookie + '; ' + deviceCookie, 'backup-pass-test')).status,
+        nobody: (await openBackup('', 'backup-pass-test')).status,
+        ownerWithLoginPassword: (await openBackup(ownerCookie, 'owner-pass-test')).status,
+        owner: opened.status,
+        cookie: backupCookie,
+        cookieAlone: await download(backupCookie.split(';')[0]),
+        clientWithCookie: await download([authCookie, deviceCookie, backupCookie.split(';')[0]].join('; ')),
+        ownerWithoutCookie: await download(ownerCookie),
+      };
+
       process.env.CLIENT_PASSWORD = 'client-pass-2';
       out.afterRotateStatus = await status(authCookie + '; ' + deviceCookie);
       out.rebindAfterRotateStatus = (await login('client-pass-2')).status;
@@ -3098,6 +3137,7 @@ test('server client device binding validates records, enforces bound device, and
       NODE_ENV: 'production',
       APP_PASSWORD: 'owner-pass-test',
       CLIENT_PASSWORD: 'client-pass-1',
+      BACKUP_PASSWORD: 'backup-pass-test',
     },
     timeout: 20_000,
   });
@@ -3113,6 +3153,9 @@ test('server client device binding validates records, enforces bound device, and
   assert.equal(out.otherDeviceStatus, 403);
   assert.equal(out.wrongCookieStatus, 403);
   assert.equal(out.sameDeviceStatus, 200);
+  const { cookie: backupCookie, ...backup } = out.backup;
+  assert.deepEqual(backup, { client: 403, nobody: 401, ownerWithLoginPassword: 403, owner: 200, cookieAlone: 401, clientWithCookie: 403, ownerWithoutCookie: 403 });
+  assert.match(backupCookie, /^voice_studio_backup=[\w-]{40,}; Max-Age=600; Path=\/; HttpOnly; SameSite=Strict/);
   assert.equal(out.afterRotateStatus.authenticated, false);
   assert.equal(out.afterRotateStatus.clientBound, false, 'rotated CLIENT_PASSWORD must clear clientBound');
   assert.equal(out.rebindAfterRotateStatus, 200);
@@ -3283,26 +3326,7 @@ test('the voice connection of the login library is used only when it can encrypt
   assert.equal(loginLibrarySupportsDave(installed), false, 'when this changes, retest the primary media transport');
 });
 
-test('waiting for the media source leaves every byte to the player', async () => {
-  const { waitForMediaSource } = require('../server');
-  const { PassThrough } = require('node:stream');
-  const source = { stream: new PassThrough(), sourceProcess: new EventEmitter() };
-  const waiting = waitForMediaSource(source);
-  source.stream.write('container header');
-  assert.ok((await waiting).bytes > 0);
-  assert.equal(source.stream.listenerCount('readable') + source.sourceProcess.listenerCount('close'), 0);
-  source.stream.end(' and media');
-  let received = '';
-  for await (const chunk of source.stream) received += chunk;
-  assert.equal(received, 'container header and media');
-
-  const failed = { stream: new PassThrough(), sourceProcess: new EventEmitter() };
-  const refused = waitForMediaSource(failed);
-  failed.sourceProcess.emit('close', 1, null);
-  await assert.rejects(refused, /exited before producing media/);
-});
-
-test('closing a media streamer stops its reconnects and removes only its own listeners', () => {
+test('closing a media streamer removes only its own listeners', () => {
   const { createAccountStreamer, closeStreamer } = require('../server');
   const client = new EventEmitter();
   const own = () => {};
@@ -3312,22 +3336,17 @@ test('closing a media streamer stops its reconnects and removes only its own lis
     constructor(owner) {
       owner.on('raw', () => {});
       owner.on('raw', () => {});
-      this.voiceConnection = {
-        status: { started: true },
-        streamConnection: { status: { started: true } },
-        // The library reconnects a connection that is still marked as started.
-        stop() { order.push(['voice', this.status.started, this.streamConnection.status.started]); },
-      };
+      this._voiceConnection = { stop() { order.push('voice'); } };
     }
-    stopStream() { order.push(['stream', this.voiceConnection.streamConnection.status.started]); }
+    get voiceConnection() { return this._voiceConnection; }
+    stopStream() { order.push('stream'); }
   }
   const streamer = createAccountStreamer(Streamer, client);
   assert.equal(client.listenerCount('raw'), 3);
   closeStreamer(streamer);
   closeStreamer(streamer);
   assert.deepEqual(client.listeners('raw'), [own]);
-  assert.deepEqual(order[0], ['stream', false]);
-  assert.deepEqual(order[1], ['voice', false, false]);
+  assert.deepEqual(order, ['stream', 'voice', 'stream']);
 });
 
 test('accounts whose names share a beginning keep separate sessions', () => {

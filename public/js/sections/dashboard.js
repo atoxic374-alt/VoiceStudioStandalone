@@ -1,17 +1,18 @@
 // Overview: every account, where it is, and what needs attention.
-import { accountStatus, accountTitle, api, isOnline, modeOf, onlineClients, post, store } from '../core.js';
+import { accountStatus, accountTitle, isOnline, modeOf, onlineClients, post, store } from '../core.js';
 import { count, formatBytes, formatDateTime, ltr, serverText, t } from '../i18n.js';
 import { loadSnapshot } from '../live.js';
 import { runOperation } from '../operations.js';
 import { allTasks, tasksOf } from '../tasks.js';
 import {
-  avatar, button, byId, chip, countdown, empty, errorText, feedback, fillSelect, h, icon, nameLine, openDialog, renderList, setDisabled, setText, toast,
+  avatar, button, byId, chip, countdown, empty, errorText, feedback, fillSelect, h, icon, nameLine, openDialog, renderList, setDisabled, setText, toast, withBusy,
 } from '../ui.js';
 
 const PAGE = 20;
-const STATUS_TONES = { room: 'success', ready: '', reconnecting: 'warn', offline: 'error', verification: 'error' };
+const STATUS_TONES = { room: 'success', ready: '', off: 'warn', reconnecting: 'warn', offline: 'error', verification: 'error' };
 let filter = 'all';
 let shown = PAGE;
+let backupOpenUntil = 0;
 
 export const leaveRoom = (accounts) => runOperation({
   title: t('voice.leaving'), accounts, run: () => post('/api/voice/leave', { accounts }),
@@ -60,19 +61,25 @@ function lastConnections({ lastLoginAt, lastAttemptAt }) {
     .filter(([, at]) => at).map(([key, at]) => t(key, { time: formatDateTime(at) })).join(' · ');
 }
 
+// Where `on` brings an account that was turned off. A task of rooms chooses itself.
+function afterOff({ off }, tasks) {
+  const moves = tasks.some((task) => task.type === 'rotation');
+  return h('small', {}, moves ? t('dashboard.onContinues') : t('dashboard.onReturns', { room: off.channelName }));
+}
+
 function accountRow({ client, title, status, members, tasks }) {
   const { voice } = client;
   const { requiredAction, retryAt } = client.health || {};
   const connections = isOnline(client) ? '' : lastConnections(client.health || {});
   const mode = modeOf(voice);
-  const problem = status === 'ready' || status === 'room' ? tasks.find((task) => task.error)?.error : client.health?.lastError;
+  const problem = ['ready', 'room', 'off'].includes(status) ? tasks.find((task) => task.error)?.error : client.health?.lastError;
   return h('div', { class: 'row account-row' },
     h('div', { class: 'row-who' }, avatar(client),
       h('span', { class: 'row-text' }, h('strong', {}, nameLine(title)), title !== client.name && h('small', {}, nameLine(client.name)))),
     h('div', { class: 'row-where' },
       voice
         ? [h('strong', {}, icon('volume'), nameLine(voice.channelName)), h('small', {}, h('bdi', {}, voice.guildName), members > 0 && ` · ${count(members, 'member')}`)]
-        : chip(t(`status.${status}`), STATUS_TONES[status])),
+        : [chip(t(`status.${status}`), STATUS_TONES[status]), status === 'off' && afterOff(client, tasks)]),
     h('div', { class: 'row-tags' },
       voice && status !== 'room' && chip(t(`status.${status}`), STATUS_TONES[status]),
       mode && chip(t(`mode.${mode}`), `mode-${mode}`),
@@ -99,19 +106,32 @@ function matches(client, query) {
     .some((value) => String(value || '').toLocaleLowerCase().includes(query));
 }
 
-// What a backup would hold now, before it is downloaded.
-async function openBackup() {
-  const note = byId('backupFeedback');
-  const contents = byId('backupContents');
-  contents.hidden = true;
-  setDisabled(byId('backupDownload'), true);
-  feedback(note, t('common.loading'), 'pending');
+// The file holds every account, so the password comes first, each time.
+function lockBackup(problem = '') {
+  byId('backupPassword').value = '';
+  byId('backupLock').hidden = false;
+  byId('backupContents').hidden = true;
+  feedback(byId('backupFeedback'), problem, 'warn');
+}
+function openBackup() {
+  lockBackup();
   openDialog(byId('backupDialog'));
+}
+// Then the window shows what the file would hold now.
+async function unlockBackup() {
+  const field = byId('backupPassword');
   try {
-    drawBackup(await api('/api/storage/portable-backup/summary'));
-    feedback(note);
-    contents.hidden = false;
-  } catch (error) { feedback(note, errorText(error), 'error'); }
+    const { openForMs, ...contents } = await post('/api/storage/portable-backup/open', { password: field.value });
+    backupOpenUntil = Date.now() + openForMs;
+    field.value = '';
+    drawBackup(contents);
+    byId('backupLock').hidden = true;
+    byId('backupContents').hidden = false;
+    byId('backupDownload').focus();
+  } catch (error) {
+    feedback(byId('backupFeedback'), errorText(error), 'error');
+    field.select();
+  }
 }
 function drawBackup({ accounts, offline, tasks, playing, images, accountsUnreadable, key }) {
   const fact = (label, value, more) => h('div', {}, h('dt', {}, t(label)), h('dd', {}, value), more && h('small', {}, more));
@@ -135,6 +155,7 @@ function drawBackup({ accounts, offline, tasks, playing, images, accountsUnreada
 }
 // The browser saves the file while it arrives, so its size does not matter.
 function downloadBackup() {
+  if (Date.now() >= backupOpenUntil) { lockBackup(t('backup.expired')); byId('backupPassword').focus(); return; }
   const images = byId('backupImages').checked ? 1 : 0;
   h('a', { href: `/api/storage/portable-backup?images=${images}`, download: '' }).click();
   byId('backupDialog').close();
@@ -163,6 +184,7 @@ export const dashboard = {
       tab.addEventListener('click', () => { filter = tab.dataset.filter; shown = PAGE; this.render(); });
     }
     byId('backupButton').addEventListener('click', openBackup);
+    byId('backupLock').addEventListener('submit', (event) => { event.preventDefault(); withBusy(byId('backupUnlock'), unlockBackup); });
     byId('backupDownload').addEventListener('click', downloadBackup);
   },
   render() {

@@ -192,7 +192,52 @@ test('time can be started, extended and ended on the page', async () => {
   assert.equal((await post('/api/voice/time/stop')).status, 409);
 });
 
+async function openBackup(password) {
+  const response = await fetch(app.url('/api/storage/portable-backup/open'), {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-voice-studio': '1' }, body: JSON.stringify({ password }),
+  });
+  return { status: response.status, cookie: (response.headers.get('set-cookie') || '').split(';')[0], ...await response.json() };
+}
+const downloadBackup = (cookie = '', images = 0) => fetch(app.url(`/api/storage/portable-backup?images=${images}`), { headers: { cookie } });
+
+test('the backup is only given to someone who enters its password', async (t) => {
+  const { now } = Date;
+  t.after(() => { delete process.env.BACKUP_PASSWORD; Date.now = now; });
+  connect('kept-safe');
+  server.persistConnectedAccounts();
+  const refused = async (answer, status, error) => {
+    assert.deepEqual([answer.status, answer.accounts, answer.cookie || ''], [status, undefined, '']);
+    assert.match(answer.error, error);
+  };
+  await refused(await openBackup('anything'), 503, /BACKUP_PASSWORD is not set/);
+  await refused(await openBackup(''), 503, /BACKUP_PASSWORD is not set/);
+  process.env.BACKUP_PASSWORD = 'Test-Backup-1';
+  for (const wrong of ['', undefined, 'test-backup-1', 'Test-Backup-1 ', 'Test-Backup-12', { length: 13 }]) await refused(await openBackup(wrong), 403, /Wrong backup password/);
+  for (const cookie of ['', 'voice_studio_backup=', 'voice_studio_backup=guessed']) {
+    const answer = await downloadBackup(cookie);
+    assert.deepEqual([answer.status, answer.headers.get('content-disposition')], [403, null]);
+  }
+
+  const opened = await openBackup('Test-Backup-1');
+  assert.deepEqual([opened.status, opened.accounts > 0], [200, true]);
+  assert.doesNotMatch(JSON.stringify(opened), /Test-Backup-1/);
+  // A browser may ask for the same file twice.
+  for (let time = 0; time < 2; time += 1) assert.equal(JSON.parse(await (await downloadBackup(opened.cookie)).text()).format, 'voice-studio-portable-backup');
+  Date.now = () => now() + 11 * 60_000;
+  assert.equal((await downloadBackup(opened.cookie)).status, 403, 'after ten minutes the password is needed again');
+
+  // Right ones do not use up the attempts, wrong ones do; a quarter of an hour later it goes on.
+  for (let time = 0; time < 12; time += 1) assert.equal((await openBackup('Test-Backup-1')).status, 200);
+  Date.now = () => now() + 30 * 60_000;
+  for (let time = 0; time < 10; time += 1) assert.equal((await openBackup('wrong')).status, 403);
+  await refused(await openBackup('Test-Backup-1'), 429, /Too many/);
+  Date.now = () => now() + 46 * 60_000;
+  assert.equal((await openBackup('Test-Backup-1')).status, 200);
+});
+
 test('the backup holds what is offline as well, and another server opens it', async (t) => {
+  process.env.BACKUP_PASSWORD = 'Test-Backup-2';
+  t.after(() => { delete process.env.BACKUP_PASSWORD; });
   connect('at-home', 'saved-only');
   const task = await startRotation(['at-home', 'saved-only'], [LOUNGE, GAMING]);
   await post('/api/playing/save', { account: 'saved-only', guildId: HUB, channelId: CHAT, steps: [{ button: 'Join' }], intervalMs: 5000 });
@@ -204,13 +249,13 @@ test('the backup holds what is offline as well, and another server opens it', as
 
   const imagesDir = path.join(app.DATA_DIR, 'profile-assets', 'avatars');
   fs.rmSync(path.join(imagesDir, fs.readdirSync(imagesDir)[0]));
-  const summary = await get('/api/storage/portable-backup/summary');
+  const summary = await openBackup('Test-Backup-2');
   assert.deepEqual([summary.accounts, summary.offline, summary.accountsUnreadable], [everyone.length, 1, false]);
   assert.deepEqual([summary.tasks, summary.playing], [rotations.size + stateCycles.size, playingSessions.size]);
   assert.deepEqual([summary.images.count, summary.images.lost], [1, 1], 'an image without its file is named before the download');
 
   const download = async (images) => {
-    const response = await fetch(app.url(`/api/storage/portable-backup?images=${images}`));
+    const response = await downloadBackup(summary.cookie, images);
     return { name: /filename="([^"]+)"/.exec(response.headers.get('content-disposition'))[1], text: await response.text() };
   };
   const [complete, small] = [await download(1), await download(0)];

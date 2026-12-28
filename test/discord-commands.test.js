@@ -101,6 +101,48 @@ describe('commands of one account', { concurrency: 32 }, () => {
     assert.deepEqual(cycle.pausedAccounts, []);
   });
 
+  test('the page knows who is off and where on brings it, until the account is in a room again', async () => {
+    const offOf = async (name) => (await get('/api/dashboard/snapshot')).clients.find((client) => client.name === name).off;
+    await link('away');
+    await join(['away'], HUB, LOUNGE);
+    assert.equal(await offOf('away'), null);
+    await say('away', 'off');
+    assert.deepEqual(await offOf('away'), { guildId: HUB, guildName: 'Falcon Hub', channelId: LOUNGE, channelName: 'Lounge' });
+
+    await join(['away'], HUB, GAMING);
+    assert.equal(await offOf('away'), null);
+    await post('/api/voice/leave', { accounts: ['away'] });
+    assert.equal(await offOf('away'), null, 'taken out by hand, not by off');
+    assert.match((await say('away', 'on')).error, /Nothing to turn on/);
+    assert.equal(atDiscord('away'), null);
+  });
+
+  test('on brings an account back at once when it was taken out of its rotation', async () => {
+    await link('strayed');
+    await join(['strayed'], HUB, LOUNGE);
+    await say('strayed', 'off');
+    const rotation = await startRotation(['strayed'], HUB, [GAMING, MUSIC]);
+    await post('/api/voice/leave', { accounts: ['strayed'] });
+    assert.equal((await say('strayed', 'on')).reactions, '✅');
+    const room = roomOf('strayed');
+    assert.ok([GAMING, MUSIC].includes(room), 'a room of the rotation, not the one before off');
+    assert.equal((await say('strayed', 'on')).ok, true);
+    assert.equal(roomOf('strayed'), room, 'a second on moves nobody');
+    assert.ok(rotation.accountNextAt.strayed - Date.now() > HOUR - 60_000);
+  });
+
+  test('a command is listed while it is carried out', async () => {
+    await link('listed');
+    await join(['listed'], HUB, LOUNGE);
+    const message = discord.say('listed', 'off', CHAT);
+    const { record } = await until(() => eventsOf('command.started').find((event) => event.record.messageId === message.id), 'the start of the command');
+    assert.deepEqual([record.account, record.command], ['listed', 'off']);
+    const shown = async () => (await settings()).recent.find(({ id }) => id === record.id);
+    assert.equal((await shown()).running, true);
+    await until(() => eventsOf('command.finished').some((event) => event.record.id === record.id), 'the end of the command');
+    assert.deepEqual([(await shown()).running, (await shown()).ok], [false, true]);
+  });
+
   test('off, on and rot do not wait for a camera or stream that is still connecting', async () => {
     await link('camera');
     await join(['camera'], HUB, LOUNGE);
@@ -254,6 +296,30 @@ describe('commands for all accounts', () => {
     assert.deepEqual(names.map(atDiscord), before);
     assert.equal((await settings()).timedRoom, null);
     assert.deepEqual([here.pausedAccounts, there.pausedAccounts], [['switched-off'], []], 'who was off before stays off');
+  });
+
+  test('off, on and time keep a camera that is still connecting', async () => {
+    await only('boss', 'filmed');
+    const camera = () => server.mediaStreamers.get('filmed');
+    const nextCamera = async (before) => until(() => camera() && camera() !== before && camera(), 'another start of the camera', 20_000);
+    await startRotation(['filmed'], HUB, [LOUNGE, GAMING]);
+    await post('/api/voice/state', { accounts: ['filmed'], selfVideo: true });
+    let last = await nextCamera();
+
+    assert.equal((await say('filmed', 'off')).ok, true);
+    assert.equal(atDiscord('filmed'), null);
+    const { voiceState } = server.loadAutomationTasks().roomsBeforeOff.find(({ userId }) => userId === discord.users.get('filmed').id);
+    assert.equal(voiceState.selfVideo, true);
+    assert.equal((await say('filmed', 'on')).ok, true);
+    last = await nextCamera(last);
+
+    assert.equal((await say('boss', `time 1h ${MUSIC}`)).ok, true);
+    last = await nextCamera(last);
+    await until(() => roomOf('filmed') === MUSIC, 'the room of time');
+    assert.equal((await say('boss', 'time off')).ok, true);
+    await nextCamera(last);
+    await until(() => [LOUNGE, GAMING].includes(roomOf('filmed')), 'its earlier room');
+    await post('/api/voice/state', { accounts: ['filmed'], selfVideo: false });
   });
 
   test('time ends for everyone when one account is taken out of the room', async () => {

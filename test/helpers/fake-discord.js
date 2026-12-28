@@ -24,12 +24,14 @@ class FakeDiscord {
     this.voice = new Map(); // user id -> voice state
     this.online = new Map(); // user id -> { client, shard, sessionId, user }
     this.voiceRequests = []; // every OP4 the app sent
+    this.streamRequests = []; // every request to begin (OP18) or end (OP19) a Go Live
     this.requests = []; // every REST request the app sent
     this.answers = []; // (request) => Response | undefined, asked before the default answer
     this.voiceSockets = 0; // attempts to open the login library's voice socket
-    this.voiceEndpoint = 'voice.invalid:443'; // where cameras and streams connect to
+    this.voiceEndpoint = 'voice.invalid:443'; // where cameras and streams connect to, unless the user has its own `voiceEndpoint`
     this.messages = new Map(); // id -> message, with the reactions the app added
     this.invites = new Map(); // code -> { guild, afterMs, flags }
+    this.voiceTokens = new Map(); // token -> who may connect to a voice server with it
     this.counter = 0;
   }
 
@@ -204,7 +206,46 @@ class FakeDiscord {
     }
     return null;
   }
+  /** The key of a Go Live and the server id of its connection, as Discord builds them. */
+  static streamOf(state, userId) { return { key: `guild:${state.guild_id}:${state.channel_id}:${userId}`, serverId: String(BigInt(state.channel_id) + 5000n) }; }
+  /** Lets a session connect to a voice server: `kind` is "voice" for its room and "stream" for its Go Live. */
+  grantVoiceAccess(kind, userId, serverId, sessionId) {
+    const token = `${kind}-${++this.counter}`;
+    this.voiceTokens.set(token, { kind, userId, serverId, sessionId });
+    return token;
+  }
+  /** Who a voice token belongs to, while that account is still in the room it was given for. */
+  voiceAccess(token) {
+    const access = this.voiceTokens.get(token);
+    return access && this.voice.get(access.userId)?.session_id === access.sessionId ? access : null;
+  }
+  receiveStream(user, { op, d }) {
+    const { sessionId } = this.online.get(user.id);
+    this.streamRequests.push({ user: user.username, op, ...d });
+    setTimeout(() => {
+      const session = this.online.get(user.id);
+      const state = this.voice.get(user.id);
+      if (session?.sessionId !== sessionId || !state) return;
+      const { key, serverId } = FakeDiscord.streamOf(state, user.id);
+      if (op === 18 && d.guild_id === state.guild_id && d.channel_id === state.channel_id) {
+        const refused = user.refuseStream;
+        if (refused) { if (refused !== 'silent') this.dispatch(session, 'STREAM_DELETE', { stream_key: key, reason: refused }); return; }
+        this.dispatch(session, 'STREAM_CREATE', { stream_key: key, rtc_server_id: serverId, region: 'test', viewer_ids: [], paused: false });
+        this.dispatch(session, 'STREAM_SERVER_UPDATE', { stream_key: key, guild_id: null, endpoint: user.voiceEndpoint ?? this.voiceEndpoint, token: this.grantVoiceAccess('stream', user.id, serverId, sessionId) });
+        this.setVoice(user.id, { ...state, self_stream: true });
+      }
+      if (op === 19 && d.stream_key === key && state.self_stream) this.endStream(user.username, 'user_requested');
+    }, this.latencyMs).unref();
+  }
+  /** Ends the Go Live of an account, also without its own request. */
+  endStream(name, reason) {
+    const user = this.users.get(name);
+    const state = this.voice.get(user.id);
+    this.dispatch(this.online.get(user.id), 'STREAM_DELETE', { stream_key: FakeDiscord.streamOf(state, user.id).key, reason });
+    this.setVoice(user.id, { ...state, self_stream: false });
+  }
   receive(user, packet) {
+    if ([18, 19].includes(packet?.op)) { this.receiveStream(user, packet); return; }
     if (packet?.op !== 4) return;
     const request = packet.d;
     const { sessionId } = this.online.get(user.id);
@@ -219,7 +260,8 @@ class FakeDiscord {
       const others = [...this.voice].filter(([id, state]) => id !== user.id && state.channel_id === channel.id).length;
       if (channel.user_limit && others >= channel.user_limit) return;
       const { guild_id, channel_id, self_mute = false, self_deaf = false, self_video = false } = request;
-      this.setVoice(user.id, { guild_id, channel_id, self_mute, self_deaf, self_video, self_stream: false, session_id: sessionId });
+      const self_stream = current?.channel_id === channel_id && current.self_stream;
+      this.setVoice(user.id, { guild_id, channel_id, self_mute, self_deaf, self_video, self_stream, session_id: sessionId });
     }, this.latencyMs).unref();
   }
   /** Changes a voice state as Discord does, also when a moderator moves or removes someone. */
@@ -233,9 +275,15 @@ class FakeDiscord {
       if (id === silentFor) continue;
       for (const update of updates) if (session.user.guilds.has(update.guild_id)) this.dispatch(session, 'VOICE_STATE_UPDATE', { ...update });
     }
-    if (next && previous?.channel_id !== next.channel_id) {
-      this.dispatch(this.online.get(userId), 'VOICE_SERVER_UPDATE', { guild_id: next.guild_id, token: `voice-${++this.counter}`, endpoint: this.voiceEndpoint });
-    }
+    // Somebody who is no account of the app has no session here.
+    if (next && previous?.channel_id !== next.channel_id && this.online.has(userId)) this.sendVoiceServer(userId);
+  }
+  /** Tells an account which voice server its room uses: when it enters, or when Discord moves the room to another one. */
+  sendVoiceServer(userId) {
+    const session = this.online.get(userId);
+    const { guild_id, session_id } = this.voice.get(userId);
+    const endpoint = session.user.voiceEndpoint === undefined ? this.voiceEndpoint : session.user.voiceEndpoint;
+    this.dispatch(session, 'VOICE_SERVER_UPDATE', { guild_id, token: this.grantVoiceAccess('voice', userId, guild_id, session_id), endpoint });
   }
 
   // ------------------------------------------------------------ REST

@@ -92,12 +92,13 @@ export const titleOf = (name) => accountTitle(findClient(name)) || name;
 export const isOnline = (client) => !!client?.id;
 export const onlineClients = () => store.clients.filter(isOnline);
 
-// ready | room | reconnecting | offline | verification
+// ready | room | off | reconnecting | offline | verification
 export function accountStatus(client) {
   // The server keeps trying after an outage, but Discord asks the person to verify.
   if (!isOnline(client)) return { 'verification-required': 'verification', 'connection-failed': 'reconnecting', 'rate-limited': 'reconnecting' }[client?.health?.credentialState] || 'offline';
   if (client.health?.state === 'degraded') return 'reconnecting';
-  return client.voice ? 'room' : 'ready';
+  if (client.voice) return 'room';
+  return client.off ? 'off' : 'ready'; // `off` was written in Discord
 }
 
 export const VOICE_MODES = {
@@ -140,9 +141,10 @@ export function roomList(guildId, accounts = null) {
   return [...rooms.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
+// Without a server, every server is searched.
 export function roomName(guildId, channelId) {
   for (const entry of store.catalog) {
-    if (entry.guildId !== guildId) continue;
+    if (guildId && entry.guildId !== guildId) continue;
     const room = entry.voiceChannels?.find((channel) => channel.id === channelId);
     if (room) return room.name;
   }

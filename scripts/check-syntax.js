@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const root = path.join(__dirname, '..');
-const files = ['server.js', 'humanBehaviorModule.js'];
+const files = ['server.js', 'humanBehaviorModule.js', 'mediaTransport.js'];
 for (const folder of ['public', 'scripts', 'test']) {
   for (const file of fs.readdirSync(path.join(root, folder), { recursive: true })) if (file.endsWith('.js')) files.push(path.join(folder, file));
 }

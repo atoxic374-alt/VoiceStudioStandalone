@@ -16,7 +16,7 @@ const modules = scripts.filter((file) => !/(?:early|app)\.js$/.test(file));
 const load = (file) => import(pathToFileURL(path.join(ROOT, file)));
 
 const html = read('public/index.html');
-const server = read('server.js');
+const server = read('server.js') + read('mediaTransport.js');
 const code = scripts.map(read).join('\n');
 const pageCode = scripts.filter((file) => !file.endsWith('messages.js')).map(read).join('\n');
 const matches = (text, pattern) => [...text.matchAll(pattern)].map((match) => match[1]);
@@ -73,7 +73,7 @@ test('every text of the page exists in Arabic and English', async () => {
   const built = {
     section: sections,
     shell: ['connecting', 'live', 'offline'],
-    status: ['ready', 'room', 'reconnecting', 'offline', 'verification'],
+    status: ['ready', 'room', 'off', 'reconnecting', 'offline', 'verification'],
     mode: Object.keys(core.VOICE_MODES),
     'playing.event': loggedByServer.filter((name) => !['action.waiting', 'action.completed'].includes(name)),
     'playing.status': ['running', 'starting', 'waiting', 'stopped', 'error'],
@@ -82,7 +82,7 @@ test('every text of the page exists in Arabic and English', async () => {
     'join.step': ['invite', 'join', 'member', 'tag', 'rotation'],
     'join.state': ['idle', 'running', 'waiting', 'done', 'failed', 'skipped'],
     'join.total': ['done', 'guest', 'already', 'unfinished', 'pending', 'failed'], 'join.problem': ['questions', 'rules'],
-    commands: ['done', 'partly', 'failed', 'ignored'],
+    commands: ['running', 'done', 'partly', 'failed', 'ignored'],
     'activity.tone': ['all', 'success', 'warn', 'error'],
     'dashboard.sort': ['account', 'server', 'members'],
     'images.clear': ['avatars', 'banners'],
@@ -120,7 +120,7 @@ test('numbers keep their unit on the right side in Arabic text', () => {
 });
 
 test('the translated server messages are still what the server says', () => {
-  const said = new Set();
+  const said = new Set(['stream_full', 'safety_guild_rate_limited']); // what Discord says about a screen share
   for (const line of server.split('\n')) {
     for (const [, , text] of line.matchAll(/(['"`])((?:(?!\1)[^\\]|\\.)*)\1/g)) {
       for (const value of ['7', 'Word']) said.add(text.replace(/\$\{(?:[^{}]|\{[^{}]*\})*\}/g, value));
@@ -135,6 +135,7 @@ test('the translated server messages are still what the server says', () => {
   assert.equal(plain(i18n.serverText('This token is already connected as Sara')), 'هذا الحساب مربوط من قبل باسم Sara');
   // A reason inside a message is translated too; anything unknown stays as it is.
   assert.equal(plain(i18n.serverText('Unable to restore saved voice room: Voice channel is full')), 'تعذرت العودة إلى الروم المحفوظ: الروم ممتلئ');
+  assert.equal(plain(i18n.serverText('Discord refused the screen share (stream_full)')), 'رفض Discord مشاركة الشاشة: البث ممتلئ');
   assert.equal(i18n.serverText('Something new'), 'Something new');
   assert.equal(inEnglish(() => i18n.serverText('Voice channel is full')), 'Voice channel is full');
   assert.equal(plain(inEnglish(() => i18n.serverText('الروم ممتلئ (5/5)'))), 'The room is full (5/5)');

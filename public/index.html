@@ -402,34 +402,42 @@
         </section>
 
         <section id="commands" hidden>
-          <div class="columns">
-            <div class="card">
-              <h2 data-i18n="commands.available"></h2>
-              <p class="note"><span data-i18n="commands.note"></span> <span id="commandRules"></span></p>
-              <p class="hint is-warn" id="commandChannelProblem" hidden></p>
-              <h3 data-i18n="commands.own"></h3>
-              <dl class="commands">
-                <div><dt><code dir="ltr">off</code></dt><dd data-i18n="commands.off"></dd></div>
-                <div><dt><code dir="ltr">on</code></dt><dd data-i18n="commands.on"></dd></div>
-                <div><dt><code dir="ltr">rot ID ID …</code></dt><dd data-i18n="commands.rot"></dd></div>
-                <div><dt><code dir="ltr">disconnect</code></dt><dd data-i18n="commands.disconnect"></dd></div>
-              </dl>
-              <h3 data-i18n="commands.owner"></h3>
-              <p class="hint is-warn" id="commandOwnerProblem" hidden data-i18n="commands.noOwner"></p>
-              <dl class="commands">
-                <div><dt><code dir="ltr">time 10m ID</code></dt><dd data-i18n="commands.time"></dd></div>
-                <div><dt><code dir="ltr">time off</code></dt><dd data-i18n="commands.timeOff"></dd></div>
-                <div><dt><code dir="ltr">start</code></dt><dd data-i18n="commands.start"></dd></div>
-                <div><dt><code dir="ltr">stop</code></dt><dd data-i18n="commands.stop"></dd></div>
-              </dl>
-              <p class="note" data-i18n="commands.roomId"></p>
-              <p class="note" data-i18n="timed.alsoHere"></p>
-              <div class="actions"><button class="button small" type="button" id="commandTimed"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg><span data-i18n="timed.open"></span></button></div>
+          <div class="card">
+            <div class="card-head">
+              <h2 data-i18n="commands.title"></h2>
+              <div class="row-tags" id="commandLimits"></div>
+              <button class="button small" type="button" id="commandTimed"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg><span data-i18n="timed.open"></span></button>
             </div>
-            <div class="card">
-              <h2 data-i18n="commands.recent"></h2>
-              <div class="rows" id="commandList"></div>
+            <p class="hint is-warn" id="commandChannelProblem" hidden data-i18n="commands.unseenChannel"></p>
+            <div class="command-group">
+              <h3><span data-i18n="commands.own"></span> <small data-i18n="commands.ownNote"></small></h3>
+              <ul class="command-list">
+                <li class="command"><svg class="icon" aria-hidden="true"><use href="#i-leave"/></svg><code dir="ltr">off</code><p data-i18n="commands.off"></p></li>
+                <li class="command"><svg class="icon" aria-hidden="true"><use href="#i-enter"/></svg><code dir="ltr">on</code><p data-i18n="commands.on"></p></li>
+                <li class="command"><svg class="icon" aria-hidden="true"><use href="#i-rotate"/></svg><code dir="ltr">rot <i>ID ID …</i></code><p data-i18n="commands.rot"></p></li>
+                <li class="command is-danger"><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg><code dir="ltr">disconnect</code><p data-i18n="commands.disconnect"></p></li>
+              </ul>
             </div>
+            <div class="command-group">
+              <h3><span data-i18n="commands.all"></span> <span class="chip" id="commandsForAllOff" hidden data-i18n="commands.notEnabled"></span></h3>
+              <ul class="command-list">
+                <li class="command"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg><code dir="ltr">time 10m <i>ID</i></code><p data-i18n="commands.time"></p></li>
+                <li class="command"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg><code dir="ltr">time off</code><p data-i18n="commands.timeOff"></p></li>
+                <li class="command"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><code dir="ltr">start</code><p data-i18n="commands.start"></p></li>
+                <li class="command"><svg class="icon" aria-hidden="true"><use href="#i-stop"/></svg><code dir="ltr">stop</code><p data-i18n="commands.stop"></p></li>
+              </ul>
+            </div>
+            <ul class="command-legend">
+              <li><span aria-hidden="true">⏳</span> <span data-i18n="commands.running"></span></li>
+              <li><span aria-hidden="true">✅</span> <span data-i18n="commands.done"></span></li>
+              <li><span aria-hidden="true">⚠️</span> <span data-i18n="commands.someLeftOut"></span></li>
+              <li><span aria-hidden="true">❌</span> <span data-i18n="commands.failed"></span></li>
+              <li><code>ID</code> <span data-i18n="commands.roomId"></span></li>
+            </ul>
+          </div>
+          <div class="card">
+            <h2 data-i18n="commands.recent"></h2>
+            <div class="rows" id="commandList"></div>
           </div>
         </section>
 
@@ -545,8 +553,12 @@
   <dialog id="backupDialog" aria-labelledby="backupDialogTitle">
     <div class="dialog-body">
       <div class="dialog-head"><h2 id="backupDialogTitle" data-i18n="backup.title"></h2><button class="icon-button" type="button" data-close data-i18n-label="common.close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
-      <p class="feedback" id="backupFeedback" role="status" hidden></p>
-      <div class="stack" id="backupContents">
+      <form class="stack" id="backupLock">
+        <label class="field"><span data-i18n="backup.password"></span><input class="input" type="password" id="backupPassword" dir="ltr" autocomplete="new-password" autofocus required></label>
+        <p class="feedback" id="backupFeedback" role="alert" hidden></p>
+        <div class="actions"><button class="button primary" type="submit" id="backupUnlock"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg><span data-i18n="backup.unlock"></span></button><button class="button ghost" type="button" data-close data-i18n="common.cancel"></button></div>
+      </form>
+      <div class="stack" id="backupContents" hidden>
         <dl class="facts" id="backupFacts"></dl>
         <label class="check"><input type="checkbox" id="backupImages" checked><span id="backupImagesText"></span></label>
         <div class="stack" id="backupProblems"></div>
@@ -554,8 +566,8 @@
           <ol id="backupSteps"></ol>
         </details>
         <p class="note" data-i18n="backup.missing"></p>
+        <div class="actions"><button class="button primary" type="button" id="backupDownload"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="backup.download"></span></button><button class="button ghost" type="button" data-close data-i18n="common.cancel"></button></div>
       </div>
-      <div class="actions"><button class="button primary" type="button" id="backupDownload"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="backup.download"></span></button><button class="button ghost" type="button" data-close data-i18n="common.cancel"></button></div>
     </div>
   </dialog>
 

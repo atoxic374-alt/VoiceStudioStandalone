@@ -1,5 +1,5 @@
 // Rooms and voice states, for exactly the accounts that are ticked.
-import { accountTitle, findClient, guildList, modeOf, onlineClients, post, refresh, roomList, roomName, store, VOICE_MODES } from '../core.js';
+import { accountStatus, accountTitle, findClient, guildList, modeOf, onlineClients, post, refresh, roomList, roomName, store, VOICE_MODES } from '../core.js';
 import { chooseAccounts, chooseRooms } from '../choose.js';
 import { count, isolate, list, ltr, t } from '../i18n.js';
 import { loadMediaLog, loadSnapshot } from '../live.js';
@@ -16,7 +16,7 @@ let guildId = '';
 
 const whereabouts = (client) => (client.voice
   ? t('voice.inRoom', { room: client.voice.channelName, server: client.voice.guildName })
-  : t('status.ready'));
+  : t(`status.${accountStatus(client)}`));
 
 export function guildOptions(guilds, chosen, placeholder) {
   const label = (guild) => {
