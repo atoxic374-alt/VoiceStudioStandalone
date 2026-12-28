@@ -158,9 +158,10 @@ async function applyHumanStepPause(accountKey, kind, fallbackMs, isStillValid = 
   return isStillValid();
 }
 
-const BUILD_FILES = ['server.js', 'package.json', 'public/app.js', 'public/index.html', 'public/styles.css', 'public/playing.css'];
+// Every file of the page counts, also one that is added later.
 function getBuildVersion() {
-  return crypto.createHash('sha256').update(BUILD_FILES.map((file) => {
+  const pageFiles = fs.readdirSync(path.join(__dirname, 'public'), { recursive: true }).sort().map((file) => path.join('public', file));
+  return crypto.createHash('sha256').update(['server.js', 'package.json', ...pageFiles].map((file) => {
     const fullPath = path.join(__dirname, file);
     try { const stat = fs.statSync(fullPath); return `${file}:${stat.size}:${stat.mtimeMs}`; } catch { return `${file}:missing`; }
   }).join('|')).digest('hex').slice(0, 16);
@@ -285,7 +286,9 @@ function portableBackupPayload() {
     accounts: (savedTasks.timedRoomOverride.accounts || []).filter((name) => activeNames.has(String(name).toLocaleLowerCase())),
     tasks: (savedTasks.timedRoomOverride.tasks || []).filter((task) => activeNames.has(String(task.account).toLocaleLowerCase()) && retainedTaskIds.has(String(task.taskId))),
   } : null;
-  data.set('automation-tasks.json', Buffer.from(JSON.stringify({ version: 1, rotations: rotationsBackup, stateCycles: stateCyclesBackup, timedRoomOverride: timedOverrideBackup, savedAt: Date.now() }, null, 2)));
+  const exportedUsers = new Set([...clients.values()].map((entry) => String(entry.client?.user?.id || '')));
+  const roomsBeforeOffBackup = savedTasks.roomsBeforeOff.filter((room) => exportedUsers.has(String(room.userId)));
+  data.set('automation-tasks.json', Buffer.from(JSON.stringify({ version: 1, rotations: rotationsBackup, stateCycles: stateCyclesBackup, roomsBeforeOff: roomsBeforeOffBackup, timedRoomOverride: timedOverrideBackup, savedAt: Date.now() }, null, 2)));
   const savedPlayingSessions = [...playingSessions.values()].filter((session) => activeNames.has(String(session.account || '').toLocaleLowerCase())).map(({ timer, running, ...session }) => session);
   data.set('playing-sessions.json', Buffer.from(JSON.stringify(savedPlayingSessions, null, 2)));
   const files = [...data.entries()].map(([name, contents]) => ({ name, data: contents.toString('base64'), sha256: crypto.createHash('sha256').update(contents).digest('hex') }));
@@ -494,6 +497,19 @@ function uniqueSavedAccountName(preferredName, token) {
   }
   return `account-${Date.now()}`;
 }
+// A Discord token starts with the id of its user, so an account is recognised
+// also when Discord has replaced its token. Unknown formats give null.
+function tokenUserId(token) {
+  const id = Buffer.from(String(token || '').split('.')[0], 'base64').toString('latin1');
+  return /^\d{17,20}$/.test(id) ? id : null;
+}
+/** The name of the saved entry this login belongs to, if that entry is not connected. */
+function offlineSavedAccountName(userId, token) {
+  const offline = [...savedAccountRecords.values()].filter((record) => !clients.has(record.name));
+  const entry = offline.find((record) => connectionTokenKey(record.token) === connectionTokenKey(token))
+    || offline.find((record) => userId && tokenUserId(record.token) === String(userId));
+  return entry?.name || null;
+}
 function loadAccounts(dataDir = DATA_DIR) {
   // Uploaders may append a numeric suffix to duplicate filenames. Read every
   // compatible encrypted export and merge them rather than stopping at the
@@ -604,6 +620,7 @@ function recordFailedAccount(name, token, error, status = 'failed') {
     lastAttemptAt: Date.now(),
   });
   persistAccountSnapshots();
+  scheduleAccountRetry();
 }
 function forgetPersistedAccount(name) {
   removeAccountRecordByName(savedAccountRecords, name);
@@ -621,7 +638,7 @@ const parseJsonBody = express.json({ limit: '1mb' });
 app.use((req, res, next) => (req.path === PROFILE_UPLOAD_PATH ? next() : parseJsonBody(req, res, next)));
 app.use(express.static(path.join(__dirname, 'public'), { extensions: ['html'] }));
 
-// This standalone app intentionally keeps tokens in memory only.
+// The connected accounts by name. Their tokens are also saved in accounts.enc and accounts.json.
 const clients = new Map();
 let startupRestorePromise = null;
 const DEFAULT_ACCOUNT_LIMIT = 30;
@@ -639,6 +656,8 @@ const connectingTokens = new Set();
 const connectingAccountNames = new Set();
 const voiceSessions = new Map();
 const pendingVoiceLeaves = new Map();
+// The room each account left with the `off` command, for `on`.
+const roomsBeforeOff = new Map(); // Discord user id → { guildId, channelId, voiceState }
 const rotations = new Map();
 const stateCycles = new Map();
 const voiceStateOperations = new Map();
@@ -682,6 +701,7 @@ const MEDIA_CIRCUIT_OPEN_MS = 15 * 60 * 1000;
 // This keeps 50+ accounts possible without opening every Gateway session at
 // the same instant. REST preflight avoids sessions for revoked tokens.
 const ACCOUNT_RESTORE_CONCURRENCY = Math.max(1, Math.min(3, Number(process.env.ACCOUNT_RESTORE_CONCURRENCY || 2)));
+const ACCOUNT_RETRY_MS = Math.max(1000, Number(process.env.ACCOUNT_RETRY_MS || 5 * 60_000));
 const ACCOUNT_CONNECT_CONCURRENCY = Math.max(1, Math.min(3, Number(process.env.ACCOUNT_CONNECT_CONCURRENCY || 2)));
 const DISCORD_PREFLIGHT_TIMEOUT_MS = Math.max(3000, Math.min(15000, Number(process.env.DISCORD_PREFLIGHT_TIMEOUT_MS || 8000)));
 // A single process-wide FIFO gate serializes media handshakes across accounts
@@ -701,6 +721,8 @@ const AUTOMATION_CONCURRENCY = Math.max(1, Math.min(8, Number(process.env.VOICE_
 const watchdogObservations = new Map();
 const mediaDesired = new Map();
 const mediaRunGenerations = new Map();
+// Actions of the user that go ahead of a camera or Go Live that is connecting.
+const actionsAheadOfMedia = new Map();
 // Keep a failed primary stream handshake from being retried by every state
 // cycle tick. Retrying a broken handshake immediately is both ineffective and
 // causes the upstream voice library to retain transport listeners.
@@ -1096,6 +1118,7 @@ async function executeQuickVoiceControlForAccount(name, guildId, requestedState,
     const switchingOn = Object.values(normalizeVoiceState(requestedState)).includes(true);
     const next = switchingOn ? normalizeExclusiveVoiceState(requestedState) : mergeVoiceState(current, requestedState);
     const activeKind = next.selfStream ? 'go-live' : next.selfVideo ? 'camera' : null;
+    operation.mediaKind = activeKind;
     if (activeKind && active?.mediaKind === activeKind
         && mediaTransportReadyForTarget(name, guildId, current.channelId, activeKind, active, client)) {
       const gatewayMatches = observed?.channelId === current.channelId
@@ -1135,13 +1158,15 @@ async function executeQuickVoiceControlForAccount(name, guildId, requestedState,
       result = await sendVoiceOpConfirmed(client, guildId, current.channelId, next, 6000);
     }
     if (!operationIsCurrent(operation)) return { name, ok: false, stale: true, error: 'State operation was superseded by a newer request' };
+    // A room move ended this start; the same state is applied in the new room.
+    if (result.cancelled && pendingRoomMoves.has(name)) return { name, ok: false, deferred: true, error: 'Voice state deferred while the account is moving rooms' };
     if (result.ok) {
       const actual = readGatewayVoiceState(client, guildId);
       Object.assign(current, actual || {}, next, { name, guildId, updatedAt: Date.now() });
       voiceSessions.set(key, current);
       persistSessions();
     }
-    return { name, ok: result.ok, verifiedActive: result.verifiedActive === true, permissionDenied: result.permissionDenied === true, cooldown: result.cooldown === true, retryAfterMs: Number(result.retryAfterMs || 0), error: result.ok ? null : result.error };
+    return { name, ok: result.ok, cancelled: result.cancelled === true, verifiedActive: result.verifiedActive === true, permissionDenied: result.permissionDenied === true, cooldown: result.cooldown === true, retryAfterMs: Number(result.retryAfterMs || 0), error: result.ok ? null : result.error };
   } finally {
     endAccountOperation(operation);
   }
@@ -1213,9 +1238,10 @@ function persistAutomationTasks() {
     rotations: [...rotations.values()].map(({ timer, running, addingAccounts, ...task }) => task),
     stateCycles: [...stateCycles.values()].map(({ timer, running, addingAccounts, ...task }) => task),
     pendingVoiceLeaves: [...pendingVoiceLeaves.values()].map(({ timer, running, ...item }) => item),
+    roomsBeforeOff: [...roomsBeforeOff].map(([userId, room]) => ({ userId, ...room })),
     timedRoomOverride: timedRoomOverride ? {
       guildId: timedRoomOverride.guildId, channelId: timedRoomOverride.channelId,
-      accounts: timedRoomOverride.accounts, startedAt: timedRoomOverride.startedAt, endsAt: timedRoomOverride.endsAt,
+      accounts: timedRoomOverride.accounts, previousRooms: timedRoomOverride.previousRooms, startedAt: timedRoomOverride.startedAt, endsAt: timedRoomOverride.endsAt,
       tasks: timedRoomOverride.tasks.map(({ task, account, kind, wasPaused }) => ({ taskId: task.id, account, kind, wasPaused })),
     } : null,
     savedAt: Date.now(),
@@ -1224,8 +1250,9 @@ function persistAutomationTasks() {
   try { fs.writeFileSync(temp, JSON.stringify(payload, null, 2), { mode: 0o600 }); fs.renameSync(temp, AUTOMATION_TASKS_FILE); } catch (error) { try { fs.rmSync(temp, { force: true }); } catch {} console.warn('[automation] unable to persist tasks:', error.message); }
 }
 function loadAutomationTasks() {
-  const merged = { rotations: [], stateCycles: [], pendingVoiceLeaves: [], timedRoomOverride: null };
+  const merged = { rotations: [], stateCycles: [], pendingVoiceLeaves: [], roomsBeforeOff: [], timedRoomOverride: null };
   let pendingLeavesSnapshotAt = -Infinity;
+  let roomsBeforeOffSnapshotAt = -Infinity;
   let timedOverrideSnapshotAt = -Infinity;
   const mergeById = (current, incoming) => {
     const keyFor = (item, index) => String(item?.id || (item?.name && item?.guildId ? `${item.name}__${item.guildId}` : `legacy-${index}`));
@@ -1243,6 +1270,10 @@ function loadAutomationTasks() {
       if (Array.isArray(value.pendingVoiceLeaves) && snapshotAt >= pendingLeavesSnapshotAt) {
         merged.pendingVoiceLeaves = value.pendingVoiceLeaves;
         pendingLeavesSnapshotAt = snapshotAt;
+      }
+      if (Array.isArray(value.roomsBeforeOff) && snapshotAt >= roomsBeforeOffSnapshotAt) {
+        merged.roomsBeforeOff = value.roomsBeforeOff;
+        roomsBeforeOffSnapshotAt = snapshotAt;
       }
       if (snapshotAt >= timedOverrideSnapshotAt) {
         merged.timedRoomOverride = value.timedRoomOverride || null;
@@ -1625,6 +1656,12 @@ function timedRoomConflict(accounts, guildId, targetChannelId = null, allowSameR
     && (session.finishing || !allowSameRoom || String(guildId || '') !== session.guildId || String(targetChannelId || '') !== session.channelId));
   return blocked.length ? `الحسابات ${blocked.join(', ')} مقيدة بأمر time؛ استخدم time off أولًا` : null;
 }
+function timedRoomSnapshot() {
+  if (!timedRoomOverride) return null;
+  const { guildId, channelId, accounts, endsAt } = timedRoomOverride;
+  return { guildId, channelId, accounts, endsAt };
+}
+function emitTimedRoom() { emitLive('timed-room.updated', { timedRoom: timedRoomSnapshot() }); }
 function timedRoomAccountLocked(name) {
   return !!timedRoomOverride && timedRoomOverride.accounts.includes(String(name));
 }
@@ -1708,15 +1745,17 @@ function detachTimedRoomAccount(name) {
   timedRoomRejoinTimers.delete(account);
   session.accounts = session.accounts.filter((item) => item !== account);
   session.tasks = session.tasks.filter((item) => item.account !== account);
+  delete session.previousRooms[account];
   if (!session.accounts.length) {
     clearTimeout(session.timer);
     timedRoomOverride = null;
   }
   persistAutomationTasks();
+  emitTimedRoom();
   return true;
 }
 function parseTimedRoomCommand(command) {
-  const value = String(command || '').trim();
+  const value = String(command || '').trim().replace(/<#(\d{15,25})>/g, '$1');
   if (value.toLowerCase() === 'time off') return { ok: true, off: true };
   const match = value.match(/^time\s+(\d{1,4})(s|m|h)\s+(\d{15,25})$/i);
   if (!match) return { ok: false, error: 'استخدم: time 10m <room-id> أو time off' };
@@ -1724,6 +1763,25 @@ function parseTimedRoomCommand(command) {
   const durationMs = Number(match[1]) * unitMs;
   if (durationMs < 1000 || durationMs > 24 * 60 * 60 * 1000) return { ok: false, error: 'مدة time يجب أن تكون من ثانية إلى 24 ساعة' };
   return { ok: true, durationMs, channelId: match[3] };
+}
+function resumeTimedRoomTasks(session, name = null) {
+  for (const { task, account, wasPaused } of session.tasks) {
+    if (!wasPaused && task.active !== false && (name === null || account === name)) setRotationAccountPaused(task, account, false);
+  }
+}
+// Puts an account back where it was before `time`: in its room, or in none.
+async function returnFromTimedRoom(session, name) {
+  const before = session.previousRooms[name];
+  if (before) return withResultRetry(() => moveAccount(name, before.guildId, before.channelId, { keepVoiceFlags: true, operationType: 'time' }));
+  return currentVoiceRoom(getClient(name)) ? requestVoiceLeave(name, session.guildId) : { name, ok: true };
+}
+// The same for an account that is offline: it goes there when it is back.
+function returnSavedRoomFromTimedRoom(session, name) {
+  const before = session.previousRooms[name];
+  if (before === undefined) return;
+  const flags = normalizeVoiceState(voiceSessions.get(sessionKey(name, session.guildId)) || {});
+  removeSessionsForAccount(name);
+  if (before) upsertSession(name, before.guildId, before.channelId, flags);
 }
 async function finishTimedRoomOverride(reason = 'expired') {
   const session = timedRoomOverride;
@@ -1733,28 +1791,34 @@ async function finishTimedRoomOverride(reason = 'expired') {
   clearTimeout(session.timer);
   session.finishPromise = (async () => {
     const failures = [];
+    const noteFailure = (result) => { if (!result.ok) failures.push({ name: result.name, error: result.error || 'The account could not return to its earlier room' }); };
     try {
-      for (const saved of session.tasks) {
-        const collection = saved.kind === 'rotation' ? rotations : stateCycles;
-        if (collection.get(saved.task.id) !== saved.task || saved.task.active === false) continue;
-        if (saved.wasPaused) continue;
-        try {
-          if (saved.kind === 'rotation') {
-            const idle = await waitForRotationIdle(saved.task);
-            if (!idle) {
-              setRotationAccountPaused(saved.task, saved.account, false);
-              failures.push({ account: saved.account, taskId: saved.task.id, error: 'تعذر انتظار حركة التدوير؛ أزيل الإيقاف وسيستأنف التدوير عند خمول العملية' });
-              continue;
-            }
-            const result = await resumeRotationAccount(saved.task, saved.account);
-            if (!result.ok || result.move?.ok === false) failures.push({ account: saved.account, taskId: saved.task.id, error: result.error || result.move?.error || 'تعذر استئناف التدوير' });
-          } else {
-            setRotationAccountPaused(saved.task, saved.account, false);
-          }
-        } catch (error) {
-          setRotationAccountPaused(saved.task, saved.account, false);
-          failures.push({ account: saved.account, taskId: saved.task.id, error: error?.message || 'تعذر استئناف المهمة' });
+      resumeTimedRoomTasks(session);
+      const nextRooms = new Map(); // rotation → accounts that need one of its rooms now
+      await mapWithConcurrency([...session.accounts], AUTOMATION_CONCURRENCY, async (name) => {
+        const connected = !!getClient(name);
+        if (!connected) returnSavedRoomFromTimedRoom(session, name);
+        const room = currentVoiceRoom(getClient(name));
+        if (room && (room.guildId !== session.guildId || room.channelId !== session.channelId)) {
+          // Someone moved it elsewhere meanwhile. It stays there, at most until
+          // the next step of its rotation.
+          holdRotationsAfterManualMove(name, room.channelId);
+          return;
         }
+        const before = session.previousRooms[name]; // null: it was in no room; undefined: saved by an older version
+        const rotation = rotationTasksForAccount(name).find((task) => !rotationAccountPaused(task, name));
+        if (!rotation) {
+          if (!connected) noteFailure({ name, ok: false, error: 'Account is not connected' });
+          else if (room && before !== undefined) noteFailure(await returnFromTimedRoom(session, name));
+          return;
+        }
+        // A rotation also takes back an account that has no room to return to.
+        if (room && before && (await returnFromTimedRoom(session, name)).ok) return;
+        nextRooms.set(rotation, [...(nextRooms.get(rotation) || []), name]);
+      });
+      for (const [rotation, names] of nextRooms) {
+        // A rotation that is busy brings these accounts back by itself.
+        if (await waitForRotationIdle(rotation)) (await runRotationStep(rotation, names)).forEach(noteFailure);
       }
     } finally {
       for (const name of session.accounts) {
@@ -1763,11 +1827,17 @@ async function finishTimedRoomOverride(reason = 'expired') {
       }
       if (timedRoomOverride === session) timedRoomOverride = null;
       persistAutomationTasks();
+      emitTimedRoom();
     }
     console.log(`[time-command] restored timed room override reason=${reason} channel=${session.channelId} failures=${failures.length}`);
-    return { ok: failures.length === 0, failures, channelId: session.channelId };
+    // The timed room is over either way; `skipped` names who could not return.
+    return { ok: true, skipped: failures, channelId: session.channelId };
   })();
   return session.finishPromise;
+}
+function scheduleTimedRoomEnd(session) {
+  session.timer = setTimeout(() => finishTimedRoomOverride('expired').catch((error) => console.warn('[time-command] restore failed:', redact(error?.message || error))), Math.max(0, session.endsAt - Date.now()));
+  session.timer.unref?.();
 }
 async function restoreTimedRoomOverride(saved) {
   if (!saved || !Number(saved.endsAt) || !saved.channelId || !saved.guildId) return false;
@@ -1780,6 +1850,7 @@ async function restoreTimedRoomOverride(saved) {
   const session = {
     guildId: String(saved.guildId), channelId: String(saved.channelId),
     accounts: Array.isArray(saved.accounts) ? saved.accounts.map(String) : [],
+    previousRooms: { ...(saved.previousRooms || {}) },
     startedAt: Number(saved.startedAt) || Date.now(), endsAt: Number(saved.endsAt), tasks, timer: null,
   };
   timedRoomOverride = session;
@@ -1796,8 +1867,7 @@ async function restoreTimedRoomOverride(saved) {
   });
   const failed = results.filter((item) => !item.ok);
   if (failed.length) console.warn(`[time-command] restart rejoin incomplete accounts=${failed.map((item) => item.name).join(',')}`);
-  session.timer = setTimeout(() => finishTimedRoomOverride('expired').catch((error) => console.warn('[time-command] restore failed:', redact(error?.message || error))), Math.max(0, session.endsAt - Date.now()));
-  session.timer.unref?.();
+  scheduleTimedRoomEnd(session);
   console.log(`[time-command] restored persisted override channel=${session.channelId} remainingMs=${Math.max(0, session.endsAt - Date.now())}`);
   return true;
 }
@@ -1809,133 +1879,64 @@ function connectedTimedRoomAccounts() {
 async function startTimedRoomOverride(client, message, parsed) {
   if (!parsed.ok) return parsed;
   if (parsed.off) return finishTimedRoomOverride('manual-off');
-  if (startupRestorePromise) {
-    try { await startupRestorePromise; }
-    catch (error) {
-      const reason = `تعذرت استعادة الحسابات عند بدء التشغيل: ${redact(error?.message || error)}`;
-      logPlayingCommand('time_startup_restore_failed', { error: reason }, 'error');
-      return { ok: false, error: reason };
-    }
-  }
+  // Whatever could not be restored at start-up shows below as a skipped account.
+  await startupRestorePromise?.catch(() => {});
   if (timedRoomOverride) return { ok: false, error: 'يوجد مؤقت time نشط؛ استخدم time off أولًا' };
   const guildId = String(message.guild?.id || message.channel?.guild?.id || '');
   if (!guildId) return { ok: false, error: 'تعذر تحديد السيرفر من الرسالة' };
-  const accounts = connectedTimedRoomAccounts();
-  const unavailableSavedAccounts = [...savedAccountRecords.keys()].filter((name) => !clients.get(name)?.client);
-  logPlayingCommand('time_accounts_selected', {
-    guildId, channelId: parsed.channelId, accountCount: accounts.length, accounts,
-    savedAccountCount: savedAccountRecords.size, unavailableSavedAccounts,
-  });
-  if (!accounts.length) return { ok: false, error: 'لا توجد حسابات متصلة' };
-  if (unavailableSavedAccounts.length) {
-    const error = `تعذر بدء time: ${unavailableSavedAccounts.length} من الحسابات المحفوظة غير متصل (${unavailableSavedAccounts.join(', ')})؛ أعد توصيلها أولًا`;
-    logPlayingCommand('time_preflight_failed', { guildId, channelId: parsed.channelId, reason: 'saved_accounts_disconnected', unavailableSavedAccounts }, 'warn');
-    return { ok: false, error };
+  const { channelId, durationMs } = parsed;
+  // An account that cannot take part is left out and named; it does not stop the others.
+  const skipped = [...savedAccountRecords.keys()].filter((name) => !getClient(name)).map((name) => ({ name, error: 'Account is not connected' }));
+  const accounts = [];
+  const roomMembers = new Set();
+  let userLimit = 0;
+  for (const name of connectedTimedRoomAccounts()) {
+    const target = validateTarget(getClient(name), guildId, channelId, { ignoreCapacity: true });
+    if (!target.ok) { skipped.push({ name, error: target.error }); continue; }
+    accounts.push(name);
+    userLimit = Math.max(userLimit, Number(target.channel.userLimit || 0));
+    for (const member of target.channel.members?.values?.() || []) if (member?.id) roomMembers.add(String(member.id));
   }
-  const targetFailures = [];
-  const currentMembers = new Set();
-  let channelUserLimit = 0;
+  logPlayingCommand('time_accounts_selected', { guildId, channelId, accounts, skipped });
+  if (!accounts.length) return { ok: false, skipped, error: 'No connected account can enter this room' };
+  const newcomers = accounts.filter((name) => !roomMembers.has(String(getClient(name).user?.id || ''))).length;
+  if (userLimit > 0 && roomMembers.size + newcomers > userLimit) {
+    return { ok: false, skipped, error: `الروم لا يتسع لكل الحسابات: السعة ${userLimit} والمتوقع ${roomMembers.size + newcomers}` };
+  }
+  // An account has one voice room, so its tasks in other servers pause too: they
+  // would take it out of this one.
+  const tasks = accounts.flatMap((name) => automationTasksForAccount(name).map((task) => ({
+    task, account: name, kind: rotations.get(task.id) === task ? 'rotation' : 'cycle', wasPaused: rotationAccountPaused(task, name),
+  })));
+  const session = { guildId, channelId, accounts, previousRooms: {}, tasks, startedAt: Date.now(), endsAt: Date.now() + durationMs, timer: null };
   for (const name of accounts) {
-    const target = validateTarget(getClient(name), guildId, parsed.channelId);
-    if (!target.ok) targetFailures.push(`${name}: ${target.error}`);
-    else {
-      channelUserLimit = Math.max(channelUserLimit, Number(target.channel.userLimit || 0));
-      for (const member of target.channel.members?.values?.() || []) if (member?.id) currentMembers.add(String(member.id));
-    }
+    const room = currentVoiceRoom(getClient(name));
+    session.previousRooms[name] = room ? { guildId: room.guildId, channelId: room.channelId } : null;
   }
-  if (targetFailures.length) {
-    logPlayingCommand('time_preflight_failed', { guildId, channelId: parsed.channelId, reason: 'target_unavailable', failures: targetFailures }, 'warn');
-    return { ok: false, error: `الروم غير متاح لكل الحسابات: ${targetFailures.join(' | ')}` };
-  }
-  const notAlreadyInTarget = accounts.filter((name) => {
-    const userId = String(getClient(name)?.user?.id || '');
-    return userId && !currentMembers.has(userId);
-  }).length;
-  if (channelUserLimit > 0 && currentMembers.size + notAlreadyInTarget > channelUserLimit) {
-    const error = `الروم لا يتسع لكل الحسابات: السعة ${channelUserLimit} والمتوقع ${currentMembers.size + notAlreadyInTarget}`;
-    logPlayingCommand('time_preflight_failed', { guildId, channelId: parsed.channelId, reason: 'channel_capacity', channelUserLimit, currentMemberCount: currentMembers.size, requestedAccountCount: accounts.length }, 'warn');
-    return { ok: false, error };
-  }
-  const tasks = [];
-  for (const name of accounts) {
-    for (const task of [...rotationTasksForAccount(name), ...[...stateCycles.values()].filter((item) => item.active !== false && (item.accounts || []).includes(name) && String(item.guildId) === guildId)]) {
-      if (String(task.guildId || '') !== guildId) continue;
-      const kind = task.type === 'cycle' || Array.isArray(task.states) ? 'cycle' : 'rotation';
-      if (!tasks.some((item) => item.task === task && item.account === name)) tasks.push({ task, account: name, kind, wasPaused: rotationAccountPaused(task, name) });
-    }
-  }
-  const session = { guildId, channelId: parsed.channelId, accounts, tasks, startedAt: Date.now(), endsAt: Date.now() + parsed.durationMs, timer: null };
   timedRoomOverride = session;
   persistAutomationTasks();
-  for (const saved of tasks) if (!saved.wasPaused) setRotationAccountPaused(saved.task, saved.account, true);
-  for (const task of new Set(tasks.filter((item) => item.kind === 'rotation').map((item) => item.task))) {
-    if (!await waitForRotationIdle(task)) {
-      for (const saved of tasks) if (!saved.wasPaused) setRotationAccountPaused(saved.task, saved.account, false);
-      timedRoomOverride = null;
-      persistAutomationTasks();
-      return { ok: false, error: 'تعذر انتظار انتهاء حركة التدوير الحالية' };
-    }
-  }
-  const previousLocations = accounts.map((name) => {
-    const clientForAccount = getClient(name);
-    const saved = voiceSessions.get(sessionKey(name, guildId));
-    const actual = readGatewayVoiceState(clientForAccount, guildId);
-    const voiceState = { ...(saved || {}), ...(actual || {}) };
-    for (const key of ['selfMute', 'selfDeaf', 'selfVideo', 'selfStream']) {
-      if (typeof actual?.[key] !== 'boolean' && typeof saved?.[key] === 'boolean') voiceState[key] = saved[key];
-    }
-    return { name, guildId, channelId: voiceState.channelId ? String(voiceState.channelId) : null, voiceState };
+  for (const { task, account, wasPaused } of tasks) if (!wasPaused) setRotationAccountPaused(task, account, true);
+  const moves = await mapWithConcurrency([...accounts], AUTOMATION_CONCURRENCY, async (name) => {
+    try { return await withResultRetry(() => moveAccount(name, guildId, channelId, { keepVoiceFlags: true, operationType: 'time', byHand: true })); }
+    catch (error) { return { name, ok: false, error: error?.message || 'Voice move failed unexpectedly' }; }
   });
-  const results = await mapWithConcurrency(accounts, AUTOMATION_CONCURRENCY, async (name) => {
-    const current = voiceSessions.get(sessionKey(name, guildId));
-    logPlayingCommand('time_account_move_started', { account: name, guildId, channelId: parsed.channelId });
-    try {
-      const result = await moveAccount(name, guildId, parsed.channelId, normalizeVoiceState(current || {}));
-      logPlayingCommand('time_account_move_finished', { account: name, guildId, channelId: parsed.channelId, ok: !!result.ok, error: result.error ? redact(result.error).slice(0, 500) : null }, result.ok ? 'info' : 'warn');
-      return result;
-    } catch (error) {
-      const failure = { name, ok: false, attempted: true, channelId: parsed.channelId, error: error?.message || 'Voice move failed unexpectedly' };
-      logPlayingCommand('time_account_move_finished', { account: name, guildId, channelId: parsed.channelId, ok: false, error: redact(failure.error).slice(0, 500) }, 'error');
-      return failure;
-    }
-  });
-  const failed = results.filter((result) => !result.ok);
-  if (failed.length) {
-    logPlayingCommand('time_move_batch_failed', {
-      guildId, channelId: parsed.channelId, accountCount: accounts.length,
-      succeeded: results.filter((result) => result.ok).map((result) => result.name),
-      failures: failed.map(({ name, error }) => ({ account: name, error: redact(error || 'unknown').slice(0, 500) })),
-    }, 'error');
-    const movedNames = new Set(results.filter((result) => result.ok || result.attempted || String(result.channelId || '') === String(parsed.channelId)).map((result) => result.name));
-    const rollbackResults = await mapWithConcurrency(previousLocations.filter((item) => movedNames.has(item.name)), AUTOMATION_CONCURRENCY, async (item) => {
-      try {
-        return item.channelId
-          ? await moveAccount(item.name, item.guildId, item.channelId, normalizeVoiceState(item.voiceState))
-          : await requestVoiceLeave(item.name, item.guildId);
-      } catch (error) { return { name: item.name, ok: false, error: error?.message || 'Rollback failed unexpectedly' }; }
-    });
-    for (const saved of tasks) if (!saved.wasPaused) setRotationAccountPaused(saved.task, saved.account, false);
-    const rollbackFailures = rollbackResults.filter((result) => !result.ok);
-    logPlayingCommand('time_rollback_finished', {
-      guildId, channelId: parsed.channelId,
-      attemptedAccounts: rollbackResults.map((result) => result.name),
-      failures: rollbackFailures.map(({ name, error }) => ({ account: name, error: redact(error || 'unknown').slice(0, 500) })),
-    }, rollbackFailures.length ? 'error' : 'warn');
-    timedRoomOverride = null;
-    persistAutomationTasks();
-    const detail = `تعذر نقل ${failed.map((item) => item.name || 'حساب').join(', ')} إلى الروم`;
-    if (rollbackFailures.length) console.error(`[time-command] rollback incomplete accounts=${rollbackFailures.map((item) => item.name || 'unknown').join(',')}`);
-    return { ok: false, error: `${detail}${rollbackFailures.length ? `؛ فشل إرجاع ${rollbackFailures.map((item) => item.name || 'حساب').join(', ')}` : ''}` };
+  for (const { name, ok: moved, error } of moves) {
+    if (moved) continue;
+    // This account goes on as if there had been no `time`.
+    skipped.push({ name, error: redact(error || 'Voice move failed') });
+    resumeTimedRoomTasks(session, name);
+    const back = await returnFromTimedRoom(session, name);
+    if (!back.ok) logPlayingCommand('time_account_not_returned', { account: name, error: redact(back.error || '') }, 'warn');
+    detachTimedRoomAccount(name);
   }
+  if (timedRoomOverride !== session) return { ok: false, skipped, error: 'No account could enter this room' };
   session.startedAt = Date.now();
-  session.endsAt = session.startedAt + parsed.durationMs;
-  session.timer = setTimeout(() => finishTimedRoomOverride('expired').catch((error) => console.warn('[time-command] restore failed:', redact(error?.message || error))), Math.max(0, session.endsAt - Date.now()));
-  session.timer.unref?.();
-  timedRoomOverride = session;
+  session.endsAt = session.startedAt + durationMs;
+  scheduleTimedRoomEnd(session);
   persistAutomationTasks();
-  logPlayingCommand('time_started', { guildId, channelId: parsed.channelId, durationMs: parsed.durationMs, accountCount: accounts.length, accounts });
-  console.log(`[time-command] started durationMs=${parsed.durationMs} guild=${guildId} channel=${parsed.channelId} accounts=${accounts.length}`);
-  return { ok: true, accounts: accounts.length, channelId: parsed.channelId, endsAt: session.endsAt };
+  emitTimedRoom();
+  logPlayingCommand('time_started', { guildId, channelId, durationMs, accounts: session.accounts, skipped });
+  return { ok: true, accounts: [...session.accounts], skipped, channelId, endsAt: session.endsAt };
 }
 function persistedAccountPaused(task, name) {
   return task?.accountPauseState?.[name] === true
@@ -2022,7 +2023,7 @@ function attachRotationRunner(task, { beforeStep = null } = {}) {
     await runRotationStep(task, dueAccounts, { beforeStep });
   };
 }
-async function runRotationStep(task, accounts, { beforeStep = null, event = 'task.completed' } = {}) {
+async function runRotationStep(task, accounts, { beforeStep = null, event = 'task.completed', byHand = false } = {}) {
   const runToken = Number(task.runToken || 0);
   const isCurrent = () => task.active !== false && Number(task.runToken || 0) === runToken;
   const canMove = (name) => isCurrent() && (task.accounts || []).includes(name) && !rotationAccountPaused(task, name);
@@ -2037,7 +2038,7 @@ async function runRotationStep(task, accounts, { beforeStep = null, event = 'tas
       let result = skipped(name);
       try {
         if (canMove(name) && (!beforeStep || await beforeStep(name, () => canMove(name)))) {
-          result = await moveRotationAccount(name, task, rotationPreferredChannel(name, task, index, randomTargets?.get(name)), { runToken });
+          result = await moveRotationAccount(name, task, rotationPreferredChannel(name, task, index, randomTargets?.get(name)), { runToken, byHand });
         }
       } catch (error) { result = { name, ok: false, error: error?.message || String(error) }; }
       if (!canMove(name)) return skipped(name);
@@ -2070,7 +2071,7 @@ function attachStateCycleRunner(task, { beforeStep = null } = {}) {
     await runStateCycleStep(task, { beforeStep });
   };
 }
-async function runStateCycleStep(task, { beforeStep = null, worker = advanceStateCycleAccount, event = 'task.completed' } = {}) {
+async function runStateCycleStep(task, { beforeStep = null, worker = advanceStateCycleAccount, event = 'task.completed', byHand = false } = {}) {
   const runToken = Number(task.runToken || 0);
   const isCurrent = () => task.active !== false && Number(task.runToken || 0) === runToken;
   const canApply = (name) => isCurrent() && (task.accounts || []).includes(name) && !rotationAccountPaused(task, name);
@@ -2084,7 +2085,7 @@ async function runStateCycleStep(task, { beforeStep = null, worker = advanceStat
       try {
         if (canApply(name) && (!beforeStep || await beforeStep(name, () => canApply(name)))) {
           if (task.manualHolds) delete task.manualHolds[name];
-          result = await worker(task, name, runToken);
+          result = await worker(task, name, runToken, { byHand });
         }
       } catch (error) { result = { name, ok: false, error: error?.message || String(error) }; }
       if (!canApply(name)) return skipped(name);
@@ -2102,14 +2103,20 @@ async function runStateCycleStep(task, { beforeStep = null, worker = advanceStat
   }
   return results;
 }
-async function advanceStateCycleAccount(task, name, runToken = Number(task.runToken || 0)) {
+async function advanceStateCycleAccount(task, name, runToken = Number(task.runToken || 0), { byHand = false } = {}) {
   // The state is chosen once: a retry repeats it instead of jumping to another.
   const index = nextStateIndex(task.states, task.stateHistory?.[name] || []);
   task.accountPendingStateIdx = { ...(task.accountPendingStateIdx || {}), [name]: index };
   const result = await withResultRetry(async () => {
     await waitForRoomMoves(name);
-    return withAccountLock(name, () => executeStateForAccount(name, task, task.states[index], runToken));
+    const allowMedia = byHand ? goAheadOfMediaStart(name) : () => {};
+    return withAccountLock(name, () => {
+      allowMedia();
+      return executeStateForAccount(name, task, task.states[index], runToken);
+    });
   });
+  // The user's own action ended this start; that is not a failure of the task.
+  if (result.cancelled) return { ...result, skipped: true };
   if (result.ok && (task.accounts || []).includes(name)) {
     recordSuccessfulCycleState(task, name, index, true);
     task.currentIdx = index;
@@ -2127,6 +2134,7 @@ function stopAutomationTask(type, id, reason = 'manual') {
   if (!task) return false;
   task.active = false;
   task.runToken = Number(task.runToken || 0) + 1;
+  if (type === 'cycle') for (const name of task.accounts || []) endMediaStartOfCycle(task, name);
   clearTimeout(task.timer);
   task.timer = null;
   collection.delete(String(id));
@@ -2178,6 +2186,7 @@ function setRotationAccountPaused(task, name, paused) {
     if (operation && String(operation.guildId) === String(task.guildId)) {
       const invalidation = beginAccountOperation(name, task.guildId, 'automation-paused');
       endAccountOperation(invalidation);
+      cancelMediaStart(name);
     }
   } else {
     current.delete(name);
@@ -2206,7 +2215,7 @@ function setRotationAccountPaused(task, name, paused) {
   persistAutomationTasks();
   return { ok: true, paused: !!paused, taskId: task.id, account: name };
 }
-async function resumeRotationAccount(task, name) {
+async function resumeRotationAccount(task, name, flags = {}) {
   const wasPaused = rotationAccountPaused(task, name);
   const result = setRotationAccountPaused(task, name, false);
   if (!result.ok || !wasPaused || task.running || task.initializing) return result;
@@ -2214,7 +2223,7 @@ async function resumeRotationAccount(task, name) {
   // `on` command behavior; subsequent rotations use a fresh full interval.
   task.running = true;
   try {
-    const moved = recordTaskResult(task, await moveRotationAccount(name, task, rotationResumeChannel(name, task)));
+    const moved = recordTaskResult(task, await moveRotationAccount(name, task, rotationResumeChannel(name, task), { flags, byHand: true }));
     if (!rotationAccountPaused(task, name)) task.accountNextAt[name] = Date.now() + task.intervalMs;
     syncRotationTaskNextAt(task);
     result.move = moved;
@@ -2224,6 +2233,90 @@ async function resumeRotationAccount(task, name) {
     persistAutomationTasks();
   }
   return result;
+}
+// `off` takes an account out of voice and pauses its automation; `on` brings it
+// back to the same room and continues. The room belongs to the Discord user, so
+// it survives a rename and a restart, and needs no automation task.
+function restoreRoomsBeforeOff(records) {
+  for (const { userId, guildId, channelId, voiceState } of Array.isArray(records) ? records : []) {
+    if (userId && guildId && channelId) roomsBeforeOff.set(String(userId), { guildId: String(guildId), channelId: String(channelId), voiceState: normalizeVoiceState(voiceState) });
+  }
+}
+function automationTasksForAccount(name) {
+  return [...rotationTasksForAccount(name), ...[...stateCycles.values()].filter((task) => task.active !== false && (task.accounts || []).includes(name))];
+}
+async function turnAccountOff(name, client) {
+  const tasks = automationTasksForAccount(name);
+  for (const task of tasks) setRotationAccountPaused(task, name, true);
+  const stillOff = await applyHumanStepPause(
+    name,
+    'offStep',
+    500,
+    () => tasks.every((task) => task.active === false || rotationAccountPaused(task, name))
+  );
+  if (!stillOff) return { ok: false, error: 'The automation of this account was resumed before it left its room' };
+  const results = await Promise.all(voiceGuildIds(name).map((guildId) => requestVoiceLeave(name, guildId)));
+  // A second `off` finds no room; the one from the first stays saved.
+  const room = results.find((result) => result.channelId);
+  if (room) roomsBeforeOff.set(String(client.user.id), { guildId: String(room.guildId), channelId: String(room.channelId), voiceState: normalizeVoiceState(room.voiceState) });
+  persistAutomationTasks();
+  const failed = results.find((result) => !result.ok);
+  if (failed) return { ok: false, error: failed.error || 'Discord did not confirm leaving the voice room' };
+  // While the Gateway reconnects the leave is queued. The command is accepted.
+  return { ok: true, queued: results.some((result) => result.deferred) };
+}
+async function turnAccountOn(name, client) {
+  const rotationTasks = rotationTasksForAccount(name);
+  const tasks = automationTasksForAccount(name);
+  const paused = tasks.filter((task) => rotationAccountPaused(task, name));
+  const userId = String(client.user.id);
+  // Older versions saved the room in the state cycle instead.
+  const saved = roomsBeforeOff.get(userId) || tasks.map((task) => task.resumeVoiceByAccount?.[name]).find((room) => room?.channelId) || null;
+  // An account that was put into a room since `off` stays there.
+  const current = currentVoiceRoom(client);
+  if (!tasks.length && !current && !saved) return { ok: false, error: 'Nothing to turn on: this account has no paused automation and no room saved by off' };
+  if (paused.length && rotationTasks.length > 1) return { ok: false, error: 'This account is in several room rotations; stop all but one first' };
+  if (paused.length && new Set(tasks.map((task) => String(task.guildId))).size > 1) return { ok: false, error: 'The automation tasks of this account are in different servers; stop one of them first' };
+  const [rotation] = rotationTasks;
+  const resumesRotation = !!rotation && paused.includes(rotation);
+  if (resumesRotation && !await waitForRotationIdle(rotation)) return { ok: false, error: 'The room rotation did not finish its current move in time; send on again' };
+  if (rotation ? resumesRotation : paused.length > 0) {
+    const canResume = await applyHumanStepPause(
+      name,
+      'onStep',
+      750,
+      () => !timedRoomAccountLocked(name) && (rotation ? [rotation] : tasks).some((task) => task.active !== false)
+    );
+    if (!canResume) return { ok: false, error: 'The automation of this account changed before it was resumed' };
+  }
+  // The state cycle continues first, so that entering the room applies its state.
+  for (const task of paused) if (task !== rotation) setRotationAccountPaused(task, name, false);
+  const flags = { selfMute: !!saved?.voiceState?.selfMute, selfDeaf: !!saved?.voiceState?.selfDeaf };
+  const target = current || saved;
+  let result = { ok: true };
+  if (resumesRotation) {
+    const resumed = await resumeRotationAccount(rotation, name, flags);
+    result = resumed.move || resumed;
+    if (result.ok && (rotation.active === false || rotationAccountPaused(rotation, name))) result = { ok: false, error: 'The automation of this account changed before it was resumed' };
+  } else if (target) {
+    result = await withResultRetry(() => moveAccount(name, target.guildId, target.channelId, { ...flags, keepVoiceFlags: true, operationType: 'cycle', byHand: true }));
+  }
+  if (!result.ok) {
+    // Do not leave it half resumed: `on` can be sent again.
+    for (const task of paused) setRotationAccountPaused(task, name, true);
+    return { ok: false, error: result.error || 'The account could not enter its voice room' };
+  }
+  roomsBeforeOff.delete(userId);
+  for (const task of tasks) if (task.resumeVoiceByAccount) delete task.resumeVoiceByAccount[name];
+  persistAutomationTasks();
+  // A camera or stream chosen by hand comes back too. One that belongs to a
+  // state cycle is already restored by the move.
+  const mediaKind = saved?.voiceState?.selfStream ? 'go-live' : saved?.voiceState?.selfVideo ? 'camera' : null;
+  const room = currentVoiceRoom(client);
+  if (mediaKind && !current && room && !activeStateCycleForAccount(name, room.guildId)) {
+    scheduleMediaRecovery(name, { guildId: room.guildId, channelId: room.channelId, mediaKind, desiredState: normalizeVoiceState(saved.voiceState) }, 'the account was turned on again');
+  }
+  return { ok: true };
 }
 async function waitForRotationIdle(task, timeoutMs = 30_000) {
   const deadline = Date.now() + timeoutMs;
@@ -2292,12 +2385,12 @@ async function startDiscordAccountRotation(client, message, account, rawIds) {
     if (!canProceedFirstMove) {
       return { ok: false, error: 'تم استبدال هذه المهمة بأمر rot أحدث' };
     }
-    let roomResult = await moveRotationAccount(account, rotation, rotationPreferredChannel(account, rotation, 0));
+    let roomResult = await moveRotationAccount(account, rotation, rotationPreferredChannel(account, rotation, 0), { byHand: true });
     if (abandonIfSuperseded()) return { ok: false, error: 'تم استبدال هذه المهمة بأمر rot أحدث' };
     // If off/on crossed the first move, retry once when the account is now
     // resumed; if it is still paused, preserve the task rather than deleting it.
     if (roomResult.skipped && !rotationAccountPaused(rotation, account)) {
-      roomResult = await moveRotationAccount(account, rotation, rotationPreferredChannel(account, rotation, 0));
+      roomResult = await moveRotationAccount(account, rotation, rotationPreferredChannel(account, rotation, 0), { byHand: true });
       if (abandonIfSuperseded()) return { ok: false, error: 'تم استبدال هذه المهمة بأمر rot أحدث' };
     }
     const roomPaused = rotationAccountPaused(rotation, account);
@@ -2353,6 +2446,41 @@ async function startDiscordAccountRotation(client, message, account, rawIds) {
   }
 }
 
+// Discord only shows ✅ or ❌. The reason is kept here for the dashboard.
+const recentCommands = [];
+function recordCommand({ messageId, command, account = null, ok, ignored = false, error = null, skipped = [] }) {
+  if (ignored && recentCommands.some((item) => item.messageId === messageId)) return; // several accounts hear the same message
+  const record = {
+    id: crypto.randomUUID(), messageId, at: Date.now(), command: redact(command).slice(0, 180), account, ok: !!ok, ignored,
+    error: error ? redact(error).slice(0, 500) : null, skipped: skipped.slice(0, 50).map((item) => ({ name: item.name, error: redact(item.error || '').slice(0, 300) })),
+  };
+  recentCommands.unshift(record);
+  recentCommands.splice(20);
+  emitLive('command.finished', { record });
+}
+function connectedAccountName(userId) {
+  return [...clients.entries()].find(([, entry]) => userId && String(entry?.client?.user?.id || '') === String(userId))?.[0] || null;
+}
+function commandSettings() {
+  const channelId = String(process.env.DISCORD_COMMAND_CHANNEL_ID || '').trim();
+  const channel = channelId ? [...clients.values()].map((entry) => entry.client?.channels?.cache?.get?.(channelId)).find(Boolean) : null;
+  return {
+    prefix: String(process.env.DISCORD_COMMAND_PREFIX || '').trim(),
+    channelId, channelName: channel?.name || null,
+    owners: String(process.env.DISCORD_COMMAND_OWNERS || '').split(/[\s,]+/).filter(Boolean).length,
+  };
+}
+async function runDiscordCommand(command, { client, message, account }) {
+  if (/^time(?:\s|$)/.test(command)) return startTimedRoomOverride(client, message, parseTimedRoomCommand(command));
+  if (command === 'start') return startAllPlayingSessions().results.length ? { ok: true } : { ok: false, error: 'No Playing setup is saved yet' };
+  if (command === 'stop') { stopAllPlayingSessions(); return { ok: true }; }
+  const conflict = timedRoomConflict([account]);
+  if (conflict) return { ok: false, error: conflict };
+  if (command === 'off') return turnAccountOff(account, client);
+  if (command === 'on') return turnAccountOn(account, client);
+  return startDiscordAccountRotation(client, message, account, command.replace(/^rot\s*/, ''));
+}
+
 async function handlePlayingDiscordCommand(client, message) {
   const command = playingCommandText(message);
   const isRotationCommand = command === 'on' || command === 'off';
@@ -2384,6 +2512,8 @@ async function handlePlayingDiscordCommand(client, message) {
   const configuredChannel = String(process.env.DISCORD_COMMAND_CHANNEL_ID || '').trim();
   if (configuredChannel && String(message.channel?.id || '') !== configuredChannel) {
     logPlayingCommand('ignored', { ...commandContext, reason: 'channel_mismatch', expectedChannelId: configuredChannel }, 'warn');
+    const account = connectedAccountName(authorId);
+    if (account) recordCommand({ messageId: messageKey, command, account, ok: false, ignored: true, error: 'Sent outside the channel set in DISCORD_COMMAND_CHANNEL_ID' });
     const mismatchKey = `${String(message.author?.id || 'unknown')}:${String(message.channel?.id || 'unknown')}:${configuredChannel}`;
     const lastLoggedAt = channelMismatchLogs.get(mismatchKey) || 0;
     if (Date.now() - lastLoggedAt >= 60_000) {
@@ -2415,6 +2545,8 @@ async function handlePlayingDiscordCommand(client, message) {
     // Global Playing commands and timed room overrides require an explicit owner allow-list.
     if (!authorId || !owners.includes(authorId)) {
       logPlayingCommand('ignored', { ...commandContext, reason: 'owner_not_allowlisted', configuredOwnerCount: owners.length }, 'warn');
+      const account = connectedAccountName(authorId);
+      if (account) recordCommand({ messageId: messageKey, command, account, ok: false, ignored: true, error: 'Its Discord ID is not in DISCORD_COMMAND_OWNERS' });
       const mismatchKey = `${authorId || 'unknown'}:${command}`;
       const lastLoggedAt = ownerMismatchLogs.get(mismatchKey) || 0;
       if (Date.now() - lastLoggedAt >= 60_000) {
@@ -2435,268 +2567,47 @@ async function handlePlayingDiscordCommand(client, message) {
   }
   // Acknowledge before waiting behind another command or UI automation start.
   const processingReaction = await reactToPlayingCommand(message, '⏳', command, messageKey);
-  if (isTimedRoomCommand && startupRestorePromise) {
-    const restoreWaitStartedAt = Date.now();
-    try {
-      await startupRestorePromise;
-      commandContext.targetAccountIds = [...new Set([...clients.values()]
-        .map((entry) => String(entry?.client?.user?.id || ''))
-        .filter(Boolean))];
-    } catch (error) {
-      const reason = `تعذرت استعادة الحسابات عند بدء التشغيل: ${redact(error?.message || error)}`;
-      logPlayingCommand('time_startup_restore_failed', { ...commandContext, error: reason }, 'error');
-      if (processingReaction && typeof processingReaction === 'object' && processingReaction.users?.remove) {
-        try { await processingReaction.users.remove(client.user); }
-        catch (removeError) { logPlayingCommand('processing_reaction_remove_failed', { ...commandContext, error: redact(removeError?.message || removeError).slice(0, 500) }, 'warn'); }
-      }
-      const failedReaction = await reactToPlayingCommand(message, '❌', command, messageKey);
-      logPlayingCommand('execution_finished', {
-        ...commandContext, accepted: false, finalReactionAdded: !!failedReaction,
-        reason, durationMs: Date.now() - restoreWaitStartedAt,
-      }, 'error');
-      return true;
-    }
-  }
-  let releaseCommandLock = () => {};
-  try {
-    releaseCommandLock = isTimedRoomCommand
-      ? await acquireAutomationCommandLocks([...clients.keys(), rotationAccount, TIMED_ROOM_LIFECYCLE_LOCK])
-      : isSelfAutomationCommand ? await acquireAutomationCommandLock(rotationAccount) : () => {};
-  } catch (error) {
-    logPlayingCommand('lock_failed', { ...commandContext, account: rotationAccount, error: redact(error?.message || error).slice(0, 500) }, 'error');
-    await reactToPlayingCommand(message, '❌', command, messageKey);
-    return true;
-  }
-  try {
+  const removeReaction = async (reaction) => {
+    if (typeof reaction?.users?.remove !== 'function') return;
+    try { await reaction.users.remove(client.user); }
+    catch (error) { logPlayingCommand('reaction_remove_failed', { ...commandContext, account: rotationAccount, error: redact(error?.message || error).slice(0, 500) }, 'warn'); }
+  };
   const executionStartedAt = Date.now();
-  logPlayingCommand('execution_started', { ...commandContext, account: rotationAccount, processingReactionAdded: !!processingReaction });
-  console.log(`[playing-command] accepted command=${command} author=${authorId} listener=${String(client?.user?.id || 'unknown')} sessions=${playingSessions.size}`);
-  let accepted = true;
-  let resultReason = 'completed';
-  let selfDisconnectRequested = false;
+  let releaseCommandLock = () => {};
+  let result;
   try {
     if (isTimedRoomCommand) {
-      const parsed = parseTimedRoomCommand(command);
-      const result = await startTimedRoomOverride(client, message, parsed);
-      accepted = result.ok;
-      if (!result.ok) {
-        resultReason = result.error || 'timed_room_rejected';
-        console.log(`[time-command] rejected account=${rotationAccount} error=${result.error}`);
-      }
-    } else if (isSelfDisconnectCommand) {
-      selfDisconnectRequested = true;
-    } else if ((isRotationCommand || isRotationSetupCommand) && timedRoomAccountLocked(rotationAccount)) {
-      accepted = false;
-      resultReason = 'timed_room_override_active';
-      console.log(`[playing-command] rejected command=${command} account=${rotationAccount}; timed room override is active`);
-    } else if (isRotationSetupCommand) {
-      const result = await startDiscordAccountRotation(client, message, rotationAccount, command.replace(/^rot\s*/, ''));
-      accepted = result.ok;
-      if (!result.ok) {
-        resultReason = result.error || 'rotation_setup_rejected';
-        console.log(`[playing-command] rot rejected account=${rotationAccount} error=${result.error}`);
-      }
-    } else if (isRotationCommand) {
-      const rotationTasks = rotationTasksForAccount(rotationAccount);
-      const cycleTasks = [...stateCycles.values()].filter((task) => task.active !== false && (task.accounts || []).includes(rotationAccount));
-      const automationTasks = [...rotationTasks, ...cycleTasks];
-      if (command === 'off') {
-        const pauseResults = automationTasks.map((task) => setRotationAccountPaused(task, rotationAccount, true));
-        accepted = pauseResults.every((result) => result.ok);
-        if (!accepted) resultReason = 'one_or_more_automation_tasks_failed_to_pause';
-        if (accepted) {
-          const stillOff = await applyHumanStepPause(
-            rotationAccount,
-            'offStep',
-            500,
-            () => automationTasks.every((task) => task.active === false || rotationAccountPaused(task, rotationAccount))
-          );
-          if (!stillOff) {
-            accepted = false;
-            resultReason = 'off_cancelled_by_state_change';
-          }
-        }
-        if (accepted) {
-          const guildIds = new Set(automationTasks.map((task) => String(task.guildId || '')).filter(Boolean));
-          for (const session of voiceSessions.values()) {
-            if (session.name === rotationAccount && session.guildId) guildIds.add(String(session.guildId));
-          }
-          for (const guild of client?.guilds?.cache?.values?.() || []) {
-            const guildId = String(guild?.id || '');
-            if (guildId && readGatewayVoiceState(client, guildId)?.channelId) guildIds.add(guildId);
-          }
-          for (const pending of pendingVoiceLeaves.values()) {
-            if (pending.name === rotationAccount) guildIds.add(String(pending.guildId));
-          }
-          const leaveResults = await Promise.all([...guildIds].map(async (guildId) => ({
-            guildId,
-            result: await requestVoiceLeave(rotationAccount, guildId),
-          })));
-          for (const { guildId, result } of leaveResults) {
-            if (!result.channelId) continue;
-            for (const task of cycleTasks) {
-              if (String(task.guildId) !== guildId) continue;
-              task.resumeVoiceByAccount ||= {};
-              task.resumeVoiceByAccount[rotationAccount] = {
-                guildId,
-                channelId: result.channelId,
-                voiceState: result.voiceState || {},
-              };
-            }
-          }
-          persistAutomationTasks();
-          accepted = leaveResults.every(({ result }) => result.ok);
-          if (!accepted) resultReason = 'one_or_more_voice_leaves_failed';
-          const deferred = leaveResults.filter(({ result }) => result.ok && result.deferred);
-          const failed = leaveResults.filter(({ result }) => !result.ok);
-          if (deferred.length) console.log(`[playing-command] off accepted with queued gateway leave account=${rotationAccount} guilds=${deferred.map(({ guildId }) => guildId).join(',')}`);
-          if (failed.length) console.warn(`[playing-command] off paused automation but leave failed account=${rotationAccount} errors=${failed.map(({ guildId, result }) => `${guildId}:${result.error || 'leave not confirmed'}`).join(' | ')}`);
-          if (!automationTasks.length && !leaveResults.length) console.log(`[playing-command] off already complete account=${rotationAccount}; no automation or voice session`);
-        }
-      } else if (!automationTasks.length) {
-        accepted = false;
-        resultReason = 'no_active_automation_tasks';
-        console.log(`[playing-command] on rejected account=${rotationAccount}; no active automation tasks to resume`);
-      } else if (automationTasks.every((task) => !rotationAccountPaused(task, rotationAccount))) {
-        accepted = true;
-        console.log(`[playing-command] on already active account=${rotationAccount} rotations=${rotationTasks.length} stateCycles=${cycleTasks.length}`);
-      } else if (rotationTasks.length > 1) {
-        accepted = false;
-        resultReason = 'ambiguous_multiple_rotations';
-        console.log(`[playing-command] on rejected account=${rotationAccount} ambiguous rotations=${rotationTasks.length} stateCycles=${cycleTasks.length}`);
-      } else if (rotationTasks.length === 1 && cycleTasks.some((task) => String(task.guildId || '') !== String(rotationTasks[0].guildId || ''))) {
-        accepted = false;
-        resultReason = 'automation_guild_mismatch';
-        console.log(`[playing-command] on rejected account=${rotationAccount} automation guilds do not match`);
-      } else if (!rotationTasks.length) {
-        const cycleGuildIds = [...new Set(cycleTasks.map((task) => String(task.guildId || '')).filter(Boolean))];
-        const resumeTargets = cycleTasks
-          .map((task) => task.resumeVoiceByAccount?.[rotationAccount])
-          .filter((target) => target?.channelId);
-        const targetKeys = [...new Set(resumeTargets.map((target) => `${target.guildId}:${target.channelId}`))];
-        if (cycleGuildIds.length !== 1 || targetKeys.length > 1) {
-          accepted = false;
-          resultReason = 'ambiguous_state_cycle_resume_target';
-          console.log(`[playing-command] on rejected account=${rotationAccount} ambiguous state-cycle resume guilds=${cycleGuildIds.length} targets=${targetKeys.length}`);
-        } else {
-          const guildId = cycleGuildIds[0];
-          const current = readGatewayVoiceState(client, guildId);
-          const target = resumeTargets[0] || (current?.channelId ? { guildId, channelId: current.channelId, voiceState: current } : null);
-          if (!target?.channelId) {
-            accepted = false;
-            resultReason = 'no_saved_voice_room_for_resume';
-            console.log(`[playing-command] on rejected account=${rotationAccount} no voice room saved for state-cycle resume`);
-          } else {
-            const canResumeCycleOnly = await applyHumanStepPause(
-              rotationAccount,
-              'onStep',
-              750,
-              () => !timedRoomAccountLocked(rotationAccount) && cycleTasks.some((task) => task.active !== false && stateCycles.get(task.id) === task)
-            );
-            if (!canResumeCycleOnly) {
-              accepted = false;
-              resultReason = 'on_aborted_during_human_delay';
-            } else {
-            const moved = await moveAccount(rotationAccount, guildId, target.channelId, {
-              ...normalizeVoiceState(target.voiceState || current || {}),
-              operationType: 'cycle',
-            });
-            accepted = moved.ok;
-            if (!accepted) resultReason = moved.error || 'voice_move_failed';
-            if (accepted) {
-              for (const task of cycleTasks) {
-                if (stateCycles.get(task.id) === task) {
-                  if (rotationAccountPaused(task, rotationAccount)) setRotationAccountPaused(task, rotationAccount, false);
-                  if (task.resumeVoiceByAccount) delete task.resumeVoiceByAccount[rotationAccount];
-                }
-              }
-              persistAutomationTasks();
-            }
-            }
-          }
-        }
-      } else {
-        let result = { ok: true };
-        const rotationTask = rotationTasks[0];
-        const wasRotationPaused = rotationTask && rotationAccountPaused(rotationTask, rotationAccount);
-        if (wasRotationPaused && (rotationTask.running || rotationTask.initializing)) {
-          const idle = await waitForRotationIdle(rotationTask);
-          if (!idle || rotations.get(rotationTask.id) !== rotationTask) {
-            result = { ok: false, error: 'Rotation did not finish its current move before the resume timeout' };
-          }
-        }
-        if (wasRotationPaused && result.ok) {
-          const canResumeRotation = await applyHumanStepPause(
-            rotationAccount,
-            'onStep',
-            750,
-            () => !timedRoomAccountLocked(rotationAccount) && (!rotationTask || rotations.get(rotationTask.id) === rotationTask)
-          );
-          if (!canResumeRotation) {
-            result = { ok: false, error: 'on_aborted_during_human_delay' };
-          } else {
-            result = await resumeRotationAccount(rotationTask, rotationAccount);
-          }
-        }
-        const rotationStillCurrent = !rotationTask || rotations.get(rotationTask.id) === rotationTask;
-        const rotationRemainsResumed = !rotationTask || !rotationAccountPaused(rotationTask, rotationAccount);
-        accepted = rotationStillCurrent && rotationRemainsResumed && result.ok && (!result.move || result.move.ok === true);
-        if (!accepted) resultReason = result.error || result.move?.error || 'rotation_resume_failed';
-        if (!accepted) console.warn(`[playing-command] on resume failed account=${rotationAccount} error=${result.error || result.move?.error || 'rotation is no longer active or remains paused'}`);
-        if (!accepted && wasRotationPaused && rotationStillCurrent && !rotationAccountPaused(rotationTask, rotationAccount)) {
-          // Do not leave the room task half-resumed when its immediate move fails.
-          setRotationAccountPaused(rotationTask, rotationAccount, true);
-        }
-        if (accepted) {
-          for (const task of cycleTasks) {
-            if (stateCycles.get(task.id) === task && rotationAccountPaused(task, rotationAccount)) {
-              setRotationAccountPaused(task, rotationAccount, false);
-            }
-            if (accepted && task.resumeVoiceByAccount) delete task.resumeVoiceByAccount[rotationAccount];
-          }
-          persistAutomationTasks();
-        }
-      }
-    } else if (command === 'start') startAllPlayingSessions();
-    else stopAllPlayingSessions();
-  } catch (error) {
-    accepted = false;
-    resultReason = redact(error?.message || error).slice(0, 500) || 'execution_exception';
-    logPlayingCommand('execution_error', { ...commandContext, account: rotationAccount, error: resultReason }, 'error');
-    console.warn(`[playing-command] execution failed command=${command} account=${rotationAccount || 'n/a'}:`, redact(error?.message || error));
-  }
-  if (processingReaction && typeof processingReaction === 'object' && processingReaction.users?.remove) {
-    try { await processingReaction.users.remove(client.user); }
-    catch (error) {
-      logPlayingCommand('processing_reaction_remove_failed', {
-        ...commandContext, account: rotationAccount,
-        error: redact(error?.message || error).slice(0, 500),
-      }, 'warn');
-      console.warn(`[playing-command] unable to remove processing reaction command=${command}:`, redact(error?.message || error));
+      // Every account must be known before the locks are taken.
+      await startupRestorePromise?.catch(() => {});
+      releaseCommandLock = await acquireAutomationCommandLocks([...clients.keys(), TIMED_ROOM_LIFECYCLE_LOCK]);
+    } else if (isSelfAutomationCommand) releaseCommandLock = await acquireAutomationCommandLock(rotationAccount);
+    logPlayingCommand('execution_started', { ...commandContext, account: rotationAccount, processingReactionAdded: !!processingReaction });
+    try {
+      // The account cannot react any more once it is disconnected.
+      result = isSelfDisconnectCommand ? { ok: true } : await runDiscordCommand(command, { client, message, account: rotationAccount });
+    } catch (error) {
+      result = { ok: false, error: redact(error?.message || error).slice(0, 500) || 'The command failed unexpectedly' };
+      logPlayingCommand('execution_error', { ...commandContext, account: rotationAccount, error: result.error }, 'error');
     }
-  }
-  let finalReaction = await reactToPlayingCommand(message, accepted ? '✅' : '❌', command, messageKey);
-  if (selfDisconnectRequested && accepted) {
-    let result;
-    try { result = await disconnectAccountFromSelfCommand(rotationAccount, authorId); }
-    catch (error) { result = { ok: false, error: redact(error?.message || error).slice(0, 500) }; }
-    accepted = !!result?.ok;
-    if (!accepted) {
-      resultReason = result?.error || 'self_disconnect_failed';
-      if (finalReaction && typeof finalReaction === 'object' && finalReaction.users?.remove) {
-        try { await finalReaction.users.remove(client.user); }
-        catch (error) { logPlayingCommand('final_reaction_remove_failed', { ...commandContext, error: redact(error?.message || error).slice(0, 500) }, 'warn'); }
+    await removeReaction(processingReaction);
+    let finalReaction = await reactToPlayingCommand(message, result.ok ? '✅' : '❌', command, messageKey);
+    if (result.ok && result.skipped?.length) await reactToPlayingCommand(message, '⚠️', command, messageKey);
+    if (isSelfDisconnectCommand) {
+      try { result = await disconnectAccountFromSelfCommand(rotationAccount, authorId); }
+      catch (error) { result = { ok: false, error: redact(error?.message || error).slice(0, 500) }; }
+      if (!result.ok) {
+        await removeReaction(finalReaction);
+        finalReaction = await reactToPlayingCommand(message, '❌', command, messageKey);
       }
-      finalReaction = await reactToPlayingCommand(message, '❌', command, messageKey);
     }
-  }
-  logPlayingCommand('execution_finished', {
-    ...commandContext, account: rotationAccount, accepted,
-    finalReactionAdded: !!finalReaction,
-    reason: accepted ? 'completed' : resultReason,
-    durationMs: Date.now() - executionStartedAt,
-  }, accepted ? 'info' : 'warn');
-  return true;
+    logPlayingCommand('execution_finished', {
+      ...commandContext, account: rotationAccount, accepted: !!result.ok,
+      finalReactionAdded: !!finalReaction,
+      reason: result.ok ? 'completed' : result.error || 'rejected',
+      durationMs: Date.now() - executionStartedAt,
+    }, result.ok ? 'info' : 'warn');
+    recordCommand({ messageId: messageKey, command, account: rotationAccount || connectedAccountName(authorId), ok: result.ok, error: result.ok ? null : result.error, skipped: result.skipped });
+    return true;
   } finally {
     releaseCommandLock();
   }
@@ -3098,6 +3009,8 @@ function scheduleMediaRecovery(name, target, reason) {
         const requested = { ...current, ...(observed || {}), ...(target.desiredState || {}), ...expected };
         mediaDesired.set(name, { guildId: target.guildId, channelId: target.channelId, mediaKind: target.mediaKind });
         const result = await startSyntheticStream(name, target.guildId, target.mediaKind, requested);
+        // Ended by a room move. If that leaves the account in this room, the media is still wanted.
+        if (result.cancelled && pendingRoomMoves.has(name)) scheduleMediaRecovery(name, target, reason);
         if (result.ok) {
           const restored = voiceSessions.get(sessionKey(name, target.guildId));
           if (restored) Object.assign(restored, { selfVideo: target.mediaKind === 'camera', selfStream: target.mediaKind === 'go-live', updatedAt: Date.now() });
@@ -3121,6 +3034,7 @@ function scheduleMediaRecovery(name, target, reason) {
       logMediaEvent('error', 'media.restart_failed', { account: name, guildId: target.guildId, channelId: target.channelId, error: error?.message || String(error) });
     }
   }, delayMs);
+  restartTimer.mediaKind = target.mediaKind;
   pendingMediaRestarts.set(name, restartTimer);
 }
 function scheduleMediaRestart(name, active, reason, error = reason) {
@@ -3547,7 +3461,7 @@ function mediaJoinDiagnostics(client, streamer, guildId, channelId, events = {})
   diagnostics.failureHints = voiceFailureHints(diagnostics);
   return diagnostics;
 }
-async function joinMediaVoiceWithDiagnostics(client, streamer, guildId, channelId, timeoutMs, context) {
+async function joinMediaVoiceWithDiagnostics(client, streamer, guildId, channelId, timeoutMs, context, isCurrent = () => true) {
   const events = { voiceState: 0, voiceServer: 0, rawVoiceState: 0, rawVoiceServer: 0, voiceEventGuildMismatch: 0, voiceEventChannelMismatch: 0, samples: [] };
   const onRaw = (packet) => {
     if (!['VOICE_STATE_UPDATE', 'VOICE_SERVER_UPDATE'].includes(packet?.t)) return;
@@ -3585,6 +3499,7 @@ async function joinMediaVoiceWithDiagnostics(client, streamer, guildId, channelI
     // The library does not report a refused socket; it just never gets ready.
     const refused = new Promise((_, reject) => {
       refusalTimer = setInterval(() => {
+        if (!isCurrent()) { reject(new Error('Media start cancelled by a newer account operation')); return; }
         if (streamer.voiceConnection?._closed !== true) return;
         closeReason ||= 'no close code';
         reject(new Error(`Discord closed the media voice connection (${closeReason})`));
@@ -3592,6 +3507,7 @@ async function joinMediaVoiceWithDiagnostics(client, streamer, guildId, channelI
     });
     return await withTimeout(Promise.race([streamer.joinVoice(guildId, channelId), refused]), timeoutMs, 'Dedicated media voice connection timed out');
   } catch (error) {
+    if (!isCurrent()) throw error;
     const diagnostics = mediaJoinDiagnostics(client, streamer, guildId, channelId, events);
     logMediaEvent('error', 'media.join.diagnostics_failed', { ...context, error: error?.message || String(error), diagnostics });
     const waiting = [];
@@ -3615,11 +3531,12 @@ async function joinMediaVoiceWithDiagnostics(client, streamer, guildId, channelI
 // Discord hands out voice-server details only when an account enters a room. An
 // account that is already inside gets none, and the media handshake would wait
 // for a VOICE_SERVER_UPDATE that never comes. So it leaves and comes back.
-async function enterRoomWithStreamer(client, streamer, guildId, channelId, voiceFlags, context) {
+async function enterRoomWithStreamer(client, streamer, guildId, channelId, voiceFlags, context, isCurrent = () => true) {
   const { account } = context;
   beginRoomMove(account);
   let left = null;
   try {
+    if (!isCurrent()) throw new Error('Media start cancelled by a newer account operation');
     const room = currentVoiceRoom(client);
     if (room) {
       left = await sendVoiceOpConfirmed(client, room.guildId, null, {}, 3000);
@@ -3627,7 +3544,7 @@ async function enterRoomWithStreamer(client, streamer, guildId, channelId, voice
       if (!left.ok) throw new Error(`Could not re-enter the voice room for media: ${left.error}`);
       await new Promise((resolve) => setTimeout(resolve, 350));
     }
-    return await joinMediaVoiceWithDiagnostics(client, streamer, guildId, channelId, MEDIA_JOIN_TIMEOUT_MS, context);
+    return await joinMediaVoiceWithDiagnostics(client, streamer, guildId, channelId, MEDIA_JOIN_TIMEOUT_MS, context, isCurrent);
   } catch (error) {
     // A failed handshake must not cost the account its room.
     if (left?.ok && !currentVoiceRoom(client) && getClient(account) === client) {
@@ -3962,6 +3879,7 @@ function voiceConnectionChannelId(connection) {
   return connection?.channel?.id ?? connection?.channelId ?? connection?.channel_id ?? null;
 }
 async function startSyntheticStream(name, guildId, mediaKind = 'go-live', desiredState = null) {
+  if (actionsAheadOfMedia.has(String(name))) return { ok: false, cancelled: true, error: 'Media start cancelled by a newer account operation' };
   const generation = Number(mediaRunGenerations.get(name) || 0);
   const sequence = ++mediaStartSequence;
   let queue = mediaStartQueues.get(name);
@@ -3973,6 +3891,46 @@ async function startSyntheticStream(name, guildId, mediaKind = 'go-live', desire
     processMediaStartQueue(name);
   });
   return result;
+}
+// The account stays locked while a camera or Go Live connects: up to 20 seconds
+// per attempt. What the user asks for next must not wait for that.
+function cancelMediaStart(name) {
+  if (!mediaStartQueues.has(name)) return;
+  mediaRunGenerations.set(name, Number(mediaRunGenerations.get(name) || 0) + 1);
+  cancelQueuedGlobalMediaStartsForAccount(name);
+}
+// A camera or Go Live that a state cycle asked for ends with that cycle: one that
+// is still connecting, and the next try of one that failed. A live one stays on,
+// and so does everything the user chose by hand since.
+function endMediaStartOfCycle(task, name) {
+  if (rotationAccountPaused(task, name) || task.manualHolds?.[name]) return;
+  clearTimeout(pendingMediaRestarts.get(name));
+  pendingMediaRestarts.delete(name);
+  mediaRestartAttempts.delete(name);
+  cancelMediaStart(name);
+}
+// Ends the start in progress and holds back new ones until the returned function
+// is called, which the action does as soon as it has the account for itself.
+function goAheadOfMediaStart(name) {
+  const key = String(name);
+  actionsAheadOfMedia.set(key, (actionsAheadOfMedia.get(key) || 0) + 1);
+  cancelMediaStart(key);
+  let waiting = true;
+  return () => {
+    if (!waiting) return;
+    waiting = false;
+    const remaining = actionsAheadOfMedia.get(key) - 1;
+    if (remaining > 0) actionsAheadOfMedia.set(key, remaining);
+    else actionsAheadOfMedia.delete(key);
+  };
+}
+// Whether a requested voice state replaces the camera or Go Live that is being
+// started. Asking for the same one again, or ending another mode, does not.
+function replacesMediaStart(name, requestedState) {
+  const kind = mediaStartQueues.get(name)?.current?.mediaKind || accountOperations.get(operationKey(name))?.mediaKind;
+  if (!kind) return false;
+  const flag = kind === 'camera' ? 'selfVideo' : 'selfStream';
+  return Object.values(requestedState).includes(true) ? requestedState[flag] !== true : requestedState[flag] === false;
 }
 function cancelQueuedGlobalMediaStartsForAccount(name) {
   const currentGeneration = Number(mediaRunGenerations.get(name) || 0);
@@ -4040,6 +3998,7 @@ async function processMediaStartQueue(name) {
   try {
     while (queue.items.length) {
       const item = queue.items.shift();
+      queue.current = item;
       let result;
       const startedAt = Date.now();
       logMediaEvent('info', 'media.queue_start', { sequence: item.sequence, account: item.name, guildId: item.guildId, mediaKind: item.mediaKind, queueDepth: queue.items.length });
@@ -4291,7 +4250,7 @@ async function startSyntheticStreamUnqueued(name, guildId, mediaKind = 'go-live'
       };
       stage = 'join-voice';
       logMediaEvent('info', 'media.join.start', { account: name, guildId, channelId: session.channelId, mediaKind, attempt, timeoutMs: MEDIA_JOIN_TIMEOUT_MS });
-      await enterRoomWithStreamer(client, streamer, guildId, session.channelId, { selfMute: !!session.selfMute, selfDeaf: false }, { account: name, mediaKind, attempt });
+      await enterRoomWithStreamer(client, streamer, guildId, session.channelId, { selfMute: !!session.selfMute, selfDeaf: false }, { account: name, mediaKind, attempt }, isCurrentRun);
       if (!isCurrentRun()) throw new Error('Media start cancelled by a newer account operation');
       logMediaEvent('info', 'media.join.ready', { account: name, guildId, channelId: session.channelId, mediaKind, attempt });
       controller = new AbortController();
@@ -4412,7 +4371,7 @@ async function moveRotationAccount(name, task, preferredChannelId, opts = {}) {
     attemptedChannels.push(channelId);
     // A rotation decides the room and nothing else. Mute, deafen, camera and Go
     // Live stay as they are; a state cycle or the user changes those.
-    result = await withResultRetry(() => moveAccount(name, task.guildId, channelId, { keepVoiceFlags: true, operationType: 'rotation', isCurrent: canContinue }));
+    result = await withResultRetry(() => moveAccount(name, task.guildId, channelId, { ...opts.flags, keepVoiceFlags: true, operationType: 'rotation', isCurrent: canContinue, byHand: opts.byHand }));
     if (!canContinue()) return interrupted();
     if (result.ok) {
       task.accountTargets = { ...(task.accountTargets || {}), [name]: channelId };
@@ -4443,6 +4402,7 @@ function removeAccountFromAutomationTasks(name, taskTypes = ['rotation', 'cycle'
         const invalidation = beginAccountOperation(name, task.guildId, 'automation-replaced');
         endAccountOperation(invalidation);
       }
+      if (taskType === 'cycle') endMediaStartOfCycle(task, name);
       forgetTaskAccount(task, name);
       changed = true;
       if (!task.accounts.length) stopAutomationTask(taskType, id, 'no accounts remaining');
@@ -4497,11 +4457,6 @@ function expectedMediaStateIsPresent(actual, channelId, mediaKind) {
   if (mediaKind === 'camera') return actual.selfVideo === true && actual.selfStream !== true && actual.selfDeaf !== true;
   if (mediaKind === 'go-live') return actual.selfStream === true && actual.selfVideo !== true && actual.selfDeaf !== true;
   return false;
-}
-function voiceStateMatchesExpected(actual, expected) {
-  if (!actual?.channelId || !expected) return false;
-  return ['selfMute', 'selfDeaf', 'selfVideo', 'selfStream']
-    .every((key) => expected[key] === undefined || !!actual[key] === !!expected[key]);
 }
 async function watchdogRotation(task, account) {
   const client = getClient(account);
@@ -4613,15 +4568,13 @@ function markTokenChanged(name, token, error) {
   const previous = clients.get(name);
   const savedKey = findCaseInsensitiveKey(savedAccountRecords, name);
   const failedKey = findCaseInsensitiveKey(failedAccountRecords, name);
-  if (previous?.token && previous.token !== token) return false;
+  const ownToken = previous?.token || savedAccountRecords.get(savedKey)?.token;
+  if (ownToken && connectionTokenKey(ownToken) !== connectionTokenKey(token)) return false;
   if (!previous && !savedKey && !failedKey) return false;
   cancelAccountOperation(name);
-  stopTasksForAccount(name);
-  detachTimedRoomAccount(name);
-  playingSessions.delete(name);
-  persistPlayingSessions();
+  // Like every other account that is offline, it keeps its room, its tasks and
+  // its Playing setup, and continues with them when it is linked again.
   stopSyntheticStream(name, { leaveVoice: true });
-  removeSessionsForAccount(name);
   try { previous?.client?.destroy?.(); } catch {}
   clearConnectedAccountCache(name);
   clients.delete(name);
@@ -4647,7 +4600,7 @@ async function discordPreflightError(response) {
   let body = null;
   try { body = await response.json(); } catch {}
   const error = new Error(status === 401
-    ? 'Invalid Discord token: Discord rejected the token or it was revoked'
+    ? 'Discord rejected the token or it was revoked'
     : (typeof body?.message === 'string' && body.message) || `Discord token preflight failed (HTTP ${status})`);
   error.status = status;
   if (body && typeof body === 'object') error.rawError = body;
@@ -4668,13 +4621,15 @@ function isPermanentConnectionError(error) {
   const status = Number(error?.status || error?.statusCode || error?.httpStatus || 0);
   return status >= 400 && status < 500 && status !== 408 && status !== 429;
 }
-function connectionFailureMessage(error) {
+function connectionFailureMessage(error, { saved = false } = {}) {
+  const refused = isPermanentConnectionError(error);
+  const next = !saved ? '' : refused ? ' الحساب ما زال محفوظًا.' : ' الحساب محفوظ، ويُعاد الاتصال به تلقائيًا.';
   if (discordErrorKind(error) === 'rate-limit') {
     const waitMs = discordRetryAfterMs(error);
-    return `Discord يحد من محاولات الاتصال حاليًا. تم الاحتفاظ بالتوكن دون حذفه؛ ${waitMs > 0 ? `انتظر نحو ${Math.ceil(waitMs / 1000)} ثانية` : 'انتظر قليلًا'} ثم أعد المحاولة.`;
+    return `Discord يحد من محاولات الاتصال حاليًا؛ ${waitMs > 0 ? `انتظر نحو ${Math.ceil(waitMs / 1000)} ثانية` : 'انتظر قليلًا'} ثم أعد المحاولة.${next}`;
   }
   const detail = discordErrorDetails(error, 'Unknown connection error').slice(0, 400);
-  return `${isPermanentConnectionError(error) ? 'رفض Discord الاتصال' : 'فشل اتصال مؤقت مع Discord'}: ${detail}. تم الاحتفاظ بالحساب والتوكن دون اعتباره ملغى.`;
+  return `${refused ? 'رفض Discord الاتصال' : 'فشل اتصال مؤقت مع Discord'}: ${detail}.${next}`;
 }
 function rememberGatewaySession(accountName, client) {
   if (!client?.sessionId) return;
@@ -4714,7 +4669,7 @@ async function connectOneWithRetry(token, name) {
       await new Promise((resolve) => setTimeout(resolve, delay));
     }
   }
-  const finalName = String(name || '').trim().slice(0, 48) || `account-${clients.size + 1}`;
+  const finalName = offlineSavedAccountName(null, normalizedToken) || String(name || '').trim().slice(0, 48) || `account-${clients.size + 1}`;
   const kind = discordErrorKind(lastError);
   if (kind === 'invalid-credential') {
     markTokenChanged(finalName, normalizedToken, lastError);
@@ -4725,8 +4680,37 @@ async function connectOneWithRetry(token, name) {
     recordFailedAccount(finalName, normalizedToken, verificationError, 'verification-required');
     throw verificationError;
   }
-  recordFailedAccount(finalName, normalizedToken, lastError, kind === 'rate-limit' ? 'rate-limited' : 'connection-failed');
-  throw new Error(connectionFailureMessage(lastError));
+  recordFailedAccount(finalName, normalizedToken, lastError, kind === 'rate-limit' ? 'rate-limited' : isPermanentConnectionError(lastError) ? 'connection-refused' : 'connection-failed');
+  throw new Error(connectionFailureMessage(lastError, { saved: !!findCaseInsensitiveKey(savedAccountRecords, finalName) }));
+}
+// A saved account that could not connect for a passing reason (an outage, a rate
+// limit) is tried again after a few minutes, then less often, up to once an hour.
+// Otherwise it would stay offline until the next restart.
+const accountRetry = { timer: null, rounds: 0 };
+function accountsToRetry() {
+  return [...savedAccountRecords.values()].filter(({ name }) => !clients.has(name)
+    && ['connection-failed', 'rate-limited'].includes(failedAccountRecords.get(name)?.status));
+}
+function scheduleAccountRetry() {
+  if (accountRetry.timer) return;
+  if (!accountsToRetry().length) { accountRetry.rounds = 0; return; }
+  accountRetry.timer = setTimeout(async () => {
+    await retryOfflineAccounts();
+    accountRetry.timer = null;
+    scheduleAccountRetry();
+  }, Math.min(60 * 60_000, ACCOUNT_RETRY_MS * 2 ** Math.min(accountRetry.rounds, 6)));
+  accountRetry.timer.unref?.();
+  accountRetry.rounds += 1;
+}
+async function retryOfflineAccounts() {
+  for (const { name, token } of accountsToRetry()) {
+    const release = await acquireAutomationCommandLock(TIMED_ROOM_LIFECYCLE_LOCK);
+    try {
+      // While the "time" command holds every account in one room, none is added.
+      if (!timedRoomOverride && !clients.has(name)) await connectOneWithRetry(token, name);
+    } catch (error) { console.warn(`[accounts] ${name} is still offline:`, redact(error.message)); }
+    finally { release(); }
+  }
 }
 function rotationControlledAccounts(guildId) {
   const controlled = new Set();
@@ -5395,10 +5379,17 @@ function enterVoiceRoom(client, guildId, channelId, flags = {}, timeoutMs = 6000
     confirmOmittedFalseFlags: ['selfVideo', 'selfStream'],
   }, timeoutMs);
 }
+// byHand: the user asked for this move, so it does not wait for a camera or Go
+// Live that is still connecting. Scheduled moves do.
 async function moveAccount(name, guildId, channelId, opts = {}) {
   beginRoomMove(name);
-  try { return await withAccountLock(name, () => moveAccountLocked(name, guildId, channelId, opts)); }
-  finally { endRoomMove(name); }
+  const allowMedia = opts.byHand ? goAheadOfMediaStart(name) : () => {};
+  try {
+    return await withAccountLock(name, () => {
+      allowMedia();
+      return moveAccountLocked(name, guildId, channelId, opts);
+    });
+  } finally { endRoomMove(name); }
 }
 async function moveAccountLocked(name, guildId, channelId, opts = {}) {
   const client = getClient(name);
@@ -5449,7 +5440,7 @@ async function moveAccountLocked(name, guildId, channelId, opts = {}) {
       upsertSession(name, guildId, channelId, desired);
       return { name, ok: true, alreadyIn: true, stateUpdated: true, channelId };
     }
-    const keptMediaKind = opts.keepVoiceFlags && !cycleState ? syntheticStreams.get(name)?.mediaKind || null : null;
+    const keptMediaKind = opts.keepVoiceFlags && !cycleState ? syntheticStreams.get(name)?.mediaKind || pendingMediaRestarts.get(name)?.mediaKind || null : null;
     // A room change invalidates pending retries too, including when a failed
     // media start left no active Streamer object behind. Everything is closed
     // locally: another OP4 here would race the one that moves the account.
@@ -5548,6 +5539,10 @@ function renamePersistedAccount(oldName, newName) {
   if (timedRoomOverride?.accounts.includes(oldName)) {
     timedRoomOverride.accounts = timedRoomOverride.accounts.map((account) => account === oldName ? newName : account);
     for (const saved of timedRoomOverride.tasks) if (saved.account === oldName) saved.account = newName;
+    if (Object.hasOwn(timedRoomOverride.previousRooms, oldName)) {
+      timedRoomOverride.previousRooms[newName] = timedRoomOverride.previousRooms[oldName];
+      delete timedRoomOverride.previousRooms[oldName];
+    }
   }
   for (const [key, session] of [...voiceSessions.entries()]) {
     if (session.name !== oldName) continue;
@@ -5618,8 +5613,8 @@ async function connectOne(token, name) {
   const tokenConnectionKey = connectionTokenKey(normalizedToken);
   const requestedNameKey = finalName.toLocaleLowerCase();
   const existing = [...clients.entries()].find(([, entry]) => String(entry.token || '').trim().toLowerCase() === normalizedToken.toLowerCase());
-  if (existing) throw connectionConflict(`Duplicate token: already connected as ${existing[0]}`);
-  if (connectingTokens.has(tokenConnectionKey)) throw connectionConflict('Duplicate token: connection already in progress');
+  if (existing) throw connectionConflict(`This token is already connected as ${existing[0]}`);
+  if (connectingTokens.has(tokenConnectionKey)) throw connectionConflict('This token is already being connected');
   if (requestedNameKey && connectingAccountNames.has(requestedNameKey)) {
     throw connectionConflict(`Connection already in progress for account ${finalName}`);
   }
@@ -5681,6 +5676,14 @@ async function connectOne(token, name) {
   if (sameUser) {
     try { await client.destroy?.(); } catch {}
     throw connectionConflict(`هذا الحساب متصل مسبقًا باسم "${sameUser[0]}"؛ لا يمكن تشغيل نفس الحساب مرتين`);
+  }
+  // An account that was offline continues its saved entry, also with a new token.
+  // Without this it would be listed a second time, next to its settings.
+  const savedName = offlineSavedAccountName(client.user?.id, normalizedToken);
+  if (savedName) {
+    const keepsName = !finalName || /^account-\d+$/i.test(finalName);
+    if (keepsName || !renamePersistedAccount(savedName, finalName)) finalName = savedName;
+    savedAccountRecords.set(finalName, { ...savedAccountRecords.get(finalName), token: normalizedToken });
   }
   const generatedAlias = /^account-\d+$/i.test(finalName);
   if (!finalName || generatedAlias) {
@@ -6039,6 +6042,7 @@ app.get('/api/events', (req, res) => {
 });
 app.get('/api/accounts/health', (_req, res) => ok(res, { accounts: [...clients.entries()].map(([name, entry]) => accountHealth(name, entry)) }));
 app.get('/api/discord/clients', (_req, res) => ok(res, { clients: buildClientSnapshots() }));
+app.get('/api/discord/commands', (_req, res) => ok(res, { settings: commandSettings(), timedRoom: timedRoomSnapshot(), recent: recentCommands }));
 app.get('/api/dashboard/snapshot', (_req, res) => ok(res, { clients: buildClientSnapshots(), sessions: buildVoiceSessionSnapshots() }));
 function accountLimitMessage() {
   return `وصلت إلى الحد الحالي (${limit} حسابًا). يُرجى دفع 20$ لزيادة الحد إلى ${limit + 10} حسابًا.`;
@@ -6660,7 +6664,7 @@ async function disconnectAccountFromSelfCommand(name, requesterId) {
   if (timedRoomAccountLocked(accountName)) {
     const restored = await finishTimedRoomOverride('account-self-disconnect');
     logPlayingCommand('self_disconnect_ended_timed_override', {
-      account: accountName, ok: !!restored?.ok, failures: restored?.failures?.length || 0,
+      account: accountName, ok: !!restored?.ok, failures: restored?.skipped?.length || 0,
     }, restored?.ok ? 'info' : 'warn');
   }
   if (typeof entry.client.destroy !== 'function') {
@@ -6679,6 +6683,7 @@ async function disconnectAccountFromSelfCommand(name, requesterId) {
   }
   cancelAccountOperation(accountName);
   stopTasksForAccount(accountName);
+  if (roomsBeforeOff.delete(accountId)) persistAutomationTasks();
   replaceProfileRotationAccount(accountName, null);
   stopSyntheticStream(accountName, { leaveVoice: true });
   removeSessionsForAccount(accountName);
@@ -6798,7 +6803,7 @@ app.post('/api/playing/delete', (req, res) => {
 async function joinRoomByHand(name, guildId, channelId, flags = {}) {
   // Choosing mute or deafen on entry also replaces the current cycle state.
   if (flags.selfMute || flags.selfDeaf) holdStateCyclesAfterManualState(name);
-  const result = await withResultRetry(() => moveAccount(name, guildId, channelId, flags));
+  const result = await withResultRetry(() => moveAccount(name, guildId, channelId, { ...flags, byHand: true }));
   if (!result.ok) return result;
   const rotationNextAt = holdRotationsAfterManualMove(name, channelId);
   return rotationNextAt === null ? result : { ...result, rotationNextAt };
@@ -6818,7 +6823,9 @@ app.post('/api/voice/join', async (req, res) => {
   } finally { release(); }
 });
 async function requestVoiceLeave(name, guildId) {
+  const allowMedia = goAheadOfMediaStart(name);
   return withAccountLock(name, async () => {
+    allowMedia();
     const client = getClient(name);
     if (!client) return { name, ok: false, error: 'Account is not connected' };
     const key = sessionKey(name, guildId);
@@ -6925,8 +6932,10 @@ app.post('/api/voice/state', async (req, res) => {
         // Accounts in a room rotation are included: a rotation decides the room,
         // and keeps the mode chosen here when it moves the account.
         const result = await withResultRetry(async () => {
+          const allowMedia = replacesMediaStart(name, requestedState) ? goAheadOfMediaStart(name) : () => {};
           await waitForRoomMoves(name);
           return withAccountLock(name, async () => {
+            allowMedia();
             const guildId = requestedGuildId || voiceGuildIds(name)[0];
             if (!guildId) return { name, ok: false, error: 'Account is not currently in a voice channel' };
             if (requestedState.selfVideo !== undefined || requestedState.selfStream !== undefined) clearPrimaryMediaFailure(name);
@@ -7022,7 +7031,7 @@ app.post('/api/voice/rotation/start', async (req, res) => {
     emitLive('task.started', { id: task.id, taskType: 'rotation', initializing: true, accounts: task.accounts });
     // Entering a room can take seconds per account; the browser gets its answer
     // now and follows the progress through live events.
-    runRotationStep(task, [...task.accounts], { event: 'task.initialized' })
+    runRotationStep(task, [...task.accounts], { event: 'task.initialized', byHand: true })
       .catch((error) => logMediaEvent('error', 'automation.rotation_initialization_failed', { id: task.id, guildId, error: error?.message || String(error) }));
     return ok(res, { id: task.id, started: true, initializing: true, accounts: task.accounts, summary: { total: accounts.length, ok: 0, failed: 0, skipped: 0, pending: accounts.length, retries: 0 } });
   } finally { releaseCommandLocks(); }
@@ -7091,7 +7100,7 @@ app.post('/api/voice/task/add-accounts', async (req, res) => {
     return conflict ? { name, available: false, reason: conflict } : automationAccountCheck(name, task, type);
   });
   const rejected = checks.filter((item) => !item.available);
-  if (rejected.length) return fail(res, new Error(rejected.map((item) => `${item.name}: ${item.reason}`).join('؛ ')), 409, { rejected });
+  if (rejected.length) return fail(res, new Error(rejected.map((item) => `${item.name}: ${item.reason}`).join(' | ')), 409, { rejected });
   const added = [];
   task.addingAccounts = true;
   try {
@@ -7113,8 +7122,8 @@ app.post('/api/voice/task/add-accounts', async (req, res) => {
         task.accountPauseState ||= {};
         task.accountPauseState[name] = false;
         const result = type === 'rotation'
-          ? await moveRotationAccount(name, task, rotationPreferredChannel(name, task, task.accounts.length - 1))
-          : await advanceStateCycleAccount(task, name);
+          ? await moveRotationAccount(name, task, rotationPreferredChannel(name, task, task.accounts.length - 1), { byHand: true })
+          : await advanceStateCycleAccount(task, name, task.runToken, { byHand: true });
         if (!result.ok) {
           forgetTaskAccount(task, name);
           return fail(res, new Error(`${name}: ${result.error || 'تعذر تشغيل الحساب'}`), 409, { added, failed: { name, ...result } });
@@ -7162,7 +7171,7 @@ app.post('/api/voice/state-cycle/start', async (req, res) => {
     emitLive('task.started', { id: task.id, taskType: 'cycle', initializing: true, accounts: task.accounts });
     // Camera and Go Live start one after another through the media queue, which
     // can take minutes for many accounts; the request does not wait for that.
-    runStateCycleStep(task, { event: 'task.initialized' })
+    runStateCycleStep(task, { event: 'task.initialized', byHand: true })
       .catch((error) => logMediaEvent('error', 'state_cycle.initialization_failed', { taskId: task.id, error: error?.message || String(error) }));
     return ok(res, { id: task.id, started: true, initializing: true, summary: { total: accounts.length, ok: 0, failed: 0, pending: accounts.length } });
   } finally { releaseCommandLocks(); }
@@ -7251,6 +7260,7 @@ async function restoreStartupState() {
       catch (error) { failures.push(`${part}: ${error?.message || error}`); }
     };
     await restore('queued voice leaves', () => restorePendingVoiceLeaves(savedTasks.pendingVoiceLeaves));
+    await restore('rooms before off', () => restoreRoomsBeforeOff(savedTasks.roomsBeforeOff));
     await restore('accounts', () => restoreSavedAccounts());
     await restore('automation tasks', () => restoreAutomationTasks(savedTasks));
     await restore('timed room', () => restoreTimedRoomOverride(savedTasks.timedRoomOverride));
@@ -8247,4 +8257,4 @@ Object.assign(module.exports, { isInvalidCredentialError, isInvalidCredentialClo
 Object.assign(module.exports, { markTokenChanged });
 Object.assign(module.exports, { normalizeDiscordTokenInput, connectionTokenKey, formatDiscordConnectionError });
 Object.assign(module.exports, { watchdogRotation, wakePlaying, loginLibrarySupportsDave, waitForMediaSource, createAccountStreamer, closeStreamer, keyBelongsToAccount });
-Object.assign(module.exports, { listDataFiles, renameAccountRecordMap, removeAccountRecordByName, uniqueSavedAccountName, renamePersistedAccount, forgetPersistedAccount, persistConnectedAccounts });
+Object.assign(module.exports, { listDataFiles, renameAccountRecordMap, removeAccountRecordByName, uniqueSavedAccountName, renamePersistedAccount, forgetPersistedAccount, persistConnectedAccounts, retryOfflineAccounts });

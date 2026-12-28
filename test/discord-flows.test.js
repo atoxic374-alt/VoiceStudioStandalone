@@ -5,108 +5,17 @@
 const { after, before, describe, test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const http = require('node:http');
-const os = require('node:os');
 const path = require('node:path');
-const { FakeDiscord, Client } = require('./helpers/fake-discord');
-
-const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-studio-flows-'));
-Object.assign(process.env, {
-  DATA_DIR, VOICE_STUDIO_DISABLE_AUTH: 'true', API_WRITE_LIMIT_PER_MINUTE: '100000', API_READ_LIMIT_PER_MINUTE: '100000',
-  DISCORD_REQUEST_GAP_MS: '0', VOICE_WATCHDOG_COOLDOWN_MS: '0',
-});
-
-const HUB = '700000000000000001'; // has a server tag
-const FRIENDS = '700000000000000002'; // has none
-const OWLS = '700000000000000003'; // has a server tag
-const LOUNGE = '700000000000000011';
-const GAMING = '700000000000000012';
-const MUSIC = '700000000000000013';
-const DUO = '700000000000000014'; // one person at most
-const STAFF = '700000000000000015'; // "guest" may not enter
-const CHAT = '700000000000000016';
-const MAJLIS = '700000000000000021';
-
-const discord = new FakeDiscord();
-discord.addGuild({ id: HUB, name: 'Falcon Hub', features: ['GUILD_TAGS'], tag: 'FLCN', badge: 'a1b2c3', channels: [
-  { id: LOUNGE, name: 'Lounge' }, { id: GAMING, name: 'Gaming' }, { id: MUSIC, name: 'Music' }, { id: DUO, name: 'Duo', user_limit: 1 },
-  { id: STAFF, name: 'Staff', denied: ['guest'] }, { id: CHAT, name: 'chat', type: 0 },
-] });
-discord.addGuild({ id: FRIENDS, name: 'Friends', channels: [{ id: MAJLIS, name: 'Majlis' }] });
-discord.addGuild({ id: OWLS, name: 'Night Owls', features: ['GUILD_TAGS'], tag: 'OWL', badge: 'ffee00', channels: [{ id: '700000000000000031', name: 'Night' }] });
-discord.addUser('guest', { guilds: [HUB] });
-discord.install();
-
-const server = require('../server');
+const app = require('./helpers/app');
+const { FakeDiscord, discord, server, get, post, connect, atDiscord, join, setState, nextStep, sleep, until, eventsOf } = app;
+const { HUB, FRIENDS, OWLS, LOUNGE, GAMING, MUSIC, DUO, STAFF, CHAT, MAJLIS } = app.places;
 const { clients, playingSessions, rotations, stateCycles, voiceSessions } = server;
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-async function until(check, what, timeoutMs = 5000) {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const value = await check();
-    if (value) return value;
-    if (Date.now() > deadline) assert.fail(`Timed out waiting for: ${what}`);
-    await sleep(10);
-  }
-}
 
-let httpServer;
-let base;
-async function call(method, url, body) {
-  const response = await fetch(base + url, { method, headers: { 'content-type': 'application/json', 'x-voice-studio': '1' }, body: body && JSON.stringify(body) });
-  return { status: response.status, ...await response.json() };
-}
-const get = (url) => call('GET', url);
-const post = (url, body = {}) => call('POST', url, body);
-
-/** Adds connected accounts without the login queue of the dashboard. */
-function connect(...names) {
-  for (const name of names) {
-    const user = discord.users.get(name) || discord.addUser(name, { guilds: [HUB, FRIENDS, OWLS] });
-    const client = new Client({ checkUpdate: false });
-    client.token = user.token;
-    discord.identify(client, user);
-    clients.set(name, { client, token: user.token, connectedAt: Date.now() });
-  }
-}
-/** The room and flags of the account, as Discord knows them. */
-function atDiscord(name) {
-  const state = discord.voice.get(discord.users.get(name).id);
-  return state ? { room: state.channel_id, mute: state.self_mute, deaf: state.self_deaf } : null;
-}
 const voiceRequestsOf = (name) => discord.voiceRequests.filter((request) => request.user === name);
 const requestsOf = (name, method) => discord.requests.filter((request) => request.user === name && (!method || request.method === method));
-const join = async (accounts, guildId, channelId, flags) => (await post('/api/voice/join', { accounts, guildId, channelId, ...flags })).results;
-async function setState(accounts, flags) {
-  const { operationId } = await post('/api/voice/state', { accounts, ...flags });
-  const operation = await until(async () => { const state = await get(`/api/voice/state/operations/${operationId}`); return !state.pending && state; }, 'the state change');
-  return operation.result.results;
-}
-/** Runs the next step of an automation task without waiting for its interval. */
-async function nextStep(task) {
-  task.nextAt = 1;
-  for (const name of task.accounts) if (task.accountNextAt) task.accountNextAt[name] = 1;
-  await task.runTick();
-}
-const events = [];
-const eventsOf = (type) => events.filter((event) => event.type === type);
 
-before(async () => {
-  server.liveEvents.on('event', (event) => events.push(event));
-  httpServer = http.createServer(server.app);
-  await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
-  base = `http://127.0.0.1:${httpServer.address().port}`;
-});
-after(async () => {
-  server.stopAllPlayingSessions('test');
-  for (const task of rotations.values()) await post('/api/voice/rotation/stop', { id: task.id });
-  for (const task of stateCycles.values()) await post('/api/voice/state-cycle/stop', { id: task.id });
-  await post('/api/profile/rotation/stop');
-  for (const { client } of clients.values()) client.destroy();
-  httpServer.closeAllConnections();
-  httpServer.close();
-  fs.rmSync(DATA_DIR, { recursive: true, force: true });
-});
+before(app.start);
+after(app.stop);
 
 describe('workflows with a simulated Discord', { concurrency: 32 }, () => {
   test('entering a room applies mute and deafen without the voice socket Discord refuses', async () => {
@@ -168,6 +77,84 @@ describe('workflows with a simulated Discord', { concurrency: 32 }, () => {
     assert.match(second.error, /returning/);
     assert.equal(clients.has('twin'), false);
     assert.equal(atDiscord('returning').room, LOUNGE);
+  });
+
+  test('an account whose token was refused continues with a new one: name, room, tasks and Playing setup', async () => {
+    connect('steady');
+    const user = discord.addUser('renewed', { guilds: [HUB] });
+    // As at Discord, a token starts with the id of its user.
+    const tokenOf = (part) => `${Buffer.from(user.id).toString('base64')}.${part}.x`;
+    const shown = async () => (await get('/api/dashboard/snapshot')).clients.filter(({ name, id }) => name === 'My account' || id === user.id || name.startsWith('renewed'));
+    user.token = tokenOf('old');
+    assert.equal((await post('/api/discord/connect', { name: 'My account', token: user.token })).success, true);
+    await post('/api/playing/save', { account: 'My account', guildId: HUB, channelId: CHAT, steps: [{ button: 'Not there' }], intervalMs: 60_000 });
+    await post('/api/playing/start', { accounts: ['My account'] });
+    const { id } = await post('/api/voice/rotation/start', { accounts: ['My account', 'steady'], guildId: HUB, channelIds: [LOUNGE, GAMING], intervalMs: 3_600_000 });
+    const task = rotations.get(id);
+    await until(() => !task.running && atDiscord('renewed') && atDiscord('steady'), 'the first step');
+    await setState(['My account'], { selfDeaf: true });
+    const before = atDiscord('renewed');
+
+    const { client } = clients.get('My account');
+    user.token = tokenOf('new');
+    client.emit('shardDisconnect', { code: 4004 }, 0);
+    const [offline] = await shown();
+    assert.equal(offline.health.credentialState, 'reauth-required');
+    assert.doesNotMatch(offline.health.lastError, /redacted/);
+    assert.equal(offline.voice, null);
+    assert.equal(atDiscord('renewed'), null);
+    await nextStep(task);
+    assert.equal(task.accountStatus['My account'].error, 'Account is not connected');
+    assert.equal(task.accountStatus.steady.ok, true, 'the others go on');
+
+    assert.equal((await post('/api/discord/connect', { token: user.token })).name, 'My account');
+    assert.deepEqual((await shown()).map((shownClient) => [shownClient.name, shownClient.id]), [['My account', user.id]], 'one entry, connected again');
+    const [saved] = server.loadAccounts().filter(({ name }) => name === 'My account');
+    assert.equal(saved.token, user.token);
+    await until(() => atDiscord('renewed'), 'the account to return to its room');
+    assert.deepEqual(atDiscord('renewed'), before);
+    assert.equal(playingSessions.get('My account')?.active, true);
+    await nextStep(task);
+    assert.equal(task.lastResults.every(({ ok }) => ok), true);
+    assert.notEqual(atDiscord('renewed').room, before.room, 'its rotation continues');
+  });
+
+  test('an offline account is not listed twice when it is linked again, and a wrong token does not touch it', async () => {
+    const user = discord.addUser('sleeper', { guilds: [HUB] });
+    const shown = async () => (await get('/api/dashboard/snapshot')).clients.filter(({ name }) => /sleeper|Night account/.test(name));
+    await post('/api/discord/connect', { name: 'Night account', token: user.token });
+    clients.get('Night account').client.destroy();
+    clients.delete('Night account'); // as after a restart during which Discord could not be reached
+
+    assert.equal((await post('/api/discord/connect', { name: 'Night account', token: 'not.the.token' })).success, false);
+    assert.equal((await shown())[0].health.credentialState, null, 'only its own token can be refused');
+
+    assert.equal((await post('/api/discord/connect', { token: user.token })).name, 'Night account');
+    assert.deepEqual((await shown()).map(({ name, id }) => [name, id]), [['Night account', user.id]]);
+
+    clients.get('Night account').client.destroy();
+    clients.delete('Night account');
+    assert.equal((await post('/api/discord/connect', { name: 'Day account', token: user.token })).name, 'Day account', 'a new name is used');
+    assert.deepEqual(await shown(), []);
+  });
+
+  test('an account that could not connect during an outage is tried again and returns to its room', async () => {
+    const user = discord.addUser('outage', { guilds: [HUB] });
+    let down = false;
+    discord.answers.push((request) => (down && request.user === 'outage' ? FakeDiscord.json(503, { message: 'Service Unavailable' }) : undefined));
+    await post('/api/discord/connect', { name: 'outage', token: user.token });
+    await join(['outage'], HUB, LOUNGE, { selfMute: true });
+    clients.get('outage').client.destroy();
+    clients.delete('outage');
+    discord.setVoice(user.id, null);
+
+    down = true;
+    assert.equal((await post('/api/discord/connect', { name: 'outage', token: user.token })).success, false);
+    assert.equal(clients.has('outage'), false);
+    down = false;
+    await server.retryOfflineAccounts();
+    await until(() => atDiscord('outage'), 'the account to return to its room');
+    assert.deepEqual(atDiscord('outage'), { room: LOUNGE, mute: true, deaf: false });
   });
 
   test('a room chosen by hand holds until the next step of the rotation', async () => {
@@ -316,12 +303,12 @@ describe('workflows with a simulated Discord', { concurrency: 32 }, () => {
   });
 
   test('the API answers every request as JSON', async () => {
-    const raw = async (url, body) => { const response = await fetch(base + url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-voice-studio': '1' }, body }); return [response.status, (await response.json()).success]; };
+    const raw = async (url, body) => { const response = await fetch(app.url(url), { method: 'POST', headers: { 'content-type': 'application/json', 'x-voice-studio': '1' }, body }); return [response.status, (await response.json()).success]; };
     assert.deepEqual(await raw('/api/voice/join', '{"accounts":'), [400, false]);
     assert.deepEqual(await raw('/api/voice/join', JSON.stringify({ text: 'x'.repeat(2e6) })), [413, false]);
     assert.deepEqual(await raw('/api/profile/media/upload', JSON.stringify({ kind: 'avatar', files: [], text: 'x'.repeat(2e6) })), [400, false], 'uploads may be larger');
     assert.equal((await get('/api/unknown')).status, 404);
-    fs.appendFileSync(path.join(DATA_DIR, 'media-events.log'), '{"event":"cut off\n{"event":"last"}\n');
+    fs.appendFileSync(path.join(app.DATA_DIR, 'media-events.log'), '{"event":"cut off\n{"event":"last"}\n');
     const { success, logs } = await get('/api/voice/media-logs');
     assert.equal(success, true, 'one damaged line must not hide the log');
     assert.ok(logs.some(({ event }) => event === 'last'));

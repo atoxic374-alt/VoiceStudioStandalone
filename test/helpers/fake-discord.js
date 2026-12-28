@@ -25,6 +25,8 @@ class FakeDiscord {
     this.requests = []; // every REST request the app sent
     this.answers = []; // (request) => Response | undefined, asked before the default answer
     this.voiceSockets = 0; // attempts to open the login library's voice socket
+    this.voiceEndpoint = 'voice.invalid:443'; // where cameras and streams connect to
+    this.messages = new Map(); // id -> message, with the reactions the app added
     this.counter = 0;
   }
 
@@ -83,13 +85,22 @@ class FakeDiscord {
     const restarted = previous?.client === client;
     if (restarted) this.setVoice(user.id, null, { silentFor: user.id });
     const shard = restarted ? previous.shard : {
-      id: 0, status: 0, ping: 10, checkReady() {}, destroy() { this.status = 4; }, removeAllListeners() {}, send: (packet) => this.receive(user, packet),
+      id: 0, status: 0, ping: 10, checkReady() {}, removeAllListeners() {}, send: (packet) => this.receive(user, packet),
+      destroy: () => {
+        shard.status = 4;
+        const session = this.online.get(user.id);
+        if (session?.shard !== shard) return;
+        // Another session of the same user goes on, with the room it is in.
+        if (previous?.shard.status === 0) this.online.set(user.id, previous); else this.online.delete(user.id);
+        if (this.voice.get(user.id)?.session_id === session.sessionId) this.setVoice(user.id, null);
+      },
     };
     const sessionId = `session-${++this.counter}`;
     this.online.set(user.id, { client, shard, sessionId, user });
     client.ws.shards.set(0, shard);
     client.ws.status = 0;
     client.readyAt ??= new Date();
+    client.rest.fetch = (url, init) => this.request(url, init);
     client.ws.handlePacket({ op: 0, t: 'READY', d: {
       user: this.userPayload(user), guilds: [...user.guilds].map((id) => this.guildPayload(this.guilds.get(id), user)), session_id: sessionId,
       private_channels: [], notes: {}, relationships: [], user_settings: {}, user_guild_settings: [], auth_session_id_hash: 'x',
@@ -103,6 +114,22 @@ class FakeDiscord {
     client.emit('raw', packet, 0);
     client.ws.emit(type, data, 0);
     client.ws.handlePacket(packet, shard);
+  }
+  /** A person writes in a text channel. Every connected account of that server receives the message. */
+  say(name, content, channelId) {
+    const author = this.users.get(name);
+    const guild = [...this.guilds.values()].find(({ channels }) => channels.some(({ id }) => id === channelId));
+    const { user, ...member } = this.memberPayload(author);
+    const message = { id: String(900000000000000000n + BigInt(++this.counter)), content, reactions: [] };
+    this.messages.set(message.id, message);
+    for (const session of [...this.online.values()]) {
+      if (!session.user.guilds.has(guild.id)) continue;
+      this.dispatch(session, 'MESSAGE_CREATE', {
+        id: message.id, channel_id: channelId, guild_id: guild.id, content, type: 0, timestamp: new Date().toISOString(), edited_timestamp: null,
+        author: user, member, mentions: [], mention_roles: [], attachments: [], embeds: [], components: [],
+      });
+    }
+    return message;
   }
   receive(user, packet) {
     if (packet?.op !== 4) return;
@@ -134,7 +161,7 @@ class FakeDiscord {
       for (const update of updates) if (session.user.guilds.has(update.guild_id)) this.dispatch(session, 'VOICE_STATE_UPDATE', { ...update });
     }
     if (next && previous?.channel_id !== next.channel_id) {
-      this.dispatch(this.online.get(userId), 'VOICE_SERVER_UPDATE', { guild_id: next.guild_id, token: `voice-${++this.counter}`, endpoint: 'voice.invalid:443' });
+      this.dispatch(this.online.get(userId), 'VOICE_SERVER_UPDATE', { guild_id: next.guild_id, token: `voice-${++this.counter}`, endpoint: this.voiceEndpoint });
     }
   }
 
@@ -163,6 +190,13 @@ class FakeDiscord {
       if (request.body.identity_enabled && (!guild?.tag || !user.guilds.has(guild.id))) return json(400, { message: 'Invalid Guild', code: 50055 });
       user.primaryGuild = guild ? { identity_enabled: true, identity_guild_id: guild.id, tag: guild.tag, badge: guild.badge } : { identity_enabled: false, identity_guild_id: null, tag: null, badge: null };
       return json(200, this.userPayload(user));
+    }
+    const [, messageId, emoji] = endpoint.match(/^\/channels\/\d+\/messages\/(\d+)\/reactions\/([^/]+)\/@me$/) || [];
+    if (this.messages.has(messageId)) {
+      const { reactions } = this.messages.get(messageId);
+      if (method === 'PUT') reactions.push(decodeURIComponent(emoji));
+      else reactions.splice(reactions.indexOf(decodeURIComponent(emoji)), 1);
+      return new Response(null, { status: 204 });
     }
     const guild = this.guilds.get(endpoint.match(/^\/guilds\/(\d+)\/profile$/)?.[1]);
     // Here "badge" is a number; the image hash has its own field.
