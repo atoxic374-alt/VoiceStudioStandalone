@@ -124,7 +124,7 @@ const PROFILE_CATALOG = [
  * next time the account connects (identity fields such as OS, locale, time zone and
  * device id are never changed).
  */
-const CATALOG_REVISION = 3;
+const CATALOG_REVISION = 4;
 
 function clamp(value, min, max) {
   if (!Number.isFinite(value)) return min;
@@ -727,9 +727,8 @@ class ClientProfileStore {
       this.catalog.find((entry) => entry.id === profileId) ||
       pool[parseInt(digest.slice(0, 8), 16) % pool.length];
     const { selectable: _selectable, ...picked } = base;
-    // إزاحة بسيطة في رقم البناء لكل حساب لإضفاء تباين طفيف ومتسق
-    const buildOffset = parseInt(digest.slice(8, 12), 16) % 250;
-    picked.clientBuildNumber = (Number(picked.clientBuildNumber) || 348920) + buildOffset;
+    // رقم البناء يُؤخذ من الكتالوج كما هو، دون إزاحة لكل حساب
+    picked.clientBuildNumber = Number(picked.clientBuildNumber) || 348920;
     return picked;
   }
 
