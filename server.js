@@ -4652,7 +4652,7 @@ async function warmUpDiscordCookies(accountName) {
 /** Asks Discord whose token this is: the cheapest way to see whether it is still accepted. */
 function requestTokenOwner(token, clientOptions) {
   const headers = Object.entries(clientOptions.http?.headers || {}).filter(([, value]) => value !== undefined);
-  return fetch('https://discord.com/api/v10/users/@me', {
+  return fetch('https://discord.com/api/v9/users/@me', {
     headers: { ...Object.fromEntries(headers), Authorization: token },
     signal: AbortSignal.timeout(DISCORD_PREFLIGHT_TIMEOUT_MS),
   });

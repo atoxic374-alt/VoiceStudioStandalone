@@ -313,3 +313,29 @@ test('a device whose profileId is missing from a newer catalog keeps its old cat
   assert.equal(replaced.profiles.devicesFromOlderCatalog().length, 1);
 });
 
+test('browser catalog matches late-2026 versions and skips the legacy pre-DAVE desktop profile on random picks', (t) => {
+  const edge = PROFILE_CATALOG.find((p) => p.id === 'win10-edge-131');
+  const firefox = PROFILE_CATALOG.find((p) => p.id === 'linux-firefox-133');
+  const safari = PROFILE_CATALOG.find((p) => p.id === 'macos-safari-18');
+  const desktop = PROFILE_CATALOG.find((p) => p.id === 'win10-discord-130');
+
+  assert.equal(edge.browserVersion, '159.0.4402.78');
+  assert.match(edge.browserUserAgent, /Edg\/159\.0\.0\.0/);
+  assert.equal(firefox.browserVersion, '162.0.2');
+  assert.match(firefox.browserUserAgent, /Firefox\/162\.0/);
+  assert.equal(safari.browserVersion, '27.0');
+  assert.equal(safari.osVersion, '27.3.1');
+  assert.match(safari.browserUserAgent, /Version\/27\.0/);
+  assert.equal(desktop.selectable, false);
+
+  const suite = createHumanBehaviorSuite({ dataDir: tempDir(t, 'dev-sim-selectable-') });
+  for (let i = 0; i < 60; i += 1) {
+    const profile = suite.profiles.getOrCreateProfile(`user-${i}`);
+    assert.notEqual(profile.profileId, 'win10-discord-130', 'random pick must skip pre-DAVE desktop profile');
+    assert.equal('selectable' in profile, false);
+  }
+  // Explicit profileId lookup still resolves the legacy desktop entry for existing stored devices.
+  const explicit = suite.profiles.getOrCreateProfile('legacy-explicit', { profileId: 'win10-discord-130' });
+  assert.equal(explicit.profileId, 'win10-discord-130');
+  assert.equal('selectable' in explicit, false);
+});

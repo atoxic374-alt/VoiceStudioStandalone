@@ -8,10 +8,14 @@ const DEFAULT_PROFILE_STORE_PATH = path.join(__dirname, 'discord-client-profiles
 
 // Values checked on 2026-12-28 (UTC) against public sources:
 //  - Chrome stable 160.0.8195.45 (Windows and macOS): Google Version History API.
+//  - Microsoft Edge stable 159.0.4402.78: Microsoft Edge Stable release notes (2026-12-21).
+//  - Firefox stable 162.0.2: Mozilla Firefox release notes (2026-12-21).
+//  - Safari 27.0 / macOS 27.3.1: Apple security releases & Safari release notes (2026-12).
 //  - Discord web build number 700817: BUILD_NUMBER in the discord.com/login page.
-// The web build number applies to every browser entry. Not checked, and kept as they were:
-// the Edge build, the Safari and Firefox versions, and the Discord desktop client version
-// with its build number (no public source reachable from here).
+// The web build number applies to every browser entry.
+// The legacy Discord desktop client entry (win10-discord-130: 1.0.9175 / Electron 33.2.0 /
+// build 348920) predates the March 2026 DAVE E2EE requirement and is kept only for backwards
+// compatibility with existing stored devices (selectable: false excludes it from random picks).
 // The id names a device family, not a version. Stored devices find their entry by id.
 const PROFILE_CATALOG = [
   {
@@ -34,10 +38,9 @@ const PROFILE_CATALOG = [
     os: 'Windows',
     osVersion: '10',
     browser: 'Edge',
-    // Edge's own build is not verified: its Chromium major and build are taken from Chrome.
-    browserVersion: '160.0.8195.45',
+    browserVersion: '159.0.4402.78',
     browserUserAgent:
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Safari/537.36 Edg/160.0.0.0',
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0',
     clientBuildNumber: 700817,
     locale: 'en-GB',
     timezone: 'Europe/London',
@@ -47,6 +50,8 @@ const PROFILE_CATALOG = [
   },
   {
     id: 'win10-discord-130',
+    // Legacy pre-DAVE desktop client entry: excluded from random selection for new accounts.
+    selectable: false,
     os: 'Windows',
     osVersion: '10.0.19045',
     osArch: 'x64',
@@ -83,11 +88,11 @@ const PROFILE_CATALOG = [
   {
     id: 'macos-safari-18',
     os: 'Mac OS X',
-    osVersion: '15.1.1',
+    osVersion: '27.3.1',
     browser: 'Safari',
-    browserVersion: '18.1.1',
+    browserVersion: '27.0',
     browserUserAgent:
-      'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_1_1) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1.1 Safari/605.1.15',
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Safari/605.1.15',
     clientBuildNumber: 700817,
     locale: 'en-US',
     timezone: 'America/New_York',
@@ -101,9 +106,9 @@ const PROFILE_CATALOG = [
     // Firefox does not report a distribution or kernel version, so none is claimed.
     osVersion: '',
     browser: 'Firefox',
-    browserVersion: '133.0',
+    browserVersion: '162.0.2',
     browserUserAgent:
-      'Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0',
+      'Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0',
     clientBuildNumber: 700817,
     locale: 'en-US',
     timezone: 'Europe/Berlin',
@@ -119,7 +124,7 @@ const PROFILE_CATALOG = [
  * next time the account connects (identity fields such as OS, locale, time zone and
  * device id are never changed).
  */
-const CATALOG_REVISION = 2;
+const CATALOG_REVISION = 3;
 
 function clamp(value, min, max) {
   if (!Number.isFinite(value)) return min;
@@ -716,10 +721,12 @@ class ClientProfileStore {
 
   _pickCatalogEntry(accountKey, profileId) {
     const digest = hashKey(accountKey);
+    const selectableCatalog = this.catalog.filter((entry) => entry.selectable !== false);
+    const pool = selectableCatalog.length > 0 ? selectableCatalog : this.catalog;
     const base =
       this.catalog.find((entry) => entry.id === profileId) ||
-      this.catalog[parseInt(digest.slice(0, 8), 16) % this.catalog.length];
-    const picked = { ...base };
+      pool[parseInt(digest.slice(0, 8), 16) % pool.length];
+    const { selectable: _selectable, ...picked } = base;
     // إزاحة بسيطة في رقم البناء لكل حساب لإضفاء تباين طفيف ومتسق
     const buildOffset = parseInt(digest.slice(8, 12), 16) % 250;
     picked.clientBuildNumber = (Number(picked.clientBuildNumber) || 348920) + buildOffset;

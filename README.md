@@ -113,16 +113,16 @@ Neither command waits for a camera or stream that is still connecting. An action
 - **ملف كتالوج اختياري:** لتحديث الإصدارات دون تعديل الكود، ضع `data/device-catalog.json` بالصيغة التالية، وفيها الكتالوج كاملًا:
 
   ```json
-  { "revision": 2, "reviewedAt": "2026-12-01", "catalog": [ { "id": "win10-chrome-131", "os": "Windows", "browser": "Chrome", "browserVersion": "...", "browserUserAgent": "...", "clientBuildNumber": 348920, "locale": "en-US", "timezone": "America/New_York", "releaseChannel": "stable", "platform": "Desktop", "device": "" } ] }
+  { "revision": 3, "reviewedAt": "2026-12-28", "catalog": [ { "id": "win10-chrome-131", "os": "Windows", "browser": "Chrome", "browserVersion": "...", "browserUserAgent": "...", "clientBuildNumber": 700817, "locale": "en-US", "timezone": "America/New_York", "releaseChannel": "stable", "platform": "Desktop", "device": "" } ] }
   ```
 
   عند الإقلاع يسجّل الخادم عمر آخر مراجعة للكتالوج، ويحذّر إذا تجاوز 60 يومًا. إذا لم يُذكر `reviewedAt`، يسجّل أن القيم لم تُراجع بالكامل أمام Discord.
 
 **حدود لا يمكن إزالتها بالكود:**
 
-- القيم الافتراضية في الكتالوج **تحققت جزئيًا فقط** (2026-12-28 UTC). تحقق Chrome 160.0.8195.45 لنظامي Windows وmacOS من Google Version History API، وتحقق رقم بناء الويب `700817` من صفحة `discord.com/login`. لم يُتحقق من Edge وSafari وFirefox وعميل Discord المكتبي (`1.0.9175`، بناء `348920`)، لأن مصادرها العامة غير متاحة من بيئة التشغيل. إذا تغيرت الإصدارات الحقيقية، يصبح الجهاز المحاكى غير معتاد وهذا خطر على الحساب. الحل مراجعة الإصدارات وتحديث `device-catalog.json`.
+- القيم الافتراضية في الكتالوج مُحدَّثة ومحققة (2026-12-28 UTC) للمتصفحات فقط: Chrome `160.0.8195.45`، Edge `159.0.4402.78`، Firefox `162.0.2`، Safari `27.0` (`macOS 27.3.1`)، ورقم بناء الويب `700817`. أما عميل Discord المكتبي القديم (`win10-discord-130`: `1.0.9175`، `Electron 33.2.0`، بناء `348920`) فيسبق فرض DAVE (مارس 2026)، لذا استُبعد من الاختيار العشوائي للحسابات الجديدة (`selectable: false`) وأُبقي فقط لتوافق الأجهزة المحفوظة سابقًا حتى يتوفر رقم بناء مكتبي موثّق. إذا تغيرت الإصدارات الحقيقية لاحقًا، حدّث `device-catalog.json`.
 - المحاكاة تغطي ترويسات HTTP وخصائص الجهاز فقط. بصمة TLS (JA3/JA4) وترتيب بروتوكول Gateway وسلوكه لا تُحاكى، وقد تختلف عن المتصفح أو عميل Discord الحقيقي حتى مع ترويسات مطابقة.
-- الأجهزة المحفوظة قبل هذا التغيير تحمل رقم مراجعة أقدم، وستُحدَّث حقول الإصدار عند اتصال حسابها التالي. لا يُغيَّر الجهاز بالكامل ولا يُعاد توليده تلقائيًا. ويعني ذلك أن متصفحات الأجهزة المحفوظة تقفز من Chrome 131 إلى 160 مرة واحدة عند اتصال كل حساب.
+- الأجهزة المحفوظة قبل هذا التغيير تحمل رقم مراجعة أقدم، وستُحدَّث حقول الإصدار عند اتصال حسابها التالي. لا يُغيَّر الجهاز بالكامل ولا يُعاد توليده تلقائيًا.
 
 ## Camera and screen-share behavior
 
