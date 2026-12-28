@@ -191,6 +191,8 @@ describe('accounts and their tokens', { concurrency: 32 }, () => {
     };
     const names = Object.keys(answers);
     await linkNew(...names);
+    const linkedAt = new Map(names.map((name) => [name, clients.get(name).savedAt]));
+    const since = Date.now();
     for (const name of names) {
       clients.get(name).client.destroy();
       clients.delete(name);
@@ -199,7 +201,10 @@ describe('accounts and their tokens', { concurrency: 32 }, () => {
     await Promise.all(names.map(async (name) => {
       assert.equal((await link(name)).success, false, name);
       assert.equal(isSaved(name), true, name);
-      assert.equal((await shown(name)).health.credentialState, answers[name][1], name);
+      const { credentialState, lastLoginAt, lastAttemptAt } = (await shown(name)).health;
+      assert.equal(credentialState, answers[name][1], name);
+      assert.equal(lastLoginAt, linkedAt.get(name), 'since when it does not work');
+      assert.ok(lastAttemptAt >= since, 'and when it was tried last');
       server.removeAccountsOfRefusedToken(discord.users.get(name).token); // or the later tests would try it again
     }));
   });
