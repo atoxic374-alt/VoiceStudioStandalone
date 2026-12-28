@@ -1712,13 +1712,15 @@ function schedulePlaying(session, delayMs = null) {
 }
 function schedulePlayingAfterRun(session, runToken) {
   const goesOn = session.active && Number(session.runToken || 0) === runToken;
+  const cooldownMs = playingCooldownMs(session);
+  // A run during the cooldown of the account did nothing. It comes again right after it.
+  if (goesOn && session.lastResult?.safety) return schedulePlaying(session, cooldownMs);
   const more = goesOn && session.moreButtons;
   // Each button of a message is pressed once before the first one gets its turn again.
   session.pressedKeys = more ? [...(session.pressedKeys || []), session.lastActionKey] : [];
-  if (!goesOn) return;
-  const cooldownMs = playingCooldownMs(session);
+  if (!goesOn) return undefined;
   const waitMs = more ? Math.min(PLAYING_NEXT_BUTTON_MS, session.intervalMs) : session.intervalMs;
-  schedulePlaying(session, playingWakeups.delete(session) ? cooldownMs : Math.max(waitMs, cooldownMs));
+  return schedulePlaying(session, playingWakeups.delete(session) ? cooldownMs : Math.max(waitMs, cooldownMs));
 }
 function playingCooldownMs(session) { return Math.max(0, (playingSafety.get(session.account) || 0) - Date.now()); }
 // Reacts to a new or edited message as soon as Discord sends it, so the interval

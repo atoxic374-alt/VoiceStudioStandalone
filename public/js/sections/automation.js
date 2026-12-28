@@ -150,7 +150,7 @@ function drawDetails() {
 }
 function memberRow(member) {
   const tool = (label, iconName, act, action) => iconButton(label, iconName, { disabled: member.timed, dataset: { act }, onclick: (event) => withBusy(event.currentTarget, action) });
-  return h('div', { class: 'row' },
+  return h('div', { class: 'row member-row' },
     accountHeading(member.name),
     h('div', { class: 'row-note' }, member.now && h('strong', {}, h('bdi', {}, member.now)),
       member.error ? h('span', { class: 'text-error' }, serverText(member.error)) : member.held && h('span', {}, t('task.held'))),
