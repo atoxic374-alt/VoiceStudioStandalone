@@ -82,6 +82,7 @@
           <span class="live" id="liveState" role="status"><i aria-hidden="true"></i><span></span></span>
           <button class="icon-button" type="button" id="languageButton"></button>
           <button class="icon-button" type="button" id="themeButton"></button>
+          <button class="icon-button" type="button" id="logoutButton" data-i18n-label="shell.logout" hidden><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg></button>
         </div>
       </header>
 
@@ -111,7 +112,7 @@
             <div class="rows" id="dashboardList"></div>
             <button class="button ghost more" type="button" id="dashboardMore" hidden data-i18n="common.more"></button>
           </div>
-          <div class="card card-line">
+          <div class="card card-line" id="backupCard">
             <div><h2 data-i18n="backup.title"></h2><p class="note" data-i18n="backup.note"></p></div>
             <button class="button" type="button" id="backupButton"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="backup.download"></span></button>
           </div>

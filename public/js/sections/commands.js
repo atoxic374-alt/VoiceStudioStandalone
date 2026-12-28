@@ -39,7 +39,7 @@ export const commands = {
     const unseen = !!settings?.channelId && !settings.channelName && onlineClients().length > 0;
     const rules = settings ? [
       !unseen && t(settings.channelId ? 'commands.inChannel' : 'commands.anywhere', { channel: `#${settings.channelName || settings.channelId}` }),
-      settings.prefix && t('commands.prefix', { prefix: settings.prefix }),
+      settings.prefix && t(settings.prefixRequired ? 'commands.prefixRequired' : 'commands.prefix', { prefix: settings.prefix }),
     ] : [];
     setText(byId('commandRules'), rules.filter(Boolean).join(' '));
     byId('commandChannelProblem').hidden = !unseen;

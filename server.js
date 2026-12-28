@@ -622,6 +622,8 @@ function recordFailedAccount(name, token, error, status = 'failed') {
     error: redact(error?.message || String(error || 'Connection failed')),
     savedAt: Date.now(),
     lastAttemptAt: Date.now(),
+    // Discord said how long its limit lasts; the account is not tried before that.
+    retryAt: status === 'rate-limited' ? Date.now() + discordRetryAfterMs(error) : 0,
   });
   persistAccountSnapshots();
   scheduleAccountRetry();
@@ -834,7 +836,7 @@ function writeClientBinding(value) {
   }
 }
 function makeAuthCookie(role, secret) { const stamp = String(Date.now()); return `${role}.${stamp}.${authSignature(stamp, secret)}`; }
-function cookieMatches(raw, role, secret) { const [cookieRole, stamp, signature] = String(raw || '').split('.'); if (cookieRole !== role || !stamp || !signature || !/^\d+$/.test(stamp) || Date.now() - Number(stamp) > AUTH_TTL_MS) return false; const expected = authSignature(stamp, secret); return expected.length === signature.length && crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signature)); }
+function cookieMatches(raw, role, secret) { const [cookieRole, stamp, signature] = String(raw || '').split('.'); if (cookieRole !== role || !stamp || !signature || !/^\d+$/.test(stamp) || Date.now() - Number(stamp) > AUTH_TTL_MS) return false; return hashesEqual(authSignature(stamp, secret), signature); }
 function hasValidAuth(req) {
   if (!AUTH_ENABLED) { req.authRole = 'owner'; return true; }
   const cookies = parseCookies(req); const raw = cookies[AUTH_COOKIE];
@@ -891,7 +893,7 @@ function accountHealth(name, entry) {
   const status = client?.ws?.status;
   const ready = status === 0;
   const state = ready ? 'healthy' : status == null ? 'unknown' : 'degraded';
-  return { name, state, credentialState: entry?.credentialState || null, gatewayStatus: status ?? null, username: client?.user?.tag || client?.user?.username || name, lastError: entry?.lastError || null, connectedAt: entry?.connectedAt || null, lastSeenAt: entry?.lastSeenAt || null };
+  return { name, state, credentialState: entry?.credentialState || null, gatewayStatus: status ?? null, username: client?.user?.tag || client?.user?.username || name, lastError: entry?.lastError || null, requiredAction: entry?.requiredAction || null, connectedAt: entry?.connectedAt || null, lastSeenAt: entry?.lastSeenAt || null };
 }
 function sessionKey(name, guildId) { return `${name}__${guildId}`; }
 // Names may contain "__" themselves ("a" and "a__b"), so compare the whole name.
@@ -1505,8 +1507,10 @@ function schedulePlaying(session, delayMs = null) {
     const runToken = Number(session.runToken || 0);
     const startedWith = clients.get(session.account);
     const canContinue = () => session.active && Number(session.runToken || 0) === runToken && clients.get(session.account) === startedWith;
+    // While the account is offline every interval fails the same way; the log has it once.
+    const knownError = startedWith ? null : session.lastResult?.error;
     session.running = true;
-    try { session.status = 'running'; session.lastResult = await withAccountLock(session.account, () => sendPlayingPhrase(session, canContinue)); if (session.lastResult?.stopped) return; logPlayingEvent(session.lastResult.skipped ? 'action.skipped' : session.lastResult.ok ? 'action.completed' : session.lastResult.waiting ? 'action.waiting' : 'action.failed', { account: session.account, result: session.lastResult, step: session.steps[session.currentIndex % session.steps.length]?.button }); }
+    try { session.status = 'running'; session.lastResult = await withAccountLock(session.account, () => sendPlayingPhrase(session, canContinue)); if (session.lastResult?.stopped || (knownError && session.lastResult?.error === knownError)) return; logPlayingEvent(session.lastResult.skipped ? 'action.skipped' : session.lastResult.ok ? 'action.completed' : session.lastResult.waiting ? 'action.waiting' : 'action.failed', { account: session.account, result: session.lastResult, step: session.steps[session.currentIndex % session.steps.length]?.button }); }
     catch (error) { session.lastResult = { ok: false, error: error.message || String(error) }; }
     finally { session.running = false; if (session.lastResult?.fatal) { session.active = false; session.status = 'error'; logPlayingEvent('paused', { account: session.account, reason: session.lastResult.error }); } else if (session.lastResult?.waiting) session.status = 'waiting'; const cooldownMs = playingCooldownMs(session); if (session.active && Number(session.runToken || 0) === runToken) schedulePlaying(session, playingWakeups.delete(session) ? cooldownMs : Math.max(session.intervalMs, cooldownMs)); persistPlayingSessions(); }
   };
@@ -1593,10 +1597,15 @@ function stopAllPlayingSessions(reason = 'discord-stop') {
   logPlayingEvent('bulk-stopped', { reason, accounts });
   return { results, stopped: results.filter((item) => item.ok).length };
 }
+// Without this an ordinary "off" or "disconnect" in a chat is a command as well.
+function commandPrefixRequired() {
+  return process.env.DISCORD_COMMAND_PREFIX_REQUIRED === 'true' && !!String(process.env.DISCORD_COMMAND_PREFIX || '').trim();
+}
 function playingCommandText(message) {
   const prefix = String(process.env.DISCORD_COMMAND_PREFIX || '').trim();
   const content = String(message?.content || '').trim();
   const hasPrefix = !!prefix && content.toLocaleLowerCase().startsWith(prefix.toLocaleLowerCase());
+  if (!hasPrefix && commandPrefixRequired()) return '';
   return (hasPrefix ? content.slice(prefix.length) : content).trim().toLocaleLowerCase();
 }
 function logPlayingCommand(event, details = {}, level = 'info') {
@@ -1858,7 +1867,12 @@ async function finishTimedRoomOverride(reason = 'expired') {
   return session.finishPromise;
 }
 function scheduleTimedRoomEnd(session) {
-  session.timer = setTimeout(() => finishTimedRoomOverride('expired').catch((error) => console.warn('[time-command] restore failed:', redact(error?.message || error))), Math.max(0, session.endsAt - Date.now()));
+  clearTimeout(session.timer);
+  session.timer = setTimeout(() => {
+    // A later `time` has its own timer; this one must not end it early.
+    if (timedRoomOverride !== session) return;
+    finishTimedRoomOverride('expired').catch((error) => console.warn('[time-command] restore failed:', redact(error?.message || error)));
+  }, Math.max(0, session.endsAt - Date.now()));
   session.timer.unref?.();
 }
 async function restoreTimedRoomOverride(saved) {
@@ -1889,6 +1903,8 @@ async function restoreTimedRoomOverride(saved) {
   });
   const failed = results.filter((item) => !item.ok);
   if (failed.length) console.warn(`[time-command] restart rejoin incomplete accounts=${failed.map((item) => item.name).join(',')}`);
+  // An account that was moved by hand meanwhile may already have ended it.
+  if (timedRoomOverride !== session || session.finishing) return true;
   scheduleTimedRoomEnd(session);
   console.log(`[time-command] restored persisted override channel=${session.channelId} remainingMs=${Math.max(0, session.endsAt - Date.now())}`);
   return true;
@@ -1950,6 +1966,11 @@ async function startTimedRoomOverride(client, message, parsed) {
     const back = await returnFromTimedRoom(session, name);
     if (!back.ok) logPlayingCommand('time_account_not_returned', { account: name, error: redact(back.error || '') }, 'warn');
     detachTimedRoomAccount(name);
+  }
+  if (session.finishing) {
+    // Someone moved an account by hand while the others were still entering.
+    await session.finishPromise?.catch(() => {});
+    return { ok: false, skipped, error: 'The time command ended because an account was moved by hand' };
   }
   if (timedRoomOverride !== session) return { ok: false, skipped, error: 'No account could enter this room' };
   session.startedAt = Date.now();
@@ -2487,7 +2508,7 @@ function commandSettings() {
   const channelId = String(process.env.DISCORD_COMMAND_CHANNEL_ID || '').trim();
   const channel = channelId ? [...clients.values()].map((entry) => entry.client?.channels?.cache?.get?.(channelId)).find(Boolean) : null;
   return {
-    prefix: String(process.env.DISCORD_COMMAND_PREFIX || '').trim(),
+    prefix: String(process.env.DISCORD_COMMAND_PREFIX || '').trim(), prefixRequired: commandPrefixRequired(),
     channelId, channelName: channel?.name || null,
     owners: String(process.env.DISCORD_COMMAND_OWNERS || '').split(/[\s,]+/).filter(Boolean).length,
   };
@@ -2877,7 +2898,7 @@ function persistSessions() {
   }));
   const temp = `${VOICE_STATE_FILE}.tmp`;
   try {
-    fs.writeFileSync(temp, JSON.stringify(safe, null, 2));
+    fs.writeFileSync(temp, JSON.stringify(safe, null, 2), { mode: 0o600 });
     fs.renameSync(temp, VOICE_STATE_FILE);
     return true;
   } catch (error) {
@@ -4707,6 +4728,9 @@ async function discordPreflightError(response) {
     // Header and body can disagree; honoring the longer one never retries early.
     const seconds = [response.headers?.get?.('retry-after'), body?.retry_after].map(Number).filter((value) => value > 0);
     if (seconds.length) error.retryAfterMs = Math.ceil(Math.max(...seconds) * 1000);
+    // Without a JSON answer it comes from the edge of Discord, which limits the
+    // address of this server and not one account.
+    error.blocksServer = !body;
   }
   return error;
 }
@@ -4719,7 +4743,9 @@ function connectionFailureMessage(error, { saved = false } = {}) {
   const next = !saved ? '' : refused ? ' الحساب ما زال محفوظًا.' : ' الحساب محفوظ، ويُعاد الاتصال به تلقائيًا.';
   if (discordErrorKind(error) === 'rate-limit') {
     const waitMs = discordRetryAfterMs(error);
-    return `Discord يحد من محاولات الاتصال حاليًا؛ ${waitMs > 0 ? `انتظر نحو ${Math.ceil(waitMs / 1000)} ثانية` : 'انتظر قليلًا'} ثم أعد المحاولة.${next}`;
+    if (waitMs > 120_000) return `Discord يحد من محاولات الاتصال حاليًا؛ انتظر نحو ${Math.ceil(waitMs / 60_000)} دقيقة ثم أعد المحاولة.${next}`;
+    if (waitMs > 0) return `Discord يحد من محاولات الاتصال حاليًا؛ انتظر نحو ${Math.ceil(waitMs / 1000)} ثانية ثم أعد المحاولة.${next}`;
+    return `Discord يحد من محاولات الاتصال حاليًا؛ انتظر قليلًا ثم أعد المحاولة.${next}`;
   }
   const detail = discordErrorDetails(error, 'Unknown connection error').slice(0, 400);
   return `${refused ? 'رفض Discord الاتصال' : 'فشل اتصال مؤقت مع Discord'}: ${detail}.${next}`;
@@ -4729,6 +4755,10 @@ function rememberGatewaySession(accountName, client) {
   try { humanSuite?.profileStore?.updateAccountSessionId?.(accountName, client.sessionId); }
   catch (error) { console.warn('[discord] unable to save session id:', redact(error?.message || error)); }
 }
+// A longer limit is not waited for: it can last an hour, and meanwhile no other
+// account could connect and `time` could not start. The account is tried later.
+const MAX_LOGIN_LIMIT_WAIT_MS = 60_000;
+let loginsBlockedUntil = 0; // Discord limits the address of this server until then
 async function connectOneWithRetry(token, name) {
   const normalizedToken = normalizeDiscordTokenInput(token);
   if (!normalizedToken) throw new Error('أدخل بيانات اعتماد Discord للمتابعة.');
@@ -4736,8 +4766,11 @@ async function connectOneWithRetry(token, name) {
   const maxAttempts = 4;
   let lastError = null;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    try { return await connectOne(normalizedToken, name); }
-    catch (error) {
+    try {
+      const blockedMs = loginsBlockedUntil - Date.now();
+      if (blockedMs > 0) throw Object.assign(new Error('Discord limits the logins of this server'), { status: 429, retryAfterMs: blockedMs });
+      return await connectOne(normalizedToken, name);
+    } catch (error) {
       lastError = error;
       if (error?.code === 'ACCOUNT_CONNECTION_CONFLICT') {
         // Give an already saved account a visible reason; do not list the
@@ -4748,11 +4781,12 @@ async function connectOneWithRetry(token, name) {
       }
       const kind = discordErrorKind(error);
       if (kind === 'invalid-credential' || isCaptchaChallengeError(error) || isPermanentConnectionError(error)) break;
-      if (attempt === maxAttempts - 1) break;
+      // Retry-After is authoritative. Never retry before Discord's requested
+      // delay; when Discord omits it, use a conservative fallback delay.
+      const retryAfterMs = kind === 'rate-limit' ? Math.max(1000, discordRetryAfterMs(error) || 5000) : 0;
+      if (error?.blocksServer) loginsBlockedUntil = Math.max(loginsBlockedUntil, Date.now() + retryAfterMs);
+      if (attempt === maxAttempts - 1 || retryAfterMs > MAX_LOGIN_LIMIT_WAIT_MS) break;
       if (kind === 'rate-limit') {
-        // Retry-After is authoritative. Never retry before Discord's requested
-        // delay; when Discord omits it, use a conservative fallback delay.
-        const retryAfterMs = Math.max(1000, discordRetryAfterMs(error) || 5000);
         console.warn(`[discord] rate limited during login; retrying after ${retryAfterMs}ms`);
         await new Promise((resolve) => setTimeout(resolve, retryAfterMs));
         continue;
@@ -4786,6 +4820,7 @@ function accountsToRetry() {
   return [...savedAccountRecords.values()].filter(({ name }) => !clients.has(name)
     && ['connection-failed', 'rate-limited'].includes(failedAccountRecords.get(name)?.status));
 }
+const loginLimitLeftMs = (name) => Math.max(0, Number(failedAccountRecords.get(name)?.retryAt || 0) - Date.now());
 function scheduleAccountRetry() {
   if (accountRetry.timer) return;
   if (!accountsToRetry().length) { accountRetry.rounds = 0; return; }
@@ -4802,7 +4837,7 @@ async function retryOfflineAccounts() {
     const release = await acquireAutomationCommandLock(TIMED_ROOM_LIFECYCLE_LOCK);
     try {
       // While the "time" command holds every account in one room, none is added.
-      if (!timedRoomOverride && !clients.has(name)) await connectOneWithRetry(token, name);
+      if (!timedRoomOverride && !clients.has(name) && !loginLimitLeftMs(name)) await connectOneWithRetry(token, name);
     } catch (error) { console.warn(`[accounts] ${name} is still offline:`, redact(error.message)); }
     finally { release(); }
   }
@@ -5193,7 +5228,7 @@ function buildClientSnapshots() {
       nickname: member?.displayName || user?.globalName || user?.username || name,
       id: user?.id || null,
       avatar: user?.displayAvatarURL?.({ size: 128 }) || null,
-      status: entry.invalidToken ? 'offline' : (user?.presence?.status || 'online'),
+      status: user?.presence?.status || 'online',
       health: accountHealth(name, entry),
       voice: voice ? { guildId: voice.guildId, guildName: guild?.name || voice.guildId, guildIcon: guild?.iconURL?.({ size: 64 }) || null, channelId: voice.channelId, channelName: channel?.name || voice.channelId, selfMute: !!voice.selfMute, selfDeaf: !!voice.selfDeaf, selfVideo: !!voice.selfVideo, selfStream: !!voice.selfStream } : null,
     };
@@ -5205,7 +5240,7 @@ function buildClientSnapshots() {
     snapshots.push({
       name, username: name, displayName: name, nickname: name, id: null, avatar: null,
       status: 'offline',
-      health: { name, state: 'degraded', credentialState: failure?.status || null, gatewayStatus: null, username: name, lastError: failure?.error || 'Not connected; saved account retained.', lastLoginAt: savedAt, lastAttemptAt: failure?.lastAttemptAt || null },
+      health: { name, state: 'degraded', credentialState: failure?.status || null, gatewayStatus: null, username: name, lastError: failure?.error || 'Not connected; saved account retained.', lastLoginAt: savedAt, lastAttemptAt: failure?.lastAttemptAt || null, retryAt: loginLimitLeftMs(name) ? failure.retryAt : null },
       voice: null,
     });
   }
@@ -5732,31 +5767,39 @@ async function connectOne(token, name) {
   const knownSavedName = offlineSavedAccountName(tokenUserId(normalizedToken), normalizedToken);
   const profileAccountName = knownSavedName || finalName || hashSecret(tokenConnectionKey).slice(0, 16);
   let activeProfileName = profileAccountName;
-  await warmUpDiscordCookies(profileAccountName);
-  const clientOptions = humanSuite.profiles.makeClientOptions(
-    profileAccountName,
-    {
-      checkUpdate: false,
-      fetchAllMembers: false,
-      // Playing scans at most the newest 50 messages per channel. Bound this
-      // reconstructible cache to that same window and expire old cache entries;
-      // this never deletes Discord messages or persisted accounts/sessions.
-      makeCache: Options.cacheWithLimits({ ...Options.defaultMakeCacheSettings, MessageManager: 50 }),
-      sweepers: { ...Options.defaultSweeperSettings, messages: { interval: 300, lifetime: 1800 } },
-      // Discord can limit joining for hours. The library would wait in silence and
-      // join much later; this way the person is told how long the limit lasts.
-      rejectOnRateLimit: ({ method, route }) => method === 'post' && route.startsWith('/invites/'),
-    }
-  );
-  const client = new Client(clientOptions);
-  // Discord flags an account with this Gateway event (for example, asking for a verified phone).
-  // Report it, so the owner knows the account needs attention instead of failing silently.
-  client.on('raw', (packet) => {
-    if (packet?.t !== 'USER_REQUIRED_ACTION_UPDATE') return;
-    const required = String(packet.d?.required_action || 'unknown');
-    console.warn(`[accounts] ${profileAccountName}: Discord requires an action on this account (${required})`);
-  });
+  let clientOptions = null;
+  let client = null;
+  // What Discord asks the owner to do on this account, such as verifying a phone
+  // number. The page shows it, so that the account does not fail in silence.
+  let requiredAction = null;
+  let onRequiredAction = () => {};
   try {
+    await warmUpDiscordCookies(profileAccountName);
+    clientOptions = humanSuite.profiles.makeClientOptions(
+      profileAccountName,
+      {
+        checkUpdate: false,
+        fetchAllMembers: false,
+        // Playing scans at most the newest 50 messages per channel. Bound this
+        // reconstructible cache to that same window and expire old cache entries;
+        // this never deletes Discord messages or persisted accounts/sessions.
+        makeCache: Options.cacheWithLimits({ ...Options.defaultMakeCacheSettings, MessageManager: 50 }),
+        sweepers: { ...Options.defaultSweeperSettings, messages: { interval: 300, lifetime: 1800 } },
+        // Discord can limit joining for hours. The library would wait in silence and
+        // join much later; this way the person is told how long the limit lasts.
+        rejectOnRateLimit: ({ method, route }) => method === 'post' && route.startsWith('/invites/'),
+      }
+    );
+    client = new Client(clientOptions);
+    // Discord tells it at the login and when it changes; nothing means it is done.
+    client.on('raw', (packet) => {
+      if (packet?.t !== 'READY' && packet?.t !== 'USER_REQUIRED_ACTION_UPDATE') return;
+      const next = packet.d?.required_action ? String(packet.d.required_action).slice(0, 80) : null;
+      if (next === requiredAction) return;
+      requiredAction = next;
+      console.warn(`[accounts] ${finalName || knownSavedName || 'a new account'}: ${next ? `Discord requires an action on this account (${next})` : 'Discord requires no action on this account any more'}`);
+      onRequiredAction();
+    });
     await humanSuite.loginQueue.enqueue(
       async () => {
         // Validate through REST first. Revoked tokens fail here without allocating
@@ -5775,7 +5818,7 @@ async function connectOne(token, name) {
     // login() can fail before the client reaches the ready state. Always
     // destroy that partially-created client so failed attempts do not retain
     // Gateway listeners, sockets, timers, or caches in memory.
-    try { await client.destroy?.(); } catch {}
+    try { await client?.destroy?.(); } catch {}
     const wouldBeRemoved = discordErrorKind(error) === 'invalid-credential' && offlineSavedAccountName(null, normalizedToken);
     if (wouldBeRemoved && !await refusalIsConfirmed(normalizedToken, clientOptions)) throw Object.assign(new Error(UNCONFIRMED_REFUSAL), { status: 503 });
     throw error;
@@ -5826,7 +5869,7 @@ async function connectOne(token, name) {
     try { await client.destroy(); } catch {}
     throw connectionConflict(`An account named ${duplicateName} is already connected; disconnect it with the Discord self-command before reconnecting`);
   }
-  const entry = { client, token: normalizedToken, savedAt: Date.now(), connectedAt: Date.now(), lastSeenAt: Date.now(), lastError: null };
+  const entry = { client, token: normalizedToken, savedAt: Date.now(), connectedAt: Date.now(), lastSeenAt: Date.now(), lastError: null, requiredAction };
   // Event handlers below read finalName, so a later rename must reach them.
   entry.renameTo = (nextName) => { finalName = nextName; };
   const isCurrentClient = () => clients.get(finalName) === entry;
@@ -5868,6 +5911,7 @@ async function connectOne(token, name) {
     refreshCachedVoiceRoomCounts(finalName, client, oldState, newState);
   });
   const reportGatewayHealth = () => { if (!isCurrentClient()) return; entry.lastSeenAt = Date.now(); emitLive('account.health.changed', { account: accountHealth(finalName, entry) }); };
+  onRequiredAction = () => { entry.requiredAction = requiredAction; reportGatewayHealth(); };
   const onGatewayReady = async (newSession) => {
     if (!isCurrentClient()) return;
     reportGatewayHealth();
@@ -5931,6 +5975,10 @@ async function connectOne(token, name) {
   };
 }
 
+function authCookieFlags(req) {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return `Path=/; HttpOnly; SameSite=Strict${req.secure || forwardedProto === 'https' ? '; Secure' : ''}`;
+}
 app.post('/api/auth', (req, res) => {
   if (!AUTH_ENABLED) return ok(res, { authenticated: true, required: false, role: 'owner' });
   // Otherwise every password would be called wrong, and nobody could find out why.
@@ -5961,16 +6009,18 @@ app.post('/api/auth', (req, res) => {
       try { writeClientBinding({ passwordFingerprint, deviceHash: hashSecret(deviceCookie), boundAt: Date.now() }); } catch (error) { return fail(res, error, 500); }
     }
   }
+  // Only wrong passwords use up the attempts. The earlier ones still count, or the
+  // client could log in now and then and go on guessing the owner's password.
+  attempt.count -= 1;
   const value = makeAuthCookie(role, role === 'owner' ? process.env.APP_PASSWORD : process.env.CLIENT_PASSWORD);
-  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
-  const secure = req.secure || forwardedProto === 'https'; const flags = `Path=/; HttpOnly; SameSite=Strict${secure ? '; Secure' : ''}`;
+  const flags = authCookieFlags(req);
   const cookies = [`${AUTH_COOKIE}=${encodeURIComponent(value)}; Max-Age=${Math.floor(AUTH_TTL_MS / 1000)}; ${flags}`];
   if (deviceCookie) cookies.push(`${CLIENT_DEVICE_COOKIE}=${encodeURIComponent(deviceCookie)}; Max-Age=${Math.floor(CLIENT_DEVICE_TTL_MS / 1000)}; ${flags}`);
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Set-Cookie', cookies);
   return ok(res, { authenticated: true, required: true, role });
 });
-app.get('/api/auth/status', (req, res) => ok(res, { authenticated: hasValidAuth(req), role: req.authRole || null, clientBound: isActiveClientBinding(readClientBinding()) }));
+app.get('/api/auth/status', (req, res) => ok(res, { authenticated: hasValidAuth(req), required: AUTH_ENABLED, role: req.authRole || null, clientBound: isActiveClientBinding(readClientBinding()) }));
 
 const requestBuckets = new Map();
 const authAttempts = new Map();
@@ -6031,6 +6081,12 @@ function rateLimit(req, res, next) {
   return next();
 }
 app.use('/api', rateLimit, originGuard, requireAuth);
+// Ends the login of this browser. The device cookie stays, because the client
+// password works only on the device that has it.
+app.post('/api/auth/logout', (req, res) => {
+  res.setHeader('Set-Cookie', `${AUTH_COOKIE}=; Max-Age=0; ${authCookieFlags(req)}`);
+  return ok(res);
+});
 app.use(PROFILE_UPLOAD_PATH, express.json({ limit: '25mb' }));
 app.get('/version', (_req, res) => res.json({ success: true, version: getBuildVersion() }));
 function runtimeResourceMetrics() {
@@ -6964,6 +7020,26 @@ app.post('/api/discord/connect-bulk', async (req, res) => {
     return ok(res, { results, summary: summary(results), accountLimit: limit, suggestedLimit: limit + 10, limitReached, ...(limitReached ? { limitMessage: accountLimitMessage() } : {}) });
   } finally { releaseAccountConnectSlots(reservation.reserved); release(); }
 });
+// Tries a saved account that is offline at once, with the token that is kept. The
+// server never tries it by itself when Discord wanted a verification first.
+app.post('/api/discord/reconnect', async (req, res) => {
+  const release = await acquireAutomationCommandLock(TIMED_ROOM_LIFECYCLE_LOCK);
+  let reserved = 0;
+  try {
+    const name = findCaseInsensitiveKey(savedAccountRecords, String(req.body?.account || '').trim());
+    if (!name) return fail(res, new Error('This account is not saved on the server'), 404);
+    if (clients.has(name)) return ok(res, { name, alreadyConnected: true });
+    if (timedRoomOverride) return fail(res, new Error('الاتصال بحسابات جديدة متوقف أثناء أمر time؛ استخدم time off أولًا'), 409);
+    const limitLeftMs = loginLimitLeftMs(name);
+    if (limitLeftMs > 0) return fail(res, new Error(connectionFailureMessage({ status: 429, retryAfterMs: limitLeftMs }, { saved: true })), 409);
+    const reservation = reserveAccountConnectSlots(1);
+    if (!reservation.accepted) return fail(res, new Error(reservation.message), 402, { accountLimit: limit, suggestedLimit: limit + 10 });
+    reserved = reservation.reserved;
+    return ok(res, await connectOneWithRetry(savedAccountRecords.get(name).token, name));
+  }
+  catch (error) { return fail(res, error, 400); }
+  finally { releaseAccountConnectSlots(reserved); release(); }
+});
 async function disconnectAccountFromSelfCommand(name, requesterId) {
   const accountName = String(name || '');
   const entry = clients.get(accountName);
@@ -7063,12 +7139,21 @@ app.post('/api/playing/save', async (req, res) => {
   if (!entry) return fail(res, new Error('Account is not connected'), 400);
   const channel = await entry.client.channels?.fetch?.(channelId).catch?.(() => null);
   if (!channel?.messages?.fetch) return fail(res, new Error(`Account "${account}" cannot access the selected text room`), 400);
+  if (clients.get(account) !== entry) return fail(res, identityChangedError(account), 409);
   const existing = playingSessions.get(account);
   const wasActive = !!existing?.active;
   const nextRunToken = Number(existing?.runToken || 0) + 1;
   if (existing) { existing.active = false; existing.runToken = nextRunToken; clearTimeout(existing.timer); existing.timer = null; }
   const session = { account, scenarioName, guildId: guildId || existing?.guildId || '', channelId, channelName: channelName || channelId, steps, intervalMs, currentIndex: existing?.currentIndex || 0, active: wasActive, status: wasActive ? 'running' : (existing?.status || 'saved'), runToken: nextRunToken, createdAt: existing?.createdAt || Date.now(), updatedAt: Date.now() };
   if (existing) session.lastAction = existing.lastAction;
+  // With the same buttons (another phrase or interval) it goes on after the last one
+  // that was pressed. Otherwise saving would press that button a second time.
+  const buttonsOf = (items) => JSON.stringify((items || []).map((step) => [step.button, step.customId || '']));
+  if (existing?.channelId === channelId && buttonsOf(existing.steps) === buttonsOf(steps)) {
+    session.lastActionKey = existing.lastActionKey;
+    session.lastActionAt = existing.lastActionAt;
+    session.lastMessageId = existing.lastMessageId;
+  }
   playingSessions.set(account, session); if (session.active) schedulePlaying(session); persistPlayingSessions();
   return ok(res, { session: { ...session, timer: undefined } });
 });
@@ -7566,12 +7651,22 @@ function setMergedCopiesAside() {
     console.log(`[storage] merged ${copies.map((copy) => copy.name).join(', ')} into ${name}; kept in ${path.basename(folder)}`);
   }
 }
+/** The next change of a task writes the file without what could not be restored, so it is copied before that. */
+function keepTasksOfFailedRestore() {
+  const copy = path.join(DATA_DIR, `.automation-tasks.failed-restore-${Date.now()}.json`);
+  try {
+    if (!fs.existsSync(AUTOMATION_TASKS_FILE)) return;
+    fs.copyFileSync(AUTOMATION_TASKS_FILE, copy);
+    fs.chmodSync(copy, 0o600);
+    console.warn(`[restore] not every saved task could be restored; the file before that is kept in ${path.basename(copy)}`);
+  } catch (error) { console.warn('[restore] unable to keep the saved tasks:', error.message); }
+}
 async function restoreStartupState() {
   await withAutomationTaskPersistenceSuppressed(async () => {
     const savedTasks = loadAutomationTasks();
     tasksToRestore = savedTasks;
     // One broken part must not cost the user the others. The error is still
-    // raised at the end, so an incomplete restore never overwrites the file.
+    // raised at the end, so an incomplete restore does not write the file itself.
     const failures = [];
     const restore = async (part, run) => {
       try { await run(); }
@@ -7584,7 +7679,9 @@ async function restoreStartupState() {
     await restore('timed room', () => restoreTimedRoomOverride(savedTasks.timedRoomOverride));
     await restore('profile rotation', () => restoreProfileRotation());
     tasksToRestore = null;
-    if (failures.length) throw new Error(failures.join(' | '));
+    if (!failures.length) return;
+    keepTasksOfFailedRestore();
+    throw new Error(failures.join(' | '));
   });
   setMergedCopiesAside();
 }
@@ -7800,8 +7897,8 @@ function drawNextProfileAsset(kind, excludeIds = new Set(), orderMode = profileR
   let pickIdx = queue.findIndex((id) => !excludeIds.has(String(id)));
   if (pickIdx === -1) {
     if (pool.length <= excludeIds.size) {
-      // More accounts than images in pool: refill to satisfy remaining accounts cleanly
-      queue = refillQueue();
+      // More accounts than images: the bag goes on in its order. A new bag for every
+      // account would bring back the first two images and never the others.
       pickIdx = 0;
     } else {
       // Pull from a freshly refilled bag while still skipping ids already used in this batch
@@ -8031,7 +8128,8 @@ async function runProfileRotationTick({ manual = false, accountsOverride = null,
     retrySoon(PROFILE_ROTATION_BUSY_RETRY_MS);
     return { ok: false, error: 'يوجد تدوير جارٍ حالياً، انتظر حتى ينتهي.' };
   }
-  const targetAccounts = cleanAccounts(accountsOverride || profileRotationState.accounts || []).map((name) => captureAccountIdentity(name)).filter(Boolean);
+  const names = cleanAccounts(accountsOverride || profileRotationState.accounts || []);
+  const targetAccounts = names.map((name) => captureAccountIdentity(name)).filter(Boolean);
   if (!targetAccounts.length) {
     retrySoon();
     return { ok: false, error: 'لا توجد حسابات متصلة محددة للتدوير.' };
@@ -8057,24 +8155,26 @@ async function runProfileRotationTick({ manual = false, accountsOverride = null,
 
   const batchUsedAvatars = new Set();
   const batchUsedBanners = new Set();
-  const results = [];
+  const newResult = (account) => ({
+    account,
+    at: Date.now(),
+    avatarChanged: false,
+    avatarFile: null,
+    bannerChanged: false,
+    bannerFile: null,
+    bannerSkipped: false,
+    bannerSkipReason: null,
+    ok: true,
+    error: null,
+  });
+  // An account that is offline misses its turn. It is named, or nobody would notice.
+  const results = names.filter((name) => !captureAccountIdentity(name)).map((name) => ({ ...newResult(name), ok: false, error: 'Account is not connected' }));
 
   try {
     for (let i = 0; i < targetAccounts.length && !stopped(); i += 1) {
       const identity = targetAccounts[i];
       const accountName = currentIdentityName(identity) || identity.name;
-      const itemResult = {
-        account: accountName,
-        at: Date.now(),
-        avatarChanged: false,
-        avatarFile: null,
-        bannerChanged: false,
-        bannerFile: null,
-        bannerSkipped: false,
-        bannerSkipReason: null,
-        ok: true,
-        error: null,
-      };
+      const itemResult = newResult(accountName);
 
       const patchPayload = {};
       let pickedAvatar = null;
@@ -8432,7 +8532,14 @@ app.post('/api/profile/media/upload', (req, res) => {
     }
     const id = `${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}`;
     const filename = `${id}${ext}`;
-    fs.writeFileSync(path.join(dir, filename), buffer, { mode: 0o600 });
+    try { fs.writeFileSync(path.join(dir, filename), buffer, { mode: 0o600 }); }
+    catch (error) {
+      // For example a full disk. The images before this one are saved all the same.
+      console.warn('[profile] unable to save an image:', error.message);
+      try { fs.rmSync(path.join(dir, filename), { force: true }); } catch {}
+      rejected.push({ name: String(item?.name || 'image'), error: 'تعذر حفظ الصورة في الخادم' });
+      continue;
+    }
     const entry = {
       id,
       filename,
@@ -8579,7 +8686,11 @@ app.use('/api', (error, _req, res, next) => {
 });
 app.get('/{*splat}', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 if (require.main === module) {
-  app.listen(PORT, '0.0.0.0', () => { console.log(`Voice Studio listening on http://localhost:${PORT}`); logDeviceCatalogStatus(); console.log(`[storage] dataDir=${DATA_DIR}; accountFile=${resolveDataFile('accounts.enc')}; activeTokensFile=${ACTIVE_TOKENS_FILE}; failedTokensFile=${FAILED_TOKENS_FILE}`); persistAccountSnapshots(); setInterval(() => { try { reconcileVoiceSessions(); } catch (error) { console.warn('[voice] session reconciliation failed:', error.message); } }, VOICE_RECONCILE_INTERVAL_MS).unref?.(); startVoiceWatchdog(); startupRestorePromise = restoreStartupState(); startupRestorePromise.catch((error) => console.warn('[restore] restore failed:', redact(error?.message || error))); });
+  app.listen(PORT, '0.0.0.0', (error) => {
+    // Going on would log every account in a second time, without a page to control it.
+    if (error) { console.error(`Voice Studio cannot listen on port ${PORT}: ${error.message}`); process.exit(1); }
+    console.log(`Voice Studio listening on http://localhost:${PORT}`); logDeviceCatalogStatus(); console.log(`[storage] dataDir=${DATA_DIR}; accountFile=${resolveDataFile('accounts.enc')}; activeTokensFile=${ACTIVE_TOKENS_FILE}; failedTokensFile=${FAILED_TOKENS_FILE}`); persistAccountSnapshots(); setInterval(() => { try { reconcileVoiceSessions(); } catch (error) { console.warn('[voice] session reconciliation failed:', error.message); } }, VOICE_RECONCILE_INTERVAL_MS).unref?.(); startVoiceWatchdog(); startupRestorePromise = restoreStartupState(); startupRestorePromise.catch((error) => console.warn('[restore] restore failed:', redact(error?.message || error)));
+  });
   const persistBeforeExit = () => { try { humanSuite.flushRhythm(); persistConnectedAccounts(); persistAccountSnapshots(); persistSessions(); persistAutomationTasks(); persistPlayingSessions(); } catch (error) { console.warn('[storage] final persistence failed:', error.message); } };
   process.once('SIGTERM', () => { persistBeforeExit(); process.exit(0); });
   process.once('SIGINT', () => { persistBeforeExit(); process.exit(0); });

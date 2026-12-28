@@ -18,7 +18,7 @@ function accountIn(line) {
 }
 const reload = () => Promise.all([loadSnapshot(), loadCatalog()]).catch(() => {});
 function limitNote(answer) {
-  if (answer.limitReached && answer.limitMessage) toast(answer.limitMessage, 'error');
+  if (answer.limitReached && answer.limitMessage) toast(serverText(answer.limitMessage), 'error');
 }
 
 async function connectOne() {

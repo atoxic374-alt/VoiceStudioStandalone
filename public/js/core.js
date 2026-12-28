@@ -15,6 +15,7 @@ export const store = {
   nitro: new Map(), // lower-case account name → Nitro and tag details
   joins: new Map(), // account → how joining a server went, or is going
   joinRun: null, // the accounts that join one after another
+  login: {}, // who uses this page: `role` is owner or client
   live: 'connecting', // connecting | live | offline
   loaded: false,
 };

@@ -1,6 +1,6 @@
 // Starts the page: login, sections, theme and language.
 import { initChooser } from './js/choose.js';
-import { emit, on, onlineClients, refresh, roomName, setLoginHandler, store } from './js/core.js';
+import { emit, on, onlineClients, post, refresh, roomName, setLoginHandler, store } from './js/core.js';
 import { applyTranslations, count, getLanguage, ltr, serverText, setLanguage, t } from './js/i18n.js';
 import { connectLive, keepFresh, loadAll } from './js/live.js';
 import { accounts } from './js/sections/accounts.js';
@@ -56,6 +56,7 @@ function drawShell() {
   const live = byId('liveState');
   live.dataset.state = store.live;
   setText(live.lastElementChild, t(`shell.${store.live}`));
+  byId('logoutButton').hidden = !store.login.required || !store.login.authenticated;
   drawTimedRoom();
   const online = onlineClients();
   const counts = {
@@ -112,8 +113,16 @@ async function logIn(password) {
     const answer = await response.json().catch(() => ({}));
     if (!response.ok || answer.success === false) return serverText(answer.error) || t('error.http', { status: response.status });
     const status = await fetch('/api/auth/status', { credentials: 'same-origin', cache: 'no-store' });
-    return (await status.json()).authenticated ? '' : t('login.noCookie');
+    store.login = await status.json();
+    refresh();
+    return store.login.authenticated ? '' : t('login.noCookie');
   } catch { return t('error.network'); }
+}
+async function logOut() {
+  try {
+    await post('/api/auth/logout');
+    location.reload();
+  } catch (error) { toast(errorText(error), 'error'); }
 }
 
 // Requests that were refused wait for the same login and then continue.
@@ -154,6 +163,7 @@ async function start() {
   on('render', () => { drawShell(); sections[current].render(); });
   byId('themeButton').addEventListener('click', toggleTheme);
   byId('languageButton').addEventListener('click', toggleLanguage);
+  byId('logoutButton').addEventListener('click', (event) => withBusy(event.currentTarget, logOut));
   document.querySelector('.skip-link').addEventListener('click', (event) => { event.preventDefault(); byId('main').focus(); });
   window.addEventListener('hashchange', openSection);
   openSection();

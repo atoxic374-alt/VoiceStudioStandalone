@@ -1,6 +1,7 @@
 // Overview: every account, where it is, and what needs attention.
 import { accountStatus, accountTitle, isOnline, modeOf, onlineClients, post, store } from '../core.js';
 import { count, formatDateTime, ltr, serverText, t } from '../i18n.js';
+import { loadSnapshot } from '../live.js';
 import { runOperation } from '../operations.js';
 import { allTasks, tasksOf } from '../tasks.js';
 import { avatar, button, byId, chip, countdown, empty, errorText, fillSelect, h, icon, nameLine, renderList, setText, toast, withBusy } from '../ui.js';
@@ -14,8 +15,22 @@ export const leaveRoom = (accounts) => runOperation({
   title: t('voice.leaving'), accounts, run: () => post('/api/voice/leave', { accounts }),
 });
 
+// With the token that is saved. A new token is entered in Accounts.
+async function reconnect(name) {
+  await runOperation({
+    title: t('accounts.reconnect'),
+    accounts: [name],
+    run: async () => {
+      await post('/api/discord/reconnect', { account: name });
+      return { results: [{ name, ok: true }] };
+    },
+  });
+  // No event tells why it failed and when it was tried.
+  loadSnapshot().catch(() => {});
+}
+
 function needsAttention(client) {
-  return ['offline', 'verification', 'reconnecting'].includes(accountStatus(client)) || tasksOf(client.name).some((task) => task.error);
+  return !!client.health?.requiredAction || ['offline', 'verification', 'reconnecting'].includes(accountStatus(client)) || tasksOf(client.name).some((task) => task.error);
 }
 const filters = {
   all: () => true,
@@ -45,6 +60,7 @@ function lastConnections({ lastLoginAt, lastAttemptAt }) {
 
 function accountRow({ client, title, status, members, tasks }) {
   const { voice } = client;
+  const { requiredAction, retryAt } = client.health || {};
   const connections = isOnline(client) ? '' : lastConnections(client.health || {});
   const mode = modeOf(voice);
   const problem = status === 'ready' || status === 'room' ? tasks.find((task) => task.error)?.error : client.health?.lastError;
@@ -59,9 +75,13 @@ function accountRow({ client, title, status, members, tasks }) {
       voice && status !== 'room' && chip(t(`status.${status}`), STATUS_TONES[status]),
       mode && chip(t(`mode.${mode}`), `mode-${mode}`),
       tasks.map(taskChip)),
-    voice && button(t('voice.leave'), { icon: 'leave', tone: 'danger small', dataset: { act: 'leave' }, onclick: () => leaveRoom([client.name]) }),
-    status === 'verification' && h('a', { class: 'button small', href: '#accounts' }, icon('link'), h('span', {}, t('accounts.relinkAction'))),
-    problem && h('p', { class: 'row-problem' }, serverText(problem)),
+    h('div', { class: 'row-actions' },
+      voice && button(t('voice.leave'), { icon: 'leave', tone: 'danger small', dataset: { act: 'leave' }, onclick: () => leaveRoom([client.name]) }),
+      !isOnline(client) && button(t('accounts.reconnect'), { icon: 'cycle', tone: 'small', dataset: { act: 'reconnect' }, onclick: () => reconnect(client.name) }),
+      status === 'verification' && h('a', { class: 'button small', href: '#accounts' }, icon('link'), h('span', {}, t('accounts.relinkAction')))),
+    requiredAction && h('p', { class: 'row-problem' }, t('dashboard.requiredAction', { action: requiredAction })),
+    retryAt ? h('p', { class: 'row-problem' }, t('dashboard.limitedUntil', { time: formatDateTime(retryAt) }))
+      : problem && h('p', { class: 'row-problem' }, serverText(problem)),
     connections && h('p', { class: 'row-info' }, connections));
 }
 
@@ -114,6 +134,7 @@ export const dashboard = {
   },
   render() {
     renderStats();
+    byId('backupCard').hidden = store.login.role === 'client'; // It holds every account.
     const sort = byId('dashboardSort');
     fillSelect(sort, ['account', 'server', 'members'].map((value) => ({ value, label: t(`dashboard.sort.${value}`) })), sort.value || 'account');
     for (const tab of document.querySelectorAll('[data-filter]')) {

@@ -50,6 +50,7 @@ function applySnapshot({ clients, sessions, refusedAccounts }) {
   store.loaded = true;
   tellRefused(refusedAccounts || []);
 }
+export const loadLogin = loader(async () => { store.login = await api('/api/auth/status'); });
 export const loadSnapshot = loader(async () => applySnapshot(await api('/api/dashboard/snapshot')));
 export const loadTasks = loader(async () => {
   const [rotations, cycles] = await Promise.all([api('/api/voice/rotations'), api('/api/voice/state-cycles')]);
@@ -90,7 +91,7 @@ const commandsSoon = soon(loadCommands, 100);
 const joinsSoon = soon(loadJoins, 100);
 
 export async function loadAll() {
-  const results = await Promise.allSettled([loadSnapshot(), loadTasks(), loadCatalog(), loadPlaying(), loadCommands(), loadProfile(), loadJoins()]);
+  const results = await Promise.allSettled([loadLogin(), loadSnapshot(), loadTasks(), loadCatalog(), loadPlaying(), loadCommands(), loadProfile(), loadJoins()]);
   const failure = results.find((result) => result.status === 'rejected');
   if (failure) throw failure.reason;
 }
