@@ -6705,8 +6705,8 @@ function startServerJoins(accountNames, { inviteCode, invite, context, postJoin 
     let refusals = 0;
     let requested = false;
     for (const { name: requestedName, identity } of queue) {
-      if (requested && !run.stopping) await new Promise((resolve) => setTimeout(resolve, JOIN_PAUSE_MS));
       const name = currentIdentityName(identity) || requestedName;
+      if (requested && !run.stopping) await applyHumanStepPause(name, 'joinQueue', JOIN_PAUSE_MS, () => !run.stopping);
       if (run.stopping) { recordJoinProcess(name, { status: 'stopped' }); continue; }
       if (!joinOf(name)) { run.done += 1; continue; } // The account was removed meanwhile.
       run.current = name;
