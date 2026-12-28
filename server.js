@@ -7836,6 +7836,11 @@ async function discordUserRestOnce(accountName, endpoint, options = {}) {
   );
   const headers = {
     ...clientHeaders,
+    Referer: 'https://discord.com/channels/@me',
+    'sec-fetch-dest': 'empty',
+    'sec-fetch-mode': 'cors',
+    'sec-fetch-site': 'same-origin',
+    ...(method !== 'GET' && method !== 'HEAD' ? { Origin: 'https://discord.com' } : {}),
     Authorization: found.entry.token,
     ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
     ...(options.headers || {}),

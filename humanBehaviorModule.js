@@ -862,6 +862,7 @@ class ClientProfileStore {
         headers: {
           ...(baseOptions.ws && baseOptions.ws.headers ? baseOptions.ws.headers : {}),
           'User-Agent': profile.browserUserAgent,
+          'Accept-Language': buildAcceptLanguage(profile.locale || 'en-US'),
           Origin: 'https://discord.com',
         },
       },

@@ -17,6 +17,7 @@ const {
   fetchDiscordWebCookies,
   loadCatalogOverride,
 } = require('../humanBehaviorModule');
+const { applyFetchedVersionsToCatalog } = require('../scripts/update-device-catalog');
 
 function tempDir(t, name) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), name));
@@ -339,3 +340,49 @@ test('browser catalog matches late-2026 versions and skips the legacy pre-DAVE d
   assert.equal(explicit.profileId, 'win10-discord-130');
   assert.equal('selectable' in explicit, false);
 });
+
+test('catalog updater merges fetched browser versions and build number without touching identity or legacy desktop entries', () => {
+  const desktopBefore = PROFILE_CATALOG.find((p) => p.id === 'win10-discord-130');
+  const { catalog, changed } = applyFetchedVersionsToCatalog(PROFILE_CATALOG, {
+    chromeWin: '161.0.9000.1',
+    chromeMac: '161.0.9000.2',
+    edgeWin: '160.0.4500.10',
+    firefox: '163.0.1',
+    discordBuildNumber: 705000,
+  });
+  assert.equal(changed, true);
+
+  const chromeWin = catalog.find((p) => p.id === 'win10-chrome-131');
+  assert.equal(chromeWin.browserVersion, '161.0.9000.1');
+  assert.match(chromeWin.browserUserAgent, /Chrome\/161\.0\.0\.0/);
+  assert.equal(chromeWin.clientBuildNumber, 705000);
+  assert.equal(chromeWin.locale, 'en-US');
+  assert.equal(chromeWin.timezone, 'America/New_York');
+
+  const edge = catalog.find((p) => p.id === 'win10-edge-131');
+  assert.equal(edge.browserVersion, '160.0.4500.10');
+  assert.match(edge.browserUserAgent, /Edg\/160\.0\.0\.0/);
+
+  const firefox = catalog.find((p) => p.id === 'linux-firefox-133');
+  assert.equal(firefox.browserVersion, '163.0.1');
+  assert.match(firefox.browserUserAgent, /Firefox\/163\.0/);
+
+  const desktopAfter = catalog.find((p) => p.id === 'win10-discord-130');
+  assert.deepEqual(desktopAfter, desktopBefore);
+
+  const noop = applyFetchedVersionsToCatalog(catalog, {
+    chromeWin: '161.0.9000.1',
+    chromeMac: '161.0.9000.2',
+    edgeWin: '160.0.4500.10',
+    firefox: '163.0.1',
+    discordBuildNumber: 705000,
+  });
+  assert.equal(noop.changed, false);
+});
+
+test('WebSocket handshake headers include Accept-Language matching the device locale', (t) => {
+  const suite = createHumanBehaviorSuite({ dataDir: tempDir(t, 'dev-sim-ws-lang-') });
+  const opts = suite.profiles.makeClientOptions('ws-acct', {}, { profileId: 'win10-edge-131' });
+  assert.equal(opts.ws.headers['Accept-Language'], opts.http.headers['accept-language']);
+});
+
