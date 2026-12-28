@@ -51,6 +51,7 @@ function isEmptyPersistedJson(file) {
     return false;
   }
 }
+/** The file and the copies an upload may leave next to it, "accounts (1).enc", newest first. */
 function listDataFiles(fileName, dataDir = DATA_DIR) {
   const ext = path.extname(fileName);
   const stem = ext ? fileName.slice(0, -ext.length) : fileName;
@@ -94,6 +95,7 @@ const VOICE_STATE_FILE = path.join(DATA_DIR, 'voice-sessions.json');
 const AUTOMATION_TASKS_FILE = path.join(DATA_DIR, 'automation-tasks.json');
 const PLAYING_FILE = path.join(DATA_DIR, 'playing-sessions.json');
 const PLAYING_LOG_FILE = path.join(DATA_DIR, 'playing-events.log');
+const REFUSED_ACCOUNTS_FILE = path.join(DATA_DIR, 'refused-accounts.log');
 const CLIENT_BIND_FILE = path.join(DATA_DIR, 'client-binding.json');
 const MEDIA_LOG_FILE = path.join(DATA_DIR, 'media-events.log');
 const MEDIA_RETRY_STATE_FILE = path.join(DATA_DIR, 'media-retry-state.json');
@@ -704,6 +706,7 @@ const MEDIA_CIRCUIT_OPEN_MS = 15 * 60 * 1000;
 const ACCOUNT_RESTORE_CONCURRENCY = Math.max(1, Math.min(3, Number(process.env.ACCOUNT_RESTORE_CONCURRENCY || 2)));
 const ACCOUNT_RETRY_MS = Math.max(1000, Number(process.env.ACCOUNT_RETRY_MS || 5 * 60_000));
 const ACCOUNT_CONNECT_CONCURRENCY = Math.max(1, Math.min(3, Number(process.env.ACCOUNT_CONNECT_CONCURRENCY || 2)));
+const TOKEN_RECHECK_DELAY_MS = 1000;
 const DISCORD_PREFLIGHT_TIMEOUT_MS = Math.max(3000, Math.min(15000, Number(process.env.DISCORD_PREFLIGHT_TIMEOUT_MS || 8000)));
 // A single process-wide FIFO gate serializes media handshakes across accounts
 // and callers. It covers setup/confirmation only, not the lifetime of a stream.
@@ -1219,6 +1222,8 @@ async function restoreStateCycleAccount(name, task, expectedRunToken = task?.run
   return withAccountLock(name, () => executeStateForAccount(name, task, desiredState, expectedRunToken));
 }
 let automationTaskPersistenceSuppressed = false;
+// While the app starts, the saved tasks wait here until all accounts are in.
+let tasksToRestore = null;
 async function withAutomationTaskPersistenceSuppressed(operation) {
   const wasSuppressed = automationTaskPersistenceSuppressed;
   automationTaskPersistenceSuppressed = true;
@@ -1233,9 +1238,8 @@ async function withAutomationTaskPersistenceSuppressed(operation) {
   }
 }
 function persistAutomationTasks() {
-  if (automationTaskPersistenceSuppressed) return;
-  const payload = {
-    version: 1,
+  if (automationTaskPersistenceSuppressed) return false;
+  return writeAutomationTasks({
     rotations: [...rotations.values()].map(({ timer, running, addingAccounts, ...task }) => task),
     stateCycles: [...stateCycles.values()].map(({ timer, running, addingAccounts, ...task }) => task),
     pendingVoiceLeaves: [...pendingVoiceLeaves.values()].map(({ timer, running, ...item }) => item),
@@ -1245,10 +1249,25 @@ function persistAutomationTasks() {
       accounts: timedRoomOverride.accounts, previousRooms: timedRoomOverride.previousRooms, startedAt: timedRoomOverride.startedAt, endsAt: timedRoomOverride.endsAt,
       tasks: timedRoomOverride.tasks.map(({ task, account, kind, wasPaused }) => ({ taskId: task.id, account, kind, wasPaused })),
     } : null,
-    savedAt: Date.now(),
-  };
+  });
+}
+function writeAutomationTasks(tasks) {
+  const payload = { version: 1, ...tasks, savedAt: Date.now() };
   const temp = `${AUTOMATION_TASKS_FILE}.tmp`;
-  try { fs.writeFileSync(temp, JSON.stringify(payload, null, 2), { mode: 0o600 }); fs.renameSync(temp, AUTOMATION_TASKS_FILE); } catch (error) { try { fs.rmSync(temp, { force: true }); } catch {} console.warn('[automation] unable to persist tasks:', error.message); }
+  try { fs.writeFileSync(temp, JSON.stringify(payload, null, 2), { mode: 0o600 }); fs.renameSync(temp, AUTOMATION_TASKS_FILE); return true; } catch (error) { try { fs.rmSync(temp, { force: true }); } catch {} console.warn('[automation] unable to persist tasks:', error.message); }
+}
+/** An account that is removed while the app starts must not come back with the saved tasks. */
+function removeAccountFromSavedTasks(saved, name, userId) {
+  for (const task of [...saved.rotations, ...saved.stateCycles]) forgetTaskAccount(task, name);
+  saved.pendingVoiceLeaves = saved.pendingVoiceLeaves.filter((leave) => leave?.name !== name);
+  saved.roomsBeforeOff = saved.roomsBeforeOff.filter((room) => String(room?.userId) !== userId);
+  const timed = saved.timedRoomOverride;
+  if (timed) {
+    timed.accounts = (timed.accounts || []).filter((account) => account !== name);
+    timed.tasks = (timed.tasks || []).filter(({ account }) => account !== name);
+    if (!timed.accounts.length) saved.timedRoomOverride = null;
+  }
+  writeAutomationTasks(saved);
 }
 function loadAutomationTasks() {
   const merged = { rotations: [], stateCycles: [], pendingVoiceLeaves: [], roomsBeforeOff: [], timedRoomOverride: null };
@@ -1261,7 +1280,7 @@ function loadAutomationTasks() {
     for (const [index, item] of incoming.entries()) if (item && typeof item === 'object') items.set(keyFor(item, index), item);
     return [...items.values()];
   };
-  for (const file of listDataFiles('automation-tasks.json')) {
+  for (const file of listDataFiles('automation-tasks.json').reverse()) {
     try {
       const value = JSON.parse(fs.readFileSync(file.fullPath, 'utf8').replace(/^\uFEFF/, '').trim());
       if (!value || typeof value !== 'object') continue;
@@ -1287,11 +1306,11 @@ function loadAutomationTasks() {
 function persistPlayingSessions() {
   const safe = [...playingSessions.values()].map(({ timer, running, ...session }) => session);
   const temp = `${PLAYING_FILE}.tmp`;
-  try { fs.writeFileSync(temp, JSON.stringify(safe, null, 2), { mode: 0o600 }); fs.renameSync(temp, PLAYING_FILE); } catch (error) { try { fs.rmSync(temp, { force: true }); } catch {} console.warn('[playing] unable to persist sessions:', error.message); }
+  try { fs.writeFileSync(temp, JSON.stringify(safe, null, 2), { mode: 0o600 }); fs.renameSync(temp, PLAYING_FILE); return true; } catch (error) { try { fs.rmSync(temp, { force: true }); } catch {} console.warn('[playing] unable to persist sessions:', error.message); }
 }
 function loadPlayingSessions() {
   const sessions = new Map();
-  for (const file of listDataFiles('playing-sessions.json')) {
+  for (const file of listDataFiles('playing-sessions.json').reverse()) {
     try {
       const value = JSON.parse(fs.readFileSync(file.fullPath, 'utf8').replace(/^\uFEFF/, '').trim());
       if (!Array.isArray(value)) continue;
@@ -2839,7 +2858,7 @@ async function clearVoiceFlags(client, guildId, channelId, current = {}) {
 }
 function readPersistedSessions() {
   const sessions = new Map();
-  for (const file of listDataFiles('voice-sessions.json')) {
+  for (const file of listDataFiles('voice-sessions.json').reverse()) {
     try {
       const value = JSON.parse(fs.readFileSync(file.fullPath, 'utf8').replace(/^\uFEFF/, '').trim());
       if (!Array.isArray(value)) continue;
@@ -2858,6 +2877,7 @@ function persistSessions() {
   try {
     fs.writeFileSync(temp, JSON.stringify(safe, null, 2));
     fs.renameSync(temp, VOICE_STATE_FILE);
+    return true;
   } catch (error) {
     try { fs.rmSync(temp, { force: true }); } catch {}
     console.warn('[voice] unable to persist sessions:', error.message);
@@ -4565,36 +4585,79 @@ function startVoiceWatchdog() {
   startVoiceWatchdog.timer = timer;
   return timer;
 }
-function markTokenChanged(name, token, error) {
-  const previous = clients.get(name);
-  const savedKey = findCaseInsensitiveKey(savedAccountRecords, name);
-  const failedKey = findCaseInsensitiveKey(failedAccountRecords, name);
-  const ownToken = previous?.token || savedAccountRecords.get(savedKey)?.token;
-  if (ownToken && connectionTokenKey(ownToken) !== connectionTokenKey(token)) return false;
-  if (!previous && !savedKey && !failedKey) return false;
+/** Removes an account with everything that is kept for it. */
+function removeAccount(name, source) {
+  const token = clients.get(name)?.token || savedAccountRecords.get(name)?.token;
+  const userId = String(clients.get(name)?.client?.user?.id || tokenUserId(token));
   cancelAccountOperation(name);
-  // Like every other account that is offline, it keeps its room, its tasks and
-  // its Playing setup, and continues with them when it is linked again.
+  if (timedRoomAccountLocked(name)) detachTimedRoomAccount(name);
+  stopTasksForAccount(name);
+  playingSessions.delete(name);
+  playingSafety.delete(name);
+  persistPlayingSessions();
+  replaceProfileRotationAccount(name, null);
   stopSyntheticStream(name, { leaveVoice: true });
-  try { previous?.client?.destroy?.(); } catch {}
+  for (const leave of [...pendingVoiceLeaves.values()]) if (leave.name === name) clearPendingVoiceLeave(name, leave.guildId);
+  if (roomsBeforeOff.delete(userId)) persistAutomationTasks();
+  if (tasksToRestore) removeAccountFromSavedTasks(tasksToRestore, name, userId);
+  removeSessionsForAccount(name);
+  clearConnectedAccountCache(name);
+  renameJoinProcess(name, null);
+  clients.delete(name);
+  forgetPersistedAccount(name);
+  persistConnectedAccounts();
+  emitLive('account.disconnected', { name, source });
+}
+/** Closes a connection that cannot go on. The account keeps everything and is connected again after a while. */
+function takeAccountOffline(name, reason) {
+  const { client, token, savedAt } = clients.get(name);
+  cancelAccountOperation(name);
+  stopSyntheticStream(name, { leaveVoice: true });
+  try { client.destroy?.(); } catch {}
   clearConnectedAccountCache(name);
   clients.delete(name);
-  // Keep the saved credential; a failed connection must not erase the account.
-  const saved = savedKey ? savedAccountRecords.get(savedKey) : null;
-  const retainedToken = previous?.token || saved?.token || token;
-  if (retainedToken) {
-    if (savedKey && savedKey !== name) savedAccountRecords.delete(savedKey);
-    if (failedKey && failedKey !== name) failedAccountRecords.delete(failedKey);
-    savedAccountRecords.set(name, { name, token: retainedToken, savedAt: previous?.savedAt || saved?.savedAt || Date.now() });
-    failedAccountRecords.set(name, {
-      name, token: retainedToken, status: 'reauth-required',
-      error: redact(error?.message || String(error || 'Login failed')),
-      savedAt: saved?.savedAt || Date.now(), lastAttemptAt: Date.now(),
-    });
+  savedAccountRecords.set(name, { name, token, savedAt });
+  recordFailedAccount(name, token, new Error(reason), 'connection-failed');
+  emitLive('account.offline', { name, error: reason });
+}
+/** Asks Discord whose token this is: the cheapest way to see whether it is still accepted. */
+function requestTokenOwner(token, clientOptions) {
+  const headers = Object.entries(clientOptions.http?.headers || {}).filter(([, value]) => value !== undefined);
+  return fetch('https://discord.com/api/v10/users/@me', {
+    headers: { ...Object.fromEntries(headers), Authorization: token },
+    signal: AbortSignal.timeout(DISCORD_PREFLIGHT_TIMEOUT_MS),
+  });
+}
+const UNCONFIRMED_REFUSAL = 'رفض Discord التوكن مرة ولم يؤكد الرفض';
+/**
+ * An account whose token Discord refuses is removed at once, and that cannot be
+ * undone. So the refusal has to be repeated: one wrong answer during an outage
+ * must not cost an account its tasks.
+ */
+async function refusalIsConfirmed(token, clientOptions) {
+  await new Promise((resolve) => setTimeout(resolve, TOKEN_RECHECK_DELAY_MS));
+  try { return (await requestTokenOwner(token, clientOptions)).status === 401; }
+  catch { return false; }
+}
+// The last accounts that were removed this way, oldest first. It may happen while
+// no page is open, so the page also shows it later.
+const REFUSED_ACCOUNTS_KEPT = 50;
+const refusedAccounts = readEventLog(REFUSED_ACCOUNTS_FILE, REFUSED_ACCOUNTS_KEPT);
+/** Removes the accounts with this token. Another token of the same account is not touched. */
+function removeAccountsOfRefusedToken(token) {
+  const key = connectionTokenKey(token);
+  const names = new Set([...savedAccountRecords, ...clients].filter(([, account]) => connectionTokenKey(account.token) === key).map(([name]) => name));
+  for (const name of names) {
+    const record = { name, at: Date.now() };
+    refusedAccounts.push(record);
+    refusedAccounts.splice(0, refusedAccounts.length - REFUSED_ACCOUNTS_KEPT);
+    try { appendEventLog(REFUSED_ACCOUNTS_FILE, record); } catch (error) { console.warn('[accounts] unable to record a refused account:', error.message); }
+    console.warn(`[accounts] removed ${name}: Discord refused its token`);
+    const client = clients.get(name)?.client;
+    removeAccount(name, 'token-refused');
+    try { client?.destroy?.(); } catch {}
   }
-  persistConnectedAccounts();
-  emitLive('account.retained', { name, client: buildClientSnapshots().find((item) => item.name === name) || null });
-  return true;
+  return [...names];
 }
 async function discordPreflightError(response) {
   const status = response.status;
@@ -4670,12 +4733,14 @@ async function connectOneWithRetry(token, name) {
       await new Promise((resolve) => setTimeout(resolve, delay));
     }
   }
-  const finalName = offlineSavedAccountName(null, normalizedToken) || String(name || '').trim().slice(0, 48) || `account-${clients.size + 1}`;
   const kind = discordErrorKind(lastError);
   if (kind === 'invalid-credential') {
-    markTokenChanged(finalName, normalizedToken, lastError);
-    throw new Error('رفض Discord بيانات الاعتماد أو تم إبطال التوكن. لن تتم إعادة المحاولة تلقائيًا.');
+    const removed = removeAccountsOfRefusedToken(normalizedToken);
+    throw new Error(removed.length
+      ? `رفض Discord التوكن أو أُبطل، فحُذف من اللوحة مع مهامه وإعداداته: ${removed.join('، ')}`
+      : 'رفض Discord التوكن أو أُبطل');
   }
+  const finalName = offlineSavedAccountName(null, normalizedToken) || String(name || '').trim().slice(0, 48) || `account-${clients.size + 1}`;
   if (isCaptchaChallengeError(lastError)) {
     const verificationError = new Error(formatDiscordConnectionError(lastError));
     recordFailedAccount(finalName, normalizedToken, verificationError, 'verification-required');
@@ -5657,16 +5722,7 @@ async function connectOne(token, name) {
       async () => {
         // Validate through REST first. Revoked tokens fail here without allocating
         // a Gateway/WebSocket session, which is much cheaper during bulk restore.
-        const preflightHeaders = Object.fromEntries(
-          Object.entries(clientOptions.http?.headers || {}).filter(([, value]) => value !== undefined)
-        );
-        const response = await fetch('https://discord.com/api/v10/users/@me', {
-          headers: {
-            ...preflightHeaders,
-            Authorization: normalizedToken,
-          },
-          signal: AbortSignal.timeout(DISCORD_PREFLIGHT_TIMEOUT_MS),
-        });
+        const response = await requestTokenOwner(normalizedToken, clientOptions);
         if (!response.ok) throw await discordPreflightError(response);
         await client.login(normalizedToken);
         await humanSuite.behavior.pauseAfterReady(client);
@@ -5678,6 +5734,8 @@ async function connectOne(token, name) {
     // destroy that partially-created client so failed attempts do not retain
     // Gateway listeners, sockets, timers, or caches in memory.
     try { await client.destroy?.(); } catch {}
+    const wouldBeRemoved = discordErrorKind(error) === 'invalid-credential' && offlineSavedAccountName(null, normalizedToken);
+    if (wouldBeRemoved && !await refusalIsConfirmed(normalizedToken, clientOptions)) throw Object.assign(new Error(UNCONFIRMED_REFUSAL), { status: 503 });
     throw error;
   } finally {
     connectingTokens.delete(tokenConnectionKey);
@@ -5726,12 +5784,26 @@ async function connectOne(token, name) {
   rememberGatewaySession(finalName, client);
   removeAccountRecordByName(failedAccountRecords, finalName);
   persistConnectedAccounts();
+  // Discord refused something of this account: is it the token itself?
+  let closedForGood = false;
+  let checkingToken = false;
+  entry.checkToken = async () => {
+    if (checkingToken || !isCurrentClient()) return;
+    checkingToken = true;
+    const confirmed = await refusalIsConfirmed(normalizedToken, clientOptions);
+    checkingToken = false;
+    if (confirmed) removeAccountsOfRefusedToken(normalizedToken);
+    else if (closedForGood && isCurrentClient()) takeAccountOffline(finalName, UNCONFIRMED_REFUSAL);
+  };
+  // A refused request can show a dead token while the Gateway is still open.
+  const sendRequest = client.rest.request;
+  client.rest.request = async (...args) => {
+    try { return await sendRequest.apply(client.rest, args); }
+    catch (error) { if (error?.httpStatus === 401) entry.checkToken(); throw error; }
+  };
   const markError = (error) => {
     if (!isCurrentClient()) return;
-    if (isInvalidCredentialError(error)) {
-      markTokenChanged(finalName, normalizedToken, error);
-      return;
-    }
+    if (isInvalidCredentialError(error)) entry.checkToken();
     entry.lastError = redact(error?.message || String(error || 'Unknown Discord client error'));
     entry.lastSeenAt = Date.now();
     emitLive('account.health.changed', { account: accountHealth(finalName, entry) });
@@ -5761,13 +5833,10 @@ async function connectOne(token, name) {
   client.on?.('shardResume', () => runGatewayReady(false));
   const onShardDisconnect = (event) => {
     if (!isCurrentClient()) return;
-    if (isInvalidCredentialClose(event)) {
-      const error = Object.assign(new Error('Discord rejected the account credentials'), { code: 4004, discordCloseCode: 4004 });
-      markTokenChanged(finalName, normalizedToken, error);
-      return;
-    }
     entry.lastError = `Gateway disconnected with code ${Number(event?.code ?? event?.closeCode ?? 0) || 'unknown'}`;
     reportGatewayHealth();
+    // The library does not connect again after this close.
+    if (isInvalidCredentialClose(event)) { closedForGood = true; entry.checkToken(); }
   };
   client.on?.('shardDisconnect', onShardDisconnect);
   for (const event of ['shardReconnecting', 'shardError']) client.on?.(event, reportGatewayHealth);
@@ -6021,6 +6090,7 @@ app.get('/api/storage/portable-backup', (req, res) => {
     return res.status(400).json({ success: false, error: error.message });
   }
 });
+function dashboardSnapshot() { return { clients: buildClientSnapshots(), sessions: buildVoiceSessionSnapshots(), refusedAccounts }; }
 app.get('/api/events', (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -6050,7 +6120,7 @@ app.get('/api/events', (req, res) => {
   };
   res.on('drain', onDrain);
   liveEvents.on('event', send);
-  send({ type: 'snapshot', at: Date.now(), seq: liveEventSequence, clients: buildClientSnapshots(), sessions: buildVoiceSessionSnapshots() });
+  send({ type: 'snapshot', at: Date.now(), seq: liveEventSequence, ...dashboardSnapshot() });
   req.on('close', cleanup);
   res.on('close', cleanup);
   res.on('error', cleanup);
@@ -6058,7 +6128,7 @@ app.get('/api/events', (req, res) => {
 app.get('/api/accounts/health', (_req, res) => ok(res, { accounts: [...clients.entries()].map(([name, entry]) => accountHealth(name, entry)) }));
 app.get('/api/discord/clients', (_req, res) => ok(res, { clients: buildClientSnapshots() }));
 app.get('/api/discord/commands', (_req, res) => ok(res, { settings: commandSettings(), timedRoom: timedRoomSnapshot(), recent: recentCommands }));
-app.get('/api/dashboard/snapshot', (_req, res) => ok(res, { clients: buildClientSnapshots(), sessions: buildVoiceSessionSnapshots() }));
+app.get('/api/dashboard/snapshot', (_req, res) => ok(res, dashboardSnapshot()));
 function accountLimitMessage() {
   return `وصلت إلى الحد الحالي (${limit} حسابًا). يُرجى دفع 20$ لزيادة الحد إلى ${limit + 10} حسابًا.`;
 }
@@ -6218,6 +6288,13 @@ async function resolveInviteCached(client, inviteCode) {
     inviteResolutionCache.set(inviteCode, { invite, expiresAt: Date.now() + INVITE_CACHE_TTL_MS });
   }
   return invite;
+}
+/** A dead token says nothing about the invite; then the next account asks. */
+async function resolveInviteWithAny(connected, inviteCode) {
+  for (const client of connected) {
+    try { return await resolveInviteCached(client, inviteCode); }
+    catch (error) { if (httpStatusOf(error) !== 401 || client === connected.at(-1)) throw error; }
+  }
 }
 
 const joinOf = (account) => joinProcesses.get(String(account).toLocaleLowerCase());
@@ -6591,6 +6668,7 @@ function startServerJoins(accountNames, { inviteCode, invite, context, postJoin 
       if (requested && !run.stopping) await new Promise((resolve) => setTimeout(resolve, JOIN_PAUSE_MS));
       const name = currentIdentityName(identity) || requestedName;
       if (run.stopping) { recordJoinProcess(name, { status: 'stopped' }); continue; }
+      if (!joinOf(name)) { run.done += 1; continue; } // The account was removed meanwhile.
       run.current = name;
       changed();
       const result = await joinServerForAccount(name, inviteCode, { invite, context, postJoin, runId: run.id });
@@ -6663,11 +6741,11 @@ app.post('/api/ts/join-server-bulk', async (req, res) => {
   const accountNames = cleanAccounts(req.body?.accounts);
   if (!accountNames.length) return fail(res, new Error('Select at least one connected account'), 400);
 
-  const resolver = accountNames.map((name) => getClient(name)).find(Boolean);
-  if (!resolver) return fail(res, new Error('None of the selected accounts is connected'), 404);
+  const connected = accountNames.map((name) => getClient(name)).filter(Boolean);
+  if (!connected.length) return fail(res, new Error('None of the selected accounts is connected'), 404);
 
   let invite;
-  try { invite = await resolveInviteCached(resolver, inviteCode); }
+  try { invite = await resolveInviteWithAny(connected, inviteCode); }
   catch (error) {
     return fail(res, new Error(discordErrorDetails(error, 'Unable to resolve Discord invite')), httpStatusOf(error) || 400);
   }
@@ -6707,11 +6785,11 @@ app.post('/api/ts/check-membership', async (req, res) => {
   if (inviteCode instanceof Error) return fail(res, inviteCode, 400);
   const accountNames = cleanAccounts(req.body?.accounts);
   if (!accountNames.length) return fail(res, new Error('Select at least one connected account'), 400);
-  const inviteResolver = accountNames.map((name) => getClient(name)).find(Boolean);
-  if (!inviteResolver) return fail(res, new Error('None of the selected accounts is connected'), 404);
+  const connected = accountNames.map((name) => getClient(name)).filter(Boolean);
+  if (!connected.length) return fail(res, new Error('None of the selected accounts is connected'), 404);
 
   let invite;
-  try { invite = await resolveInviteCached(inviteResolver, inviteCode); }
+  try { invite = await resolveInviteWithAny(connected, inviteCode); }
   catch (error) {
     return fail(res, new Error(discordErrorDetails(error, 'Unable to resolve Discord invite')), httpStatusOf(error) || 400);
   }
@@ -6842,18 +6920,7 @@ async function disconnectAccountFromSelfCommand(name, requesterId) {
     logPlayingCommand('self_disconnect_destroy_failed', { account: accountName, accountId, error: message }, 'error');
     return { ok: false, error: `Could not close this account connection: ${message}` };
   }
-  cancelAccountOperation(accountName);
-  stopTasksForAccount(accountName);
-  if (roomsBeforeOff.delete(accountId)) persistAutomationTasks();
-  replaceProfileRotationAccount(accountName, null);
-  stopSyntheticStream(accountName, { leaveVoice: true });
-  removeSessionsForAccount(accountName);
-  clearConnectedAccountCache(accountName);
-  renameJoinProcess(accountName, null);
-  clients.delete(accountName);
-  forgetPersistedAccount(accountName);
-  persistConnectedAccounts();
-  emitLive('account.disconnected', { name: accountName, source: 'discord-self-command' });
+  removeAccount(accountName, 'discord-self-command');
   logPlayingCommand('account_self_disconnected', { account: accountName, accountId, source: 'discord-command' });
   return { ok: true, name: accountName };
 }
@@ -7411,9 +7478,26 @@ async function restoreAutomationTasks(saved = loadAutomationTasks()) {
     }).catch((error) => logMediaEvent('error', 'state_cycle.restore_failed', { taskId: task.id, error: error?.message || String(error) }));
   }
 }
+/**
+ * What the copies next to a data file hold is loaded with it at the start. Once
+ * the file itself has all of it they go into a folder; otherwise they would bring
+ * back at every start what was removed since.
+ */
+function setMergedCopiesAside() {
+  const savers = { 'accounts.enc': persistConnectedAccounts, 'voice-sessions.json': persistSessions, 'automation-tasks.json': persistAutomationTasks, 'playing-sessions.json': persistPlayingSessions };
+  const folder = path.join(DATA_DIR, `.merged-copies-${Date.now()}`);
+  for (const [name, save] of Object.entries(savers)) {
+    const copies = listDataFiles(name).filter((file) => file.name !== name);
+    if (!copies.length || !save()) continue;
+    fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+    for (const copy of copies) fs.renameSync(copy.fullPath, path.join(folder, copy.name));
+    console.log(`[storage] merged ${copies.map((copy) => copy.name).join(', ')} into ${name}; kept in ${path.basename(folder)}`);
+  }
+}
 async function restoreStartupState() {
-  return withAutomationTaskPersistenceSuppressed(async () => {
+  await withAutomationTaskPersistenceSuppressed(async () => {
     const savedTasks = loadAutomationTasks();
+    tasksToRestore = savedTasks;
     // One broken part must not cost the user the others. The error is still
     // raised at the end, so an incomplete restore never overwrites the file.
     const failures = [];
@@ -7427,8 +7511,10 @@ async function restoreStartupState() {
     await restore('automation tasks', () => restoreAutomationTasks(savedTasks));
     await restore('timed room', () => restoreTimedRoomOverride(savedTasks.timedRoomOverride));
     await restore('profile rotation', () => restoreProfileRotation());
+    tasksToRestore = null;
     if (failures.length) throw new Error(failures.join(' | '));
   });
+  setMergedCopiesAside();
 }
 
 // ============================================================================
@@ -7710,6 +7796,7 @@ async function discordUserRestOnce(accountName, endpoint, options = {}) {
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = { message: text }; }
   if (!response.ok) {
+    if (response.status === 401) found.entry.checkToken?.();
     const err = new Error(data?.message || `Discord HTTP ${response.status}`);
     err.status = response.status;
     err.code = data?.code;
@@ -8108,6 +8195,8 @@ function replaceProfileRotationAccount(oldName, newName) {
   const accounts = profileRotationState.accounts || [];
   if (!accounts.some((name) => String(name).toLocaleLowerCase() === lower)) return;
   profileRotationState.accounts = cleanAccounts(accounts.map((name) => String(name).toLocaleLowerCase() === lower ? newName : name));
+  // Like a task, the rotation ends with its last account.
+  if (!profileRotationState.accounts.length) { endProfileRotation(); return; }
   saveProfileRotationState();
   emitProfileRotation();
 }
@@ -8361,14 +8450,17 @@ app.post('/api/profile/rotation/start', async (req, res) => {
   return ok(res, { snapshot: getProfileSnapshot() });
 });
 
-app.post('/api/profile/rotation/stop', (_req, res) => {
-  profileRotationRun += 1;
+function endProfileRotation() {
   profileRotationState.active = false;
   profileRotationState.nextAt = null;
   clearTimeout(profileRotationTimer);
   profileRotationTimer = null;
   saveProfileRotationState();
   emitProfileRotation();
+}
+app.post('/api/profile/rotation/stop', (_req, res) => {
+  profileRotationRun += 1;
+  endProfileRotation();
   return ok(res, { snapshot: getProfileSnapshot() });
 });
 
@@ -8418,7 +8510,7 @@ Object.assign(module.exports, { parseTimedRoomCommand, startTimedRoomOverride, f
 Object.assign(module.exports, { timedRoomConflict, restoreTimedRoomOverride, classifyTimedRoomDeparture });
 Object.assign(module.exports, { connectedTimedRoomAccounts });
 Object.assign(module.exports, { isInvalidCredentialError, isInvalidCredentialClose });
-Object.assign(module.exports, { markTokenChanged });
+Object.assign(module.exports, { removeAccountsOfRefusedToken, restoreStartupState });
 Object.assign(module.exports, { normalizeDiscordTokenInput, connectionTokenKey, formatDiscordConnectionError });
 Object.assign(module.exports, { watchdogRotation, wakePlaying, loginLibrarySupportsDave, waitForMediaSource, createAccountStreamer, closeStreamer, keyBelongsToAccount });
 Object.assign(module.exports, { listDataFiles, renameAccountRecordMap, removeAccountRecordByName, uniqueSavedAccountName, renamePersistedAccount, forgetPersistedAccount, persistConnectedAccounts, retryOfflineAccounts });

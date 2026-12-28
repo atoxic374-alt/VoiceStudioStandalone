@@ -6,7 +6,7 @@ import { allTasks, tasksOf } from '../tasks.js';
 import { avatar, button, byId, chip, countdown, empty, errorText, fillSelect, h, icon, nameLine, renderList, setText, toast, withBusy } from '../ui.js';
 
 const PAGE = 20;
-const STATUS_TONES = { room: 'success', ready: '', reconnecting: 'warn', offline: 'error', credential: 'error' };
+const STATUS_TONES = { room: 'success', ready: '', reconnecting: 'warn', offline: 'error', verification: 'error' };
 let filter = 'all';
 let shown = PAGE;
 
@@ -15,7 +15,7 @@ export const leaveRoom = (accounts) => runOperation({
 });
 
 function needsAttention(client) {
-  return ['offline', 'credential', 'reconnecting'].includes(accountStatus(client)) || tasksOf(client.name).some((task) => task.error);
+  return ['offline', 'verification', 'reconnecting'].includes(accountStatus(client)) || tasksOf(client.name).some((task) => task.error);
 }
 const filters = {
   all: () => true,
@@ -53,7 +53,7 @@ function accountRow({ client, title, status, members, tasks }) {
       mode && chip(t(`mode.${mode}`), `mode-${mode}`),
       tasks.map(taskChip)),
     voice && button(t('voice.leave'), { icon: 'leave', tone: 'danger small', dataset: { act: 'leave' }, onclick: () => leaveRoom([client.name]) }),
-    status === 'credential' && h('a', { class: 'button small', href: '#accounts' }, icon('link'), h('span', {}, t('accounts.relinkAction'))),
+    status === 'verification' && h('a', { class: 'button small', href: '#accounts' }, icon('link'), h('span', {}, t('accounts.relinkAction'))),
     problem && h('p', { class: 'row-problem' }, serverText(problem)));
 }
 

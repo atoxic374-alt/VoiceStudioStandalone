@@ -169,11 +169,13 @@ describe('commands of one account', { concurrency: 32 }, () => {
   test('disconnect removes only the account that wrote it', async () => {
     await link('retired', 'partner');
     const rotation = await startRotation(['retired', 'partner'], HUB, [LOUNGE, GAMING]);
+    await post('/api/playing/save', { account: 'retired', guildId: HUB, channelId: CHAT, steps: [{ button: 'Not there' }], intervalMs: 60_000 });
     await say('retired', 'off');
     assert.equal((await say('retired', 'disconnect')).reactions, '✅');
     assert.equal(clients.has('retired'), false);
     assert.equal(atDiscord('retired'), null);
     assert.deepEqual(rotation.accounts, ['partner']);
+    assert.equal(playingSessions.has('retired'), false);
     assert.deepEqual(server.loadAccounts().map(({ name }) => name).filter((name) => ['retired', 'partner'].includes(name)), ['partner']);
     assert.equal(server.loadAutomationTasks().roomsBeforeOff.some(({ userId }) => userId === discord.users.get('retired').id), false);
   });

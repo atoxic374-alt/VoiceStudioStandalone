@@ -79,46 +79,6 @@ describe('workflows with a simulated Discord', { concurrency: 32 }, () => {
     assert.equal(atDiscord('returning').room, LOUNGE);
   });
 
-  test('an account whose token was refused continues with a new one: name, room, tasks and Playing setup', async () => {
-    connect('steady');
-    const user = discord.addUser('renewed', { guilds: [HUB] });
-    // As at Discord, a token starts with the id of its user.
-    const tokenOf = (part) => `${Buffer.from(user.id).toString('base64')}.${part}.x`;
-    const shown = async () => (await get('/api/dashboard/snapshot')).clients.filter(({ name, id }) => name === 'My account' || id === user.id || name.startsWith('renewed'));
-    user.token = tokenOf('old');
-    assert.equal((await post('/api/discord/connect', { name: 'My account', token: user.token })).success, true);
-    await post('/api/playing/save', { account: 'My account', guildId: HUB, channelId: CHAT, steps: [{ button: 'Not there' }], intervalMs: 60_000 });
-    await post('/api/playing/start', { accounts: ['My account'] });
-    const { id } = await post('/api/voice/rotation/start', { accounts: ['My account', 'steady'], guildId: HUB, channelIds: [LOUNGE, GAMING], intervalMs: 3_600_000 });
-    const task = rotations.get(id);
-    await until(() => !task.running && atDiscord('renewed') && atDiscord('steady'), 'the first step');
-    await setState(['My account'], { selfDeaf: true });
-    const before = atDiscord('renewed');
-
-    const { client } = clients.get('My account');
-    user.token = tokenOf('new');
-    client.emit('shardDisconnect', { code: 4004 }, 0);
-    const [offline] = await shown();
-    assert.equal(offline.health.credentialState, 'reauth-required');
-    assert.doesNotMatch(offline.health.lastError, /redacted/);
-    assert.equal(offline.voice, null);
-    assert.equal(atDiscord('renewed'), null);
-    await nextStep(task);
-    assert.equal(task.accountStatus['My account'].error, 'Account is not connected');
-    assert.equal(task.accountStatus.steady.ok, true, 'the others go on');
-
-    assert.equal((await post('/api/discord/connect', { token: user.token })).name, 'My account');
-    assert.deepEqual((await shown()).map((shownClient) => [shownClient.name, shownClient.id]), [['My account', user.id]], 'one entry, connected again');
-    const [saved] = server.loadAccounts().filter(({ name }) => name === 'My account');
-    assert.equal(saved.token, user.token);
-    await until(() => atDiscord('renewed'), 'the account to return to its room');
-    assert.deepEqual(atDiscord('renewed'), before);
-    assert.equal(playingSessions.get('My account')?.active, true);
-    await nextStep(task);
-    assert.equal(task.lastResults.every(({ ok }) => ok), true);
-    assert.notEqual(atDiscord('renewed').room, before.room, 'its rotation continues');
-  });
-
   test('an offline account is not listed twice when it is linked again, and a wrong token does not touch it', async () => {
     const user = discord.addUser('sleeper', { guilds: [HUB] });
     const shown = async () => (await get('/api/dashboard/snapshot')).clients.filter(({ name }) => /sleeper|Night account/.test(name));

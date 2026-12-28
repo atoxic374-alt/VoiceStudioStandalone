@@ -2595,46 +2595,6 @@ test('connection token lock key is case-insensitive and strips surrounding quote
   assert.equal(connectionTokenKey('  AbC.Token.Value  '), connectionTokenKey('"abc.token.value"'));
 });
 
-test('confirmed invalid-token rejection retains the saved account and requires re-authentication', () => {
-  const { liveEvents, markTokenChanged, loadAccounts, buildClientSnapshots } = require('../server');
-  const dataDir = path.resolve(process.env.DATA_DIR || path.join(__dirname, '..', 'data'));
-  const persistedNames = ['accounts.enc', 'accounts.json', 'active-tokens.json', 'failed-tokens.json', 'voice-sessions.json', 'automation-tasks.json', 'playing-sessions.json'];
-  const backups = new Map(persistedNames.map((file) => {
-    const fullPath = path.join(dataDir, file);
-    try { return [file, { contents: fs.readFileSync(fullPath), mode: fs.statSync(fullPath).mode & 0o777 }]; }
-    catch { return [file, null]; }
-  }));
-  const account = `invalid-token-retained-${Date.now()}`;
-  const token = `retained-token-${account}`;
-  const previous = clients.get(account);
-  const events = [];
-  const observe = (event) => { if (event.type === 'account.retained' && event.name === account) events.push(event); };
-  liveEvents.on('event', observe);
-  clients.set(account, { token, client: { user: { id: `${account}-id` }, destroy() {} } });
-  try {
-    assert.equal(markTokenChanged(account, token, Object.assign(new Error('TOKEN_INVALID'), { code: 4004 })), true);
-    assert.equal(clients.has(account), false, 'the rejected client must be removed from runtime state');
-    assert.equal(events.length, 1, 'the dashboard must be told that the account was retained');
-    assert.equal(events[0].client?.status, 'offline');
-    assert.ok(loadAccounts().some((item) => item.name === account && item.token === token), 'encrypted saved account record must remain available');
-    const snapshot = buildClientSnapshots().find((item) => item.name === account);
-    assert.equal(snapshot?.status, 'offline');
-    assert.equal(snapshot?.health?.state, 'degraded');
-    assert.equal(snapshot?.health?.credentialState, 'reauth-required');
-    const accountJson = JSON.parse(fs.readFileSync(path.join(dataDir, 'accounts.json'), 'utf8'));
-    assert.ok(accountJson.some((item) => item.name === account), 'readable account mirror must retain the record');
-  } finally {
-    liveEvents.off('event', observe);
-    clients.delete(account);
-    if (previous !== undefined) clients.set(account, previous);
-    for (const [file, backup] of backups) {
-      const fullPath = path.join(dataDir, file);
-      if (!backup) fs.rmSync(fullPath, { force: true });
-      else { fs.writeFileSync(fullPath, backup.contents); fs.chmodSync(fullPath, backup.mode); }
-    }
-  }
-});
-
 test('Discord credential errors are normalized and show actionable safe messages', () => {
   const { normalizeDiscordTokenInput, formatDiscordConnectionError } = require('../server');
   assert.equal(normalizeDiscordTokenInput('  "credential-value"  '), 'credential-value');
@@ -2651,7 +2611,7 @@ test('Discord credential errors are normalized and show actionable safe messages
 });
 
 test('renaming a saved generated account migrates its credential and self-removal clears the renamed record', () => {
-  const { markTokenChanged, renamePersistedAccount, forgetPersistedAccount, persistConnectedAccounts, loadAccounts } = require('../server');
+  const { renamePersistedAccount, forgetPersistedAccount, persistConnectedAccounts, loadAccounts } = require('../server');
   const dataDir = path.resolve(process.env.DATA_DIR || path.join(__dirname, '..', 'data'));
   const persistedNames = ['accounts.enc', 'accounts.json', 'active-tokens.json', 'failed-tokens.json', 'voice-sessions.json', 'automation-tasks.json', 'playing-sessions.json'];
   const backups = new Map(persistedNames.map((file) => {
@@ -2665,7 +2625,8 @@ test('renaming a saved generated account migrates its credential and self-remova
   const testCredential = `private-test-credential-${suffix}`;
   clients.set(alias, { token: testCredential, client: { user: { id: `account-id-${suffix}` }, destroy() {} } });
   try {
-    assert.equal(markTokenChanged(alias, testCredential, Object.assign(new Error('TOKEN_INVALID'), { code: 4004 })), true);
+    persistConnectedAccounts();
+    clients.delete(alias); // offline, but still saved
     assert.equal(renamePersistedAccount(alias, preferred), true);
     persistConnectedAccounts();
     const records = loadAccounts();
@@ -2768,8 +2729,8 @@ test('an unreadable encrypted account file is reported and never overwritten by 
   }
 });
 
-test('a rejected connection attempt using a different credential cannot replace the live account credential', () => {
-  const { markTokenChanged } = require('../server');
+test('a refused credential of somebody else cannot remove or replace a live account', () => {
+  const { removeAccountsOfRefusedToken } = require('../server');
   const account = `credential-mismatch-${Date.now()}`;
   const knownCredential = `private-known-${account}`;
   const differentCredential = `private-different-${account}`;
@@ -2777,7 +2738,7 @@ test('a rejected connection attempt using a different credential cannot replace 
   let destroyCalls = 0;
   clients.set(account, { token: knownCredential, client: { destroy() { destroyCalls += 1; } } });
   try {
-    assert.equal(markTokenChanged(account, differentCredential, Object.assign(new Error('TOKEN_INVALID'), { code: 4004 })), false);
+    assert.deepEqual(removeAccountsOfRefusedToken(differentCredential), []);
     assert.equal(clients.has(account), true, 'a stale failure must not remove the active client');
     assert.equal(clients.get(account).token === knownCredential, true, 'the active credential must remain unchanged without being printed');
     assert.equal(destroyCalls, 0);

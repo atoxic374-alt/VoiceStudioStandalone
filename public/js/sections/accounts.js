@@ -1,6 +1,6 @@
 // Connecting accounts and letting them join a server by invite.
 import { logActivity } from '../activity-log.js';
-import { accountTitle, findClient, on, onlineClients, post, refresh, store, titleOf } from '../core.js';
+import { findClient, on, onlineClients, post, refresh, store, titleOf } from '../core.js';
 import { count, isolate, list, serverText, t } from '../i18n.js';
 import { loadCatalog, loadJoins, loadSnapshot } from '../live.js';
 import { accountItems, createPicker } from '../picker.js';
@@ -193,12 +193,6 @@ function joinRow(join) {
     (status === 'unfinished' || join.needs === 'byHand' || join.problems?.length > 0) && discordLink(join));
 }
 
-function drawRelinkNote() {
-  const names = store.clients.filter((client) => client.health?.credentialState === 'reauth-required').map(accountTitle);
-  byId('relinkNote').hidden = !names.length;
-  setText(byId('relinkNote'), names.length ? t('accounts.relink', { accounts: list(names.length > 5 ? [...names.slice(0, 5), '…'] : names) }) : '');
-}
-
 export const accounts = {
   init() {
     for (const tab of document.querySelectorAll('[data-connect-mode]')) {
@@ -228,7 +222,6 @@ export const accounts = {
     for (const tab of document.querySelectorAll('[data-connect-mode]')) tab.setAttribute('aria-pressed', String(tab.dataset.connectMode === mode));
     byId('tokenField').hidden = mode !== 'one';
     byId('tokensField').hidden = mode !== 'many';
-    drawRelinkNote();
     const lines = linesOf(byId('tokensInput').value).length;
     setText(byId('connectButton').lastElementChild, mode === 'many' && lines ? t('accounts.connectCount', { count: count(lines, 'account') }) : t('accounts.connect'));
     setText(byId('connectedCount'), t('accounts.connectedNow', { count: count(onlineClients().length, 'account') }));

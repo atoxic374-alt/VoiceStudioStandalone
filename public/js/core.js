@@ -90,10 +90,10 @@ export const titleOf = (name) => accountTitle(findClient(name)) || name;
 export const isOnline = (client) => !!client?.id;
 export const onlineClients = () => store.clients.filter(isOnline);
 
-// ready | room | reconnecting | offline | credential
+// ready | room | reconnecting | offline | verification
 export function accountStatus(client) {
-  // The server keeps trying after an outage, but not with a refused token.
-  if (!isOnline(client)) return { 'reauth-required': 'credential', 'verification-required': 'credential', 'connection-failed': 'reconnecting', 'rate-limited': 'reconnecting' }[client?.health?.credentialState] || 'offline';
+  // The server keeps trying after an outage, but Discord asks the person to verify.
+  if (!isOnline(client)) return { 'verification-required': 'verification', 'connection-failed': 'reconnecting', 'rate-limited': 'reconnecting' }[client?.health?.credentialState] || 'offline';
   if (client.health?.state === 'degraded') return 'reconnecting';
   return client.voice ? 'room' : 'ready';
 }

@@ -73,7 +73,7 @@ test('every text of the page exists in Arabic and English', async () => {
   const built = {
     section: sections,
     shell: ['connecting', 'live', 'offline'],
-    status: ['ready', 'room', 'reconnecting', 'offline', 'credential'],
+    status: ['ready', 'room', 'reconnecting', 'offline', 'verification'],
     mode: Object.keys(core.VOICE_MODES),
     'playing.event': loggedByServer.filter((name) => !['action.waiting', 'action.completed'].includes(name)),
     'playing.status': ['running', 'starting', 'waiting', 'stopped', 'error'],
@@ -166,7 +166,7 @@ test('a voice button sets one state and never the opposite one', () => {
 test('an account without a connection shows whether it comes back by itself', () => {
   const statusOf = (credentialState) => core.accountStatus({ name: 'sara', id: null, health: { state: 'degraded', credentialState } });
   assert.deepEqual(['connection-failed', 'rate-limited'].map(statusOf), ['reconnecting', 'reconnecting']);
-  assert.deepEqual(['reauth-required', 'verification-required'].map(statusOf), ['credential', 'credential']);
+  assert.equal(statusOf('verification-required'), 'verification');
   assert.deepEqual(['connection-refused', null].map(statusOf), ['offline', 'offline']);
 });
 
