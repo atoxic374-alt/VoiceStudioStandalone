@@ -8,7 +8,7 @@ const DEFAULT_PROFILE_STORE_PATH = path.join(__dirname, 'discord-client-profiles
 
 const PROFILE_CATALOG = [
   {
-    id: 'win11-chrome-131',
+    id: 'win10-chrome-131',
     os: 'Windows',
     osVersion: '10',
     browser: 'Chrome',
@@ -23,7 +23,7 @@ const PROFILE_CATALOG = [
     device: '',
   },
   {
-    id: 'win11-edge-131',
+    id: 'win10-edge-131',
     os: 'Windows',
     osVersion: '10',
     browser: 'Edge',
@@ -90,7 +90,8 @@ const PROFILE_CATALOG = [
   {
     id: 'linux-firefox-133',
     os: 'Linux',
-    osVersion: 'x86_64',
+    // Firefox does not report a distribution or kernel version, so none is claimed.
+    osVersion: '',
     browser: 'Firefox',
     browserVersion: '133.0',
     browserUserAgent:
@@ -116,6 +117,8 @@ function hashKey(input) {
 function normalizeAccountKey(accountKey) {
   const raw = String(accountKey || '').trim();
   if (!raw) return '';
+  // A 16-character hex value is already a key (the server derives keys this way
+  // before an account has its name). Kept as is: see the note in the summary.
   if (/^[a-f0-9]{16}$/i.test(raw)) return raw.toLowerCase();
   return hashKey(raw).slice(0, 16);
 }
@@ -139,16 +142,60 @@ function writePrivateJson(filePath, value) {
 /**
  * توزيع لوغاريتمي طبيعي (Log-Normal) لمحاكاة التباطؤ البشري الطبيعي وتجنب القيم السالبة أو الثابتة
  */
+function standardNormal() {
+  let u1 = Math.random();
+  const u2 = Math.random();
+  if (u1 <= 1e-12) u1 = 1e-12;
+  return Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math.PI * u2);
+}
+
 function logNormalDelay(baseMs, sigma = 0.35, minMs = 200, maxMs = 900000) {
   const base = Math.max(50, Number(baseMs) || 50);
   const s = clamp(Number(sigma) || 0.3, 0.05, 1.2);
-  let u1 = Math.random();
-  let u2 = Math.random();
-  if (u1 <= 1e-12) u1 = 1e-12;
-  const z = Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math.PI * u2);
+  const lo = Math.min(minMs, maxMs);
+  const hi = Math.max(minMs, maxMs);
   const mu = Math.log(base) - 0.5 * s * s;
-  const value = Math.exp(mu + s * z);
-  return Math.round(clamp(value, minMs, maxMs));
+  // Redraw values outside the limits instead of clamping them: clamping piles
+  // the whole tail onto the two limits, which no human pace looks like.
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    const value = Math.exp(mu + s * standardNormal());
+    if (value >= lo && value <= hi) return Math.round(value);
+  }
+  return Math.round(clamp(Math.exp(mu + s * standardNormal()), lo, hi));
+}
+
+/**
+ * Reads the Discord cookies from a fetch response. Discord sets them on its
+ * first answers, and a real browser keeps sending them afterwards.
+ */
+function cookiesFromResponse(response) {
+  const lines = typeof response?.headers?.getSetCookie === 'function' ? response.headers.getSetCookie() : [];
+  const found = {};
+  for (const line of lines) {
+    const match = /^(__dcfduid|__sdcfduid)=([^;]*)/.exec(String(line || ''));
+    if (match && match[2]) found[match[1]] = match[2];
+  }
+  return found;
+}
+
+/** Hour of the day, with minutes as a fraction, on the clock of a time zone (server clock if unknown). */
+function localHourIn(date, timeZone) {
+  if (timeZone) {
+    try {
+      const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone,
+        hour: 'numeric',
+        minute: 'numeric',
+        hourCycle: 'h23',
+      }).formatToParts(date);
+      const hour = Number(parts.find((part) => part.type === 'hour')?.value);
+      const minute = Number(parts.find((part) => part.type === 'minute')?.value);
+      if (Number.isFinite(hour) && Number.isFinite(minute)) return hour + minute / 60;
+    } catch {
+      // An unknown time zone falls back to the server clock below.
+    }
+  }
+  return date.getHours() + date.getMinutes() / 60;
 }
 
 function sleep(ms) {
@@ -185,9 +232,9 @@ function buildSecChUaHeaders(profile, options = {}) {
   const browser = String(p.browser || '').trim();
   const browserLower = browser.toLowerCase();
   const ua = String(p.browserUserAgent || '');
-  const includeUndefinedClear = Boolean(options.includeUndefinedClear);
   const mobile = String(p.platform || '').toLowerCase() === 'mobile' ? '?1' : '?0';
   const platform = resolveSecChUaPlatform(p.os);
+  const includeUndefinedClear = Boolean(options.includeUndefinedClear);
 
   if (browserLower === 'chrome') {
     const major = String(p.browserVersion || '').split('.')[0] || (ua.match(/Chrome\/(\d+)/i)?.[1] || '131');
@@ -214,7 +261,8 @@ function buildSecChUaHeaders(profile, options = {}) {
     };
   }
 
-  // Firefox and Safari do not send Sec-CH-UA headers.
+  // Firefox and Safari do not send Sec-CH-UA headers. Client options clear them with
+  // undefined values, which discord.js-selfbot-v13 deletes before sending.
   if (includeUndefinedClear) {
     return {
       'sec-ch-ua': undefined,
@@ -296,7 +344,8 @@ class AccountSessionContextStore {
       if (parsed && typeof parsed === 'object' && parsed.contexts && typeof parsed.contexts === 'object') {
         this.contexts = parsed.contexts;
       } else if (parsed && typeof parsed === 'object') {
-        this.contexts = parsed;
+        const { updatedAt, ...legacy } = parsed;
+        this.contexts = legacy;
       }
     } catch {
       this.contexts = {};
@@ -311,7 +360,13 @@ class AccountSessionContextStore {
     }
   }
 
-  migrate(oldAccountKey, newAccountKey) {
+  /**
+   * Moves the session of the old name to the new one. The session belongs to the
+   * device it was made on, so it moves only when the new name has no device of its
+   * own (`moveIfTargetFree`) and no session yet. Otherwise the new name keeps its
+   * own session and the old one is dropped.
+   */
+  migrate(oldAccountKey, newAccountKey, { moveIfTargetFree = true } = {}) {
     const fromKey = normalizeAccountKey(oldAccountKey);
     const toKey = normalizeAccountKey(newAccountKey);
     if (!fromKey || !toKey || fromKey === toKey) return null;
@@ -319,7 +374,14 @@ class AccountSessionContextStore {
     const oldCtx = this.contexts[fromKey];
     if (!oldCtx) return null;
 
-    const existingNewCtx = this.contexts[toKey] || {};
+    const targetCtx = this.contexts[toKey];
+    if (targetCtx || !moveIfTargetFree) {
+      delete this.contexts[fromKey];
+      this._save();
+      return targetCtx || null;
+    }
+
+    const existingNewCtx = {};
     const rawNewLabel = String(newAccountKey || '').trim();
     const isHashedLabel = /^[a-f0-9]{16}$/i.test(rawNewLabel);
     const accountLabel = (
@@ -363,6 +425,7 @@ class AccountSessionContextStore {
   getOrCreateContext(accountKey, profile = null, seed = {}) {
     const k = accountStoreKey(accountKey);
     const nowIso = new Date().toISOString();
+    if (this.contexts[k] && !this.contexts[k].contextProperties) this.contexts[k].contextProperties = {};
     if (!this.contexts[k]) {
       this.contexts[k] = {
         keyHash: k,
@@ -504,7 +567,8 @@ class ClientProfileStore {
       if (parsed && typeof parsed === 'object' && parsed.profiles && typeof parsed.profiles === 'object') {
         this.profiles = parsed.profiles;
       } else if (parsed && typeof parsed === 'object') {
-        this.profiles = parsed;
+        const { updatedAt, ...legacy } = parsed;
+        this.profiles = legacy;
       }
     } catch {
       this.profiles = {};
@@ -669,8 +733,10 @@ class ClientProfileStore {
     if (!fromKey || !toKey || fromKey === toKey) return false;
 
     let changed = false;
+    // A device that the new name already has stays with it, and so does its session.
+    const targetHasDevice = Boolean(this.profiles && Object.prototype.hasOwnProperty.call(this.profiles, toKey));
     if (this.profiles && Object.prototype.hasOwnProperty.call(this.profiles, fromKey)) {
-      if (!Object.prototype.hasOwnProperty.call(this.profiles, toKey)) {
+      if (!targetHasDevice) {
         const nextLabel = String(newAccountKey || '').trim();
         const isHashedLabel = /^[a-f0-9]{16}$/i.test(nextLabel);
         this.profiles[toKey] = {
@@ -686,7 +752,9 @@ class ClientProfileStore {
 
     const ctxStore = this._ensureContextStore();
     if (ctxStore && typeof ctxStore.migrate === 'function') {
-      if (ctxStore.migrate(oldAccountKey, newAccountKey)) {
+      const hadSourceSession = Boolean(ctxStore.contexts?.[fromKey]);
+      ctxStore.migrate(oldAccountKey, newAccountKey, { moveIfTargetFree: !targetHasDevice });
+      if (hadSourceSession) {
         changed = true;
       }
       const survivingProfile = this.profiles?.[toKey];
@@ -810,14 +878,36 @@ class HumanBehaviorSimulator {
       // إزاحة زمنية مستقلة لكل حساب ومنحنى نشاط يومي خاص به
       const phaseShiftHours = ((parseInt(digest.slice(0, 4), 16) % 100) / 100) * 3.0 - 1.5;
       const activityFactor = 0.78 + ((parseInt(digest.slice(4, 8), 16) % 45) / 100);
+      // The session start and the last step are kept with the device, so a restart
+      // does not make the account look freshly logged in and fully rested.
+      const stored = this.profileStore.profiles?.[key]?.rhythm || null;
+      const now = Date.now();
       this.accountStates.set(key, {
         phaseShiftHours,
         activityFactor,
-        sessionStartedAt: Date.now(),
-        lastStepAt: Date.now(),
+        sessionStartedAt: Number(stored?.sessionStartedAt) || now,
+        lastStepAt: Number(stored?.lastStepAt) || now,
+        savedAt: 0,
       });
     }
     return this.accountStates.get(key);
+  }
+
+  /** Writes the rhythm of an account at most every 30 seconds. */
+  _persistRhythm(accountKey, state) {
+    const key = accountStoreKey(accountKey);
+    const record = this.profileStore.profiles?.[key];
+    if (!record) return;
+    const now = Date.now();
+    if (now - state.savedAt < 30000) return;
+    state.savedAt = now;
+    record.rhythm = { sessionStartedAt: state.sessionStartedAt, lastStepAt: state.lastStepAt };
+    this.profileStore._save();
+  }
+
+  /** The time zone of the account's simulated device, or null if it has no device yet. */
+  _timeZoneFor(accountKey) {
+    return this.profileStore.profiles?.[accountStoreKey(accountKey)]?.timezone || null;
   }
 
   renameAccount(oldAccountKey, newAccountKey) {
@@ -828,13 +918,10 @@ class HumanBehaviorSimulator {
     if (state && !this.accountStates.has(newKey)) this.accountStates.set(newKey, state);
   }
 
-  forgetAccount(accountKey) {
-    this.accountStates.delete(accountStoreKey(accountKey));
-  }
-
-  getCircadianMultiplier(accountKey, date = new Date()) {
+  /** Each account keeps its own pace: the rhythm of its device time zone, not the server's clock. */
+  getCircadianMultiplier(accountKey, date = new Date(), timeZone = this._timeZoneFor(accountKey)) {
     const state = this._getAccountState(accountKey);
-    const rawHour = date.getHours() + date.getMinutes() / 60;
+    const rawHour = localHourIn(date, timeZone);
     const adjustedHour = (((rawHour + state.phaseShiftHours) % 24) + 24) % 24;
 
     // انخفاض طبيعي للوتيرة في ساعات الفجر المتأخرة، وذروة في المساء
@@ -852,6 +939,10 @@ class HumanBehaviorSimulator {
     return clamp(timeFactor / state.activityFactor, 0.65, 2.2);
   }
 
+  forgetAccount(accountKey) {
+    this.accountStates.delete(accountStoreKey(accountKey));
+  }
+
   getSessionFatigueMultiplier(accountKey) {
     const minutesActive = (Date.now() - this._getAccountState(accountKey).sessionStartedAt) / 60000;
     if (minutesActive <= 30) return 1.0;
@@ -859,11 +950,17 @@ class HumanBehaviorSimulator {
     return Number((1 + extra).toFixed(2));
   }
 
-  stepDelayMs(accountKey, kind, fallbackMs = 900) {
+  /**
+   * The pause before a step. `fallbackMs` is the typical length of this step and
+   * is used as the base whenever the caller gives one; the kind only sets the
+   * spread and the limits.
+   */
+  stepDelayMs(accountKey, kind, fallbackMs) {
     const state = this._getAccountState(accountKey);
     const now = Date.now();
     if (now - state.lastStepAt > REST_MS) state.sessionStartedAt = now;
     state.lastStepAt = now;
+    this._persistRhythm(accountKey, state);
     const circ = this.getCircadianMultiplier(accountKey);
     const fatigue = this.getSessionFatigueMultiplier(accountKey);
     const presets = {
@@ -871,8 +968,10 @@ class HumanBehaviorSimulator {
       onStep: { base: 850, sigma: 0.32, min: 350, max: 2200 },
       rotStep: { base: 1400, sigma: 0.35, min: 650, max: 4500 },
     };
-    const cfg = presets[kind] || { base: fallbackMs, sigma: 0.3, min: 200, max: 5000 };
-    return logNormalDelay(cfg.base * circ * fatigue, cfg.sigma, cfg.min, cfg.max);
+    const cfg = presets[kind] || { base: 900, sigma: 0.3, min: 200, max: 5000 };
+    const given = Number(fallbackMs);
+    const base = Number.isFinite(given) && given > 0 ? given : cfg.base;
+    return logNormalDelay(base * circ * fatigue, cfg.sigma, cfg.min, cfg.max);
   }
 
   /** The caller names the account, so that this pause and all later ones follow the same pace. */
@@ -918,6 +1017,7 @@ function createHumanBehaviorSuite(options = {}) {
     buildHeadersForProfile,
     buildSecChUaHeaders,
     buildAcceptLanguage,
+    cookiesFromResponse,
   };
 }
 
@@ -938,4 +1038,5 @@ module.exports = {
   buildHeadersForProfile,
   buildSecChUaHeaders,
   buildAcceptLanguage,
+  cookiesFromResponse,
 };
