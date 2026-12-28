@@ -13,6 +13,8 @@ const bits = (...positions) => String(positions.reduce((sum, position) => sum | 
 const CONNECT = 20;
 const VIEW_CHANNEL = 10;
 const EVERYONE_PERMISSIONS = bits(9, VIEW_CHANNEL, 11, 16, CONNECT, 21, 25);
+const RULES = { field_type: 'TERMS', label: 'Read and agree to the server rules', description: null, automations: null, required: true, values: ['Be kind', 'No spam'] };
+const FORM_VERSION = '2026-01-01T00:00:00.000000+00:00';
 
 class FakeDiscord {
   constructor() {
@@ -27,11 +29,24 @@ class FakeDiscord {
     this.voiceSockets = 0; // attempts to open the login library's voice socket
     this.voiceEndpoint = 'voice.invalid:443'; // where cameras and streams connect to
     this.messages = new Map(); // id -> message, with the reactions the app added
+    this.invites = new Map(); // code -> { guild, afterMs, flags }
     this.counter = 0;
   }
 
-  addGuild({ id, name, features = [], tag = null, badge = null, channels }) {
-    this.guilds.set(id, { id, name, features, tag, badge, channels });
+  /**
+   * `admission`: "open", "rules" (a member who must still accept them), "gate" (a member only after accepting
+   * them) or "approval" (a member once the staff agrees). `form`: the fields to answer, `questions`: the
+   * questions for new members.
+   */
+  addGuild({ id, name, features = [], tag = null, badge = null, admission = 'open', form = [RULES], questions = [], channels }) {
+    this.guilds.set(id, {
+      id, name, features: questions.length ? [...features, 'GUILD_ONBOARDING'] : features, tag, badge, admission, form, questions, channels,
+      pending: new Set(), requests: new Map(), chosen: new Map(),
+    });
+  }
+  /** `afterMs`: how long Discord takes to tell the account about its new server. */
+  addInvite(code, guildId, { afterMs = 0, flags = 0 } = {}) {
+    this.invites.set(code, { guild: this.guilds.get(guildId), afterMs, flags });
   }
   addUser(name, { guilds, premiumType = 0 }) {
     const user = {
@@ -50,15 +65,15 @@ class FakeDiscord {
       premium_type: user.premiumType, primary_guild: user.primaryGuild, bot: false, verified: true,
     };
   }
-  memberPayload(user) {
+  memberPayload(user, guild) {
     return {
       user: { id: user.id, username: user.username, global_name: user.username, discriminator: '0', avatar: null },
-      roles: [], joined_at: JOINED_AT, nick: null, deaf: false, mute: false, communication_disabled_until: null,
+      roles: [], joined_at: JOINED_AT, nick: null, deaf: false, mute: false, communication_disabled_until: null, pending: !!guild?.pending.has(user.id),
     };
   }
   voicePayload(userId, state) {
     return {
-      member: this.memberPayload(this.userById(userId)), user_id: userId, ...state,
+      member: this.memberPayload(this.userById(userId), this.guilds.get(state.guild_id)), user_id: userId, ...state,
       mute: false, deaf: false, suppress: false, request_to_speak_timestamp: null,
     };
   }
@@ -69,7 +84,7 @@ class FakeDiscord {
       id: guild.id, name: guild.name, icon: null, owner_id: '1', features: guild.features, joined_at: JOINED_AT, large: false, member_count: members.size,
       roles: [{ id: guild.id, name: '@everyone', color: 0, hoist: false, position: 0, permissions: EVERYONE_PERMISSIONS, managed: false, mentionable: false }],
       emojis: [], stickers: [], threads: [], presences: [], stage_instances: [], guild_scheduled_events: [],
-      members: [...members].map((id) => this.memberPayload(this.userById(id))),
+      members: [...members].map((id) => this.memberPayload(this.userById(id), guild)),
       voice_states: inVoice.map(([id, state]) => this.voicePayload(id, state)),
       channels: guild.channels.map((channel, position) => ({
         type: 2, user_limit: 0, bitrate: 64000, parent_id: null, position, guild_id: guild.id, ...channel, denied: undefined,
@@ -131,6 +146,63 @@ class FakeDiscord {
     }
     return message;
   }
+  /** The account becomes a member: after an invite, or when the staff agrees. */
+  admit(name, guildId) {
+    const user = this.users.get(name);
+    const guild = this.guilds.get(guildId);
+    if (user.guilds.has(guildId)) return;
+    user.guilds.add(guildId);
+    if (guild.admission === 'rules') guild.pending.add(user.id);
+    const session = this.online.get(user.id);
+    if (session) this.dispatch(session, 'GUILD_CREATE', this.guildPayload(guild, user));
+  }
+  /** The account accepts the rules of the server in the Discord app. */
+  acceptRules(name, guildId) {
+    const user = this.users.get(name);
+    const guild = this.guilds.get(guildId);
+    guild.pending.delete(user.id);
+    this.dispatch(this.online.get(user.id), 'GUILD_MEMBER_UPDATE', { guild_id: guildId, ...this.memberPayload(user, guild) });
+  }
+  /** What a new member is asked, and the answers that complete it. */
+  answerServer(guild, user, method, topic, body, query) {
+    const { json } = FakeDiscord;
+    const isMember = user.guilds.has(guild.id);
+    const noAccess = json(403, { message: 'Missing Access', code: 50001 });
+    const invalid = json(400, { message: 'Invalid Form Body', code: 50035, errors: {} });
+    if (topic === 'member-verification' && method === 'GET') {
+      const invited = this.invites.get(query.get('invite_code'))?.guild === guild && ['gate', 'approval'].includes(guild.admission);
+      if (!isMember && !invited) return noAccess;
+      return guild.admission === 'open' ? json(404, { message: 'Unknown Guild Member Verification Form', code: 10068 }) : json(200, { version: FORM_VERSION, description: null, form_fields: guild.form });
+    }
+    if (topic === 'requests/@me' && method === 'PUT') {
+      const complete = body.version === FORM_VERSION && body.form_fields.length === guild.form.length && guild.form.every(({ required, field_type: type }, index) => {
+        const { response } = body.form_fields[index];
+        return type === 'TERMS' ? response === true : !required || (type === 'MULTIPLE_CHOICE' ? Number.isInteger(response) : typeof response === 'string');
+      });
+      if (!complete) return invalid;
+      guild.requests.set(user.username, body.form_fields.map(({ response }) => response));
+      if (guild.admission === 'rules') setTimeout(() => this.acceptRules(user.username, guild.id), this.latencyMs).unref();
+      if (guild.admission === 'gate') setTimeout(() => this.admit(user.username, guild.id), this.latencyMs).unref();
+      return json(200, { user_id: user.id, guild_id: guild.id, application_status: guild.admission === 'approval' ? 'SUBMITTED' : 'APPROVED', rejection_reason: null });
+    }
+    if (topic === 'onboarding' && method === 'GET') {
+      if (!isMember) return noAccess;
+      if (!guild.questions.length) return json(403, { message: 'Missing Permissions', code: 50013 });
+      return json(200, { guild_id: guild.id, enabled: true, mode: 0, default_channel_ids: [], prompts: guild.questions, responses: guild.chosen.get(user.username) || [], onboarding_prompts_seen: {}, onboarding_responses_seen: {} });
+    }
+    if (topic === 'onboarding-responses' && method === 'POST') {
+      if (!isMember) return noAccess;
+      const chosen = body.onboarding_responses;
+      const valid = guild.questions.every(({ id, options, required, single_select: single, in_onboarding: first }) => {
+        const answers = options.filter((option) => chosen.includes(option.id)).length;
+        return !first || (body.onboarding_prompts_seen[id] > 0 && options.every((option) => body.onboarding_responses_seen[option.id] > 0) && (!required || answers > 0) && (!single || answers < 2));
+      });
+      if (!valid) return invalid;
+      guild.chosen.set(user.username, chosen);
+      return json(200, { guild_id: guild.id, user_id: user.id, ...body });
+    }
+    return null;
+  }
   receive(user, packet) {
     if (packet?.op !== 4) return;
     const request = packet.d;
@@ -141,7 +213,7 @@ class FakeDiscord {
       if (!request.channel_id) return this.setVoice(user.id, null);
       const current = this.voice.get(user.id);
       const channel = user.guilds.has(request.guild_id) && this.guilds.get(request.guild_id).channels.find(({ id }) => id === request.channel_id);
-      if (!channel || channel.denied?.includes(user.username)) return;
+      if (!channel || channel.denied?.includes(user.username) || this.guilds.get(request.guild_id).pending.has(user.id)) return;
       if (user.refuseServerJump && current && current.guild_id !== request.guild_id) return;
       const others = [...this.voice].filter(([id, state]) => id !== user.id && state.channel_id === channel.id).length;
       if (channel.user_limit && others >= channel.user_limit) return;
@@ -172,7 +244,8 @@ class FakeDiscord {
   async request(url, init = {}) {
     const { json } = FakeDiscord;
     const method = String(init.method || 'GET').toUpperCase();
-    const endpoint = new URL(url).pathname.replace(/^\/api\/v\d+/, '');
+    const { pathname, searchParams } = new URL(url);
+    const endpoint = pathname.replace(/^\/api\/v\d+/, '');
     const user = [...this.users.values()].find(({ token }) => token === new Headers(init.headers).get('authorization'));
     const request = { method, endpoint, user: user?.username, body: init.body ? JSON.parse(init.body) : null };
     this.requests.push(request);
@@ -191,6 +264,22 @@ class FakeDiscord {
       user.primaryGuild = guild ? { identity_enabled: true, identity_guild_id: guild.id, tag: guild.tag, badge: guild.badge } : { identity_enabled: false, identity_guild_id: null, tag: null, badge: null };
       return json(200, this.userPayload(user));
     }
+    const [, code] = endpoint.match(/^\/invites\/([\w-]+)$/) || [];
+    if (code) {
+      const invite = this.invites.get(code);
+      if (!invite) return json(404, { message: 'Unknown Invite', code: 10006 });
+      const { guild, afterMs, flags } = invite;
+      const answer = {
+        code, type: 0, flags, expires_at: null, approximate_member_count: 12, approximate_presence_count: 5, channel: { id: guild.channels[0].id, name: guild.channels[0].name, type: 0 }, guild_id: guild.id,
+        guild: { id: guild.id, name: guild.name, icon: null, splash: null, banner: null, description: null, features: guild.features, verification_level: 0, vanity_url_code: null, nsfw_level: 0, nsfw: false, premium_subscription_count: 0 },
+      };
+      if (method === 'GET') return json(200, answer);
+      // Here the invite only starts a request, and no server arrives.
+      if (['gate', 'approval'].includes(guild.admission)) return json(200, { ...answer, show_verification_form: true });
+      const newMember = !user.guilds.has(guild.id);
+      setTimeout(() => this.admit(user.username, guild.id), afterMs).unref();
+      return json(200, { ...answer, new_member: newMember, show_verification_form: guild.admission === 'rules' });
+    }
     const [, messageId, emoji] = endpoint.match(/^\/channels\/\d+\/messages\/(\d+)\/reactions\/([^/]+)\/@me$/) || [];
     if (this.messages.has(messageId)) {
       const { reactions } = this.messages.get(messageId);
@@ -198,9 +287,12 @@ class FakeDiscord {
       else reactions.splice(reactions.indexOf(decodeURIComponent(emoji)), 1);
       return new Response(null, { status: 204 });
     }
-    const guild = this.guilds.get(endpoint.match(/^\/guilds\/(\d+)\/profile$/)?.[1]);
+    const [, guildId, topic] = endpoint.match(/^\/guilds\/(\d+)\/(.+)$/) || [];
+    const guild = this.guilds.get(guildId);
+    const asked = guild && this.answerServer(guild, user, method, topic, request.body, searchParams);
+    if (asked) return asked;
     // Here "badge" is a number; the image hash has its own field.
-    if (guild) return json(200, { id: guild.id, name: guild.name, icon_hash: null, tag: guild.tag, badge: guild.badge && 3, badge_hash: guild.badge, features: guild.features });
+    if (guild && topic === 'profile') return json(200, { id: guild.id, name: guild.name, icon_hash: null, tag: guild.tag, badge: guild.badge && 3, badge_hash: guild.badge, features: guild.features });
     return json(404, { message: 'Unknown', code: 0 });
   }
 

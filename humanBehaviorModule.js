@@ -756,6 +756,14 @@ class ClientProfileStore {
     };
   }
 
+  /** Deletes what is stored about an account, so that the next one with its name does not inherit it. */
+  forget(accountKey) {
+    const key = normalizeAccountKey(accountKey);
+    const contextStore = this._ensureContextStore();
+    if (this.profiles[key]) { delete this.profiles[key]; this._save(); }
+    if (contextStore.contexts[key]) { delete contextStore.contexts[key]; contextStore._save(); }
+  }
+
   migrateAccountName(oldAccountKey, newAccountKey) {
     const fromKey = normalizeAccountKey(oldAccountKey);
     const toKey = normalizeAccountKey(newAccountKey);

@@ -625,6 +625,7 @@ function recordFailedAccount(name, token, error, status = 'failed') {
 function forgetPersistedAccount(name) {
   removeAccountRecordByName(savedAccountRecords, name);
   removeAccountRecordByName(failedAccountRecords, name);
+  humanSuite.profiles.forget(name);
 }
 
 app.set('trust proxy', 1);
@@ -5254,8 +5255,15 @@ function watchGuildCatalogEvents(name, entry) {
   for (const event of ['guildCreate', 'guildDelete', 'guildUpdate', 'channelCreate', 'channelDelete', 'channelUpdate', 'roleCreate', 'roleDelete', 'roleUpdate']) {
     client.on(event, (...args) => changed(args[1] || args[0]));
   }
+  const accountName = () => { const current = typeof name === 'function' ? name() : name; return clients.get(current) === entry ? current : null; };
+  const joined = (guild) => { if (accountName()) confirmWaitingJoin(accountName(), guild).catch((error) => console.warn('[join] late confirmation failed:', redact(error?.message || error))); };
+  client.on('guildCreate', joined);
+  // Servers joined while the account was offline arrive with the new session.
+  client.on('shardReady', () => joined(client.guilds?.cache?.get?.(joinOf(accountName())?.guild?.id)));
   client.on('guildMemberUpdate', (oldMember, newMember) => {
-    if (String(newMember?.id || oldMember?.id || '') === String(client.user?.id || '')) changed(newMember || oldMember);
+    if (String(newMember?.id || oldMember?.id || '') !== String(client.user?.id || '')) return;
+    changed(newMember || oldMember);
+    if (accountName()) updateMembershipNeeds(accountName(), (newMember || oldMember).guild);
   });
 }
 function refreshCachedVoiceRoomCounts(name, client, oldState, newState) {
@@ -5464,6 +5472,7 @@ async function moveAccountLocked(name, guildId, channelId, opts = {}) {
     }
     if (!result.ok) {
       logMediaEvent('warn', 'voice.room_move_unconfirmed', { account: name, guildId, channelId, observedChannelId: currentVoiceRoom(client)?.channelId || null, error: result.error });
+      if (membershipNeeds(target.guild)) return { name, ok: false, error: 'لم يكمل الحساب انضمامه إلى السيرفر. افتح السيرفر بهذا الحساب في تطبيق Discord ووافق على القوانين.', channelId };
       return { name, ok: false, error: result.error, channelId };
     }
     cancelQueuedLeaveAfterConfirmedMove();
@@ -5591,6 +5600,7 @@ function normalizeConnectedAccountNames() {
     humanSuite.profiles.migrateAccountName(oldName, preferred);
     entry.renameTo?.(preferred);
     clearConnectedAccountCache(oldName);
+    renameJoinProcess(oldName, preferred);
     clients.delete(oldName);
     clients.set(preferred, entry);
     invalidateVoiceGuildCatalog(preferred);
@@ -5635,6 +5645,9 @@ async function connectOne(token, name) {
       // this never deletes Discord messages or persisted accounts/sessions.
       makeCache: Options.cacheWithLimits({ ...Options.defaultMakeCacheSettings, MessageManager: 50 }),
       sweepers: { ...Options.defaultSweeperSettings, messages: { interval: 300, lifetime: 1800 } },
+      // Discord can limit joining for hours. The library would wait in silence and
+      // join much later; this way the person is told how long the limit lasts.
+      rejectOnRateLimit: ({ method, route }) => method === 'post' && route.startsWith('/invites/'),
     },
     { token: normalizedToken }
   );
@@ -6057,15 +6070,21 @@ function releaseAccountConnectSlots(count) {
   pendingAccountConnectReservations = Math.max(0, pendingAccountConnectReservations - Math.max(0, Number(count) || 0));
 }
 const pendingServerJoins = new Set();
+// How joining went for each account. It is kept here because the person leaves the
+// page to finish a step in the Discord app, and phones pause a page in the background.
+const joinProcesses = new Map(); // lower-case account name -> its latest process
+let joinRun = null; // the accounts that join one after another: { id, active, stopping, refused, guild, total, done, current }
 const inviteResolutionCache = new Map();
 const INVITE_CACHE_TTL_MS = Math.max(5000, Number(process.env.TS_INVITE_CACHE_TTL_MS || 45_000));
 const TS_JOIN_CONCURRENCY = Math.max(1, Math.min(10, Number(process.env.TS_JOIN_CONCURRENCY || 3)));
 const TS_JOIN_MAX_ATTEMPTS = Math.max(1, Math.min(6, Number(process.env.TS_JOIN_MAX_ATTEMPTS || 4)));
+const MAX_JOIN_WAIT_MS = 20_000; // a longer limit is reported instead of waited for
 const TS_CHECK_CONCURRENCY = Math.max(1, Math.min(12, Number(process.env.TS_CHECK_CONCURRENCY || 6)));
 const CAPTCHA_PROVIDER = String(process.env.CAPTCHA_PROVIDER || '').trim().toLowerCase();
 const CAPTCHA_API_KEY = String(process.env.CAPTCHA_API_KEY || '').trim();
 const CAPTCHA_WEBHOOK_URL = String(process.env.CAPTCHA_WEBHOOK_URL || '').trim();
 const CAPTCHA_TIMEOUT_MS = Math.max(15_000, Number(process.env.CAPTCHA_TIMEOUT_MS || 120_000));
+const CAPTCHA_SERVICE_CONFIGURED = Boolean((['capsolver', '2captcha'].includes(CAPTCHA_PROVIDER) && CAPTCHA_API_KEY) || CAPTCHA_WEBHOOK_URL);
 
 function extractCaptchaPayload(error) {
   const raw = error?.rawError || error?.data || error?.response?.data || error;
@@ -6199,48 +6218,210 @@ async function resolveInviteCached(client, inviteCode) {
   return invite;
 }
 
-async function verifyServerMembership(client, guildId, timeoutMs = 8000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const cached = client.guilds?.cache?.get?.(guildId);
-    if (cached) return { verified: true, guild: cached };
-    try {
-      const guilds = await client.guilds.fetch();
-      const fetched = guilds?.get?.(guildId) || client.guilds?.cache?.get?.(guildId);
-      if (fetched) return { verified: true, guild: fetched };
-    } catch {}
-    await new Promise((r) => setTimeout(r, 700));
+const joinOf = (account) => joinProcesses.get(String(account).toLocaleLowerCase());
+const wantedSteps = (postJoin) => Object.fromEntries(['acceptRules', 'applyTag', 'addToRotation'].map((step) => [step, postJoin?.[step] === true]));
+function recordJoinProcess(account, change, { fresh = false } = {}) {
+  if (!fresh && !joinOf(account)) return; // The account was removed meanwhile.
+  const join = { ...(fresh ? {} : joinOf(account)), ...change, account: String(account), updatedAt: Date.now() };
+  joinProcesses.set(join.account.toLocaleLowerCase(), join);
+  emitLive('join.process', join);
+}
+function renameJoinProcess(oldName, newName) {
+  const join = joinOf(oldName);
+  if (!join) return;
+  joinProcesses.delete(String(oldName).toLocaleLowerCase());
+  if (newName) joinProcesses.set(String(newName).toLocaleLowerCase(), { ...join, account: newName });
+}
+
+// The library's own acceptInvite() throws after every successful join: it asks for an
+// invite flag by a name its current version (3.7.2) no longer has. This is the request
+// it sends, and Discord's answer also says whether the server has rules to accept.
+async function acceptDiscordInvite(client, inviteCode) {
+  let retryAfterMs = 0;
+  const onResponse = (request, response) => {
+    if (response.status === 429 && request.method === 'post' && request.path === `/invites/${inviteCode}`) retryAfterMs = retryAfterValueMs(response.headers.get('retry-after'));
+  };
+  client.on('apiResponse', onResponse);
+  try {
+    return await client.api.invites(inviteCode).post({ DiscordContext: { location: 'Markdown Link' }, data: { session_id: client.sessionId } });
+  } catch (error) {
+    if (retryAfterMs) error.retryAfterMs = retryAfterMs;
+    throw error;
+  } finally { client.off('apiResponse', onResponse); }
+}
+
+/** The HTTP status of a failed request. Without a JSON answer the library has it in `code`. */
+const httpStatusOf = (error) => [error?.httpStatus, error?.status, error?.statusCode, error?.code].map(Number).find((status) => Number.isInteger(status) && status >= 400 && status <= 599) || null;
+
+// Why Discord refuses an account that accepts an invite, and what helps. The codes are
+// from Discord's list of JSON error codes. `needs: 'byHand'`: only the Discord app helps.
+function joinFailure(error) {
+  if (error?.explained) return { needs: null, text: error.message };
+  const code = Number(error?.code);
+  const status = httpStatusOf(error);
+  if (isCaptchaChallengeError(error) || error?.captcha) return { needs: 'byHand', text: 'يطلب Discord التحقق من صاحب الحساب (CAPTCHA). افتح الدعوة بهذا الحساب في تطبيق Discord وأكمل الدخول؛ تتحدث الحالة هنا تلقائيًا.' };
+  // On an invite "Unknown Message" with 403 is Discord's protection against abuse.
+  if (code === 10008 && status === 403) return { needs: 'byHand', text: 'رفض Discord دخول هذا الحساب لأنه يراه نشاطًا غير معتاد. لا تكرر المحاولة من هنا؛ افتح الدعوة بهذا الحساب في تطبيق Discord.' };
+  if (code === 340015) return { needs: null, text: 'قيّد Discord دخول هذا الحساب إلى سيرفرات جديدة. راجع حالة الحساب في إعدادات تطبيق Discord.' };
+  if (code === 40002 || code === 50178) return { needs: null, text: 'يطلب Discord توثيق هذا الحساب أولًا بالبريد أو الجوال من تطبيق Discord.' };
+  if (code === 30001) return { needs: null, text: 'وصل الحساب إلى الحد الأقصى من السيرفرات. أخرجه من سيرفر ثم أعد المحاولة.' };
+  if (code === 40007) return { needs: null, text: 'الحساب محظور من هذا السيرفر.' };
+  if (code === 50009) return { needs: null, text: 'مستوى التحقق في هذا السيرفر أعلى من مستوى الحساب. وثّق الحساب من تطبيق Discord.' };
+  if (code === 10006 || code === 50270) return { needs: null, text: discordErrorDetails({ code: 10006 }) };
+  if (isRateLimitFailure(error)) return { needs: null, retryAt: Date.now() + (discordRetryAfterMs(error) || 60_000), text: 'أوقف Discord دخول هذا الحساب إلى السيرفرات مؤقتًا. أعد المحاولة بعد انتهاء المدة.' };
+  if (status >= 500) return { needs: null, text: 'خوادم Discord لا ترد الآن. أعد المحاولة بعد قليل.' };
+  return { needs: null, text: discordErrorDetails(error, 'Discord invite join failed') };
+}
+
+async function waitUntil(check, timeoutMs) {
+  for (const deadline = Date.now() + timeoutMs; ;) {
+    const value = check();
+    if (value || Date.now() >= deadline) return value;
+    await new Promise((resolve) => setTimeout(resolve, 200));
   }
-  return { verified: false, guild: null };
+}
+/** The server as this account sees it, or null if it did not arrive in time. */
+async function waitForServer(client, guildId, timeoutMs = 8000) {
+  const guild = await waitUntil(() => client.guilds?.cache?.get?.(guildId), timeoutMs);
+  if (guild) return guild;
+  // Discord normally announces the server by itself; its list is only asked once.
+  try { return (await client.guilds.fetch())?.get?.(guildId) || null; } catch { return null; }
+}
+
+// Being a member is not always enough: until the rules are accepted, or the staff has
+// approved the request, Discord allows the account nothing in the server.
+function membershipNeeds(guild, features = guild?.features) {
+  if (guild?.members?.me?.pending !== true) return null;
+  return features?.includes('MEMBER_VERIFICATION_MANUAL_APPROVAL') ? 'approval' : 'rules';
+}
+const INVITES_DISABLED_TEXT = 'أوقفت إدارة السيرفر الدخول بالدعوات مؤقتًا. جرّب لاحقًا.';
+const MEMBERSHIP_NEEDS_TEXT = {
+  rules: 'دخل الحساب، وبقي قبول قوانين السيرفر. افتح السيرفر بهذا الحساب في تطبيق Discord ووافق عليها؛ لا يستطيع دخول الرومات قبل ذلك.',
+  approval: 'دخل الحساب، وبقي طلب الانضمام. أكمله بهذا الحساب في تطبيق Discord وانتظر موافقة الإدارة؛ لا يستطيع دخول الرومات قبل ذلك.',
+  staff: 'أُرسل طلب الانضمام، وينتظر موافقة إدارة السيرفر. تتحدث الحالة هنا تلقائيًا بعد قبوله.',
+};
+
+// --- What a server asks of a new member ------------------------------------------
+// Questions, and its rules. If the person leaves that to the app, it accepts the rules
+// and takes the first answer to every question that needs one. What it answered is kept
+// in the record, so that the person sees it. Written answers are always left to them.
+const newConditions = () => ({ rulesAccepted: false, answers: [], problems: [] });
+
+async function answerServerQuestions(client, guildId) {
+  const { enabled, prompts = [], responses = [] } = await client.api.guilds(guildId).onboarding.get();
+  const questions = enabled ? prompts.filter((prompt) => prompt.in_onboarding) : [];
+  if (!questions.length) return [];
+  const chosen = new Set(responses); // Someone who was a member before keeps these.
+  const answers = [];
+  for (const { title, required, options } of questions) {
+    if (!required || !options.length || options.some(({ id }) => chosen.has(id))) continue;
+    chosen.add(options[0].id);
+    answers.push({ question: title, answer: options[0].title });
+  }
+  const seen = (items) => Object.fromEntries(items.map(({ id }) => [id, Date.now()]));
+  await client.api.guilds(guildId)['onboarding-responses'].post({ data: {
+    onboarding_responses: [...chosen], onboarding_prompts_seen: seen(questions), onboarding_responses_seen: seen(questions.flatMap(({ options }) => options)),
+  } });
+  return answers;
+}
+
+// Sends the form with the rules. Discord answers APPROVED, or SUBMITTED if the staff decides.
+async function acceptServerRules(client, guildId, inviteCode) {
+  const form = await client.api.guilds(guildId)['member-verification'].get({ query: { with_guild: false, invite_code: inviteCode } });
+  const answers = [];
+  const fields = form.form_fields.map((field) => {
+    if (field.field_type === 'TERMS') return { ...field, response: true };
+    if (!field.required) return field;
+    if (field.field_type !== 'MULTIPLE_CHOICE') throw Object.assign(new Error('يسأل السيرفر أسئلة تحتاج إجابة مكتوبة منك.'), { explained: true });
+    answers.push({ question: field.label, answer: field.choices[0] });
+    return { ...field, response: 0 };
+  });
+  const request = await client.api.guilds(guildId).requests['@me'].put({ data: { version: form.version, form_fields: fields } });
+  return { answers, status: request?.application_status };
+}
+
+/** Adds to `conditions` what was answered. Returns how Discord took the rules, or null. */
+async function meetServerConditions(client, guildId, conditions, { inviteCode, questions = false, rules = false }) {
+  const attempt = async (step, work) => {
+    try { return await withTimeout(work, MAX_JOIN_WAIT_MS, 'لم يرد Discord في الوقت المحدد'); }
+    catch (error) {
+      console.warn(`[join] ${step} of server ${guildId} not answered:`, discordErrorDetails(error));
+      conditions.problems.push({ step, text: joinFailure(error).text });
+      return null;
+    }
+  };
+  if (questions) conditions.answers.push(...await attempt('questions', answerServerQuestions(client, guildId)) || []);
+  const sent = rules ? await attempt('rules', acceptServerRules(client, guildId, inviteCode)) : null;
+  if (!sent) return null;
+  conditions.answers.push(...sent.answers);
+  conditions.rulesAccepted = true;
+  return sent.status;
+}
+
+/** Answers what the server asks of this member, if wanted. Returns what is still missing. */
+async function completeMembership(account, client, guild, conditions, { inviteCode, acceptRules, isNew = true, rulesShown = false, features = [] }) {
+  const all = [...features, ...guild.features || []];
+  const needs = membershipNeeds(guild, all) || (rulesShown ? 'rules' : null);
+  const questions = all.includes('GUILD_ONBOARDING') && (isNew || !!needs);
+  if (!acceptRules || !(needs || questions)) return needs;
+  recordJoinProcess(account, { step: 'member', status: 'running', message: 'جاري قبول القوانين والإجابة عن أسئلة السيرفر...' });
+  const status = await meetServerConditions(client, guild.id, conditions, { inviteCode, questions, rules: !!needs });
+  if (status === 'SUBMITTED') return 'staff';
+  if (status !== 'APPROVED') return needs;
+  // Rooms open for the account with this change.
+  await waitUntil(() => !membershipNeeds(guild), 3000);
+  return null;
+}
+
+// The account became a member later: the staff agreed, or the person finished joining
+// in the Discord app. The steps that were chosen for after joining follow now.
+async function confirmWaitingJoin(account, guild) {
+  const join = joinOf(account);
+  if (!guild || String(join?.guild?.id || '') !== String(guild.id) || !['pending', 'failed', 'stopped', 'outside'].includes(join.status)) return;
+  const conditions = { ...newConditions(), rulesAccepted: join.rulesAccepted === true, answers: [...join.answers || []] };
+  // Someone who joins in the Discord app answers there. Only an own request goes on here.
+  const acceptRules = join.status === 'pending' && join.wanted?.acceptRules === true;
+  const needs = await completeMembership(account, getClient(account), guild, conditions, { inviteCode: join.inviteCode, acceptRules });
+  recordJoinProcess(account, { step: 'member', status: 'done', verified: true, needs, error: null, ...conditions, message: needs ? MEMBERSHIP_NEEDS_TEXT[needs] : `تم الدخول الفعلي إلى ${guild.name} وتأكيد العضوية` });
+  await runPostJoinSteps(account, { ok: true, verified: true, guild: join.guild }, join.wanted);
+}
+// The rules were accepted, or the request approved, for an account that is already inside.
+function updateMembershipNeeds(account, guild) {
+  const join = joinOf(account);
+  if (join?.status !== 'done' || !join.needs || String(join.guild?.id || '') !== String(guild?.id) || membershipNeeds(guild)) return;
+  recordJoinProcess(account, { needs: null, message: `اكتملت العضوية في ${guild.name}` });
 }
 
 async function joinServerForAccount(account, inviteCode, options = {}) {
   const startedAt = Date.now();
-  const emitJoinProcess = (step, status, message, extra = {}) => {
-    try {
-      emitLive('join.process', {
-        account: String(account),
-        inviteCode: String(inviteCode || ''),
-        step,
-        status,
-        message: String(message || ''),
-        updatedAt: Date.now(),
-        ...extra,
-      });
-    } catch {}
+  const wanted = wantedSteps(options.postJoin);
+  const identity = captureAccountIdentity(account);
+  const conditions = newConditions();
+  let guildInfo = null;
+  let step = 'invite';
+  let captchaSolved = false;
+  const emitJoinProcess = (nextStep, status, message, extra = {}) => {
+    step = nextStep;
+    recordJoinProcess(currentIdentityName(identity) || account, { inviteCode: String(inviteCode || ''), guild: guildInfo, step, status, message: String(message || ''), wanted, needs: null, ...conditions, ...extra });
   };
-  const client = getClient(account);
-  if (!client) {
-    emitJoinProcess('failed', 'failed', `Discord account is not connected: ${account}`, { error: `Discord account is not connected: ${account}` });
-    return { ok: false, name: account, status: 404, error: `Discord account is not connected: ${account}` };
-  }
+  const failed = (error) => {
+    const { text, ...details } = joinFailure(error);
+    emitJoinProcess(step, 'failed', text, { ...details, error: text });
+    return {
+      ok: false, name: account, joined: false, verified: false, captchaSolved, ...details, guild: guildInfo,
+      status: isRateLimitFailure(error) ? 429 : httpStatusOf(error) || 400,
+      durationMs: Date.now() - startedAt, error: text,
+    };
+  };
 
-  const opKey = account.toLocaleLowerCase();
+  const opKey = String(account).toLocaleLowerCase();
   if (pendingServerJoins.has(opKey)) {
     return { ok: false, name: account, status: 409, error: 'A server join request is already running for this account' };
   }
+  recordJoinProcess(account, { runId: options.runId, inviteCode, step, status: 'running', message: 'جاري تجهيز الطلب وفحص الدعوة...', needs: null, wanted }, { fresh: true });
+  const client = getClient(account);
+  if (!client) return failed(Object.assign(new Error(`Discord account is not connected: ${account}`), { explained: true, status: 404 }));
   pendingServerJoins.add(opKey);
-  emitJoinProcess('start', 'running', 'جاري تجهيز الطلب وفحص الدعوة...');
 
   try {
     const incomingContext = options.context || options.sessionContext || null;
@@ -6257,37 +6438,31 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
     const guildId = String(invite?.guild?.id || '').trim();
     const inviteGuildName = String(invite?.guild?.name || 'Discord server');
     if (!guildId) throw new Error('This invite does not point to a Discord server');
+    guildInfo = { id: guildId, name: inviteGuildName };
+    const features = invite.guild.features || [];
 
-    const existingGuild = client.guilds?.cache?.get?.(guildId);
-    if (existingGuild) {
-      const gName = String(existingGuild.name || inviteGuildName);
-      emitJoinProcess('already_member', 'done', 'الحساب موجود مسبقاً في السيرفر', {
-        guild: { id: guildId, name: gName },
-        alreadyJoined: true,
-        verified: true,
-        captchaRequired: false,
-        captchaSolved: false,
-      });
+    const memberResult = async (guild, { rulesShown = false, ...extra }) => {
+      guildInfo = { id: guildId, name: String(guild?.name || inviteGuildName) };
+      const needs = await completeMembership(currentIdentityName(identity) || account, client, guild, conditions, { inviteCode, acceptRules: wanted.acceptRules, isNew: !extra.alreadyJoined, rulesShown, features });
+      // Bit 0: an invite "as a guest" into one voice room.
+      const guest = !extra.alreadyJoined && invite.flags?.has?.(1) === true;
+      const text = needs ? MEMBERSHIP_NEEDS_TEXT[needs]
+        : guest ? 'دخل الحساب ضيفًا، ويخرج من السيرفر عندما يغادر الروم. استخدم رابط دعوة عاديًا ليبقى عضوًا.'
+          : extra.alreadyJoined ? 'الحساب موجود مسبقاً في السيرفر' : `تم الدخول الفعلي إلى ${guildInfo.name} وتأكيد العضوية`;
+      emitJoinProcess('member', 'done', text, { alreadyJoined: !!extra.alreadyJoined, verified: true, needs, guest });
       return {
-        ok: true,
-        name: account,
-        joined: true,
-        verified: true,
-        alreadyJoined: true,
-        captchaSolved: false,
-        attempts: 0,
-        durationMs: Date.now() - startedAt,
-        inviteCode,
-        guild: { id: guildId, name: gName },
-        message: 'Account is already a member of this server',
+        ok: true, name: account, joined: true, verified: true, alreadyJoined: false, captchaSolved, durationMs: Date.now() - startedAt, inviteCode, guild: guildInfo,
+        message: needs || guest ? text : extra.alreadyJoined ? 'Account is already a member of this server' : 'Account joined the server and membership was confirmed', ...extra, needs, guest, ...conditions,
       };
-    }
+    };
+    const existingGuild = client.guilds?.cache?.get?.(guildId);
+    if (existingGuild) return await memberResult(existingGuild, { alreadyJoined: true, attempts: 0 });
+    if (features.includes('INVITES_DISABLED')) throw Object.assign(new Error(INVITES_DISABLED_TEXT), { explained: true });
 
     // Human-like pre-join pause synchronized with humanBehaviorModule
     await applyHumanStepPause(account, 'joinStep', 900);
 
     let lastError = null;
-    let captchaSolved = false;
     let captchaRequired = false;
     let captchaKey = null;
     let captchaRqtoken = null;
@@ -6295,87 +6470,36 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
 
     for (let attempt = 1; attempt <= TS_JOIN_MAX_ATTEMPTS; attempt += 1) {
       // Pauses and retries can outlive the connection this request started with.
-      if (getClient(account) !== client) { lastError = identityChangedError(account); break; }
+      if (getClient(account) !== client) { lastError = Object.assign(identityChangedError(account), { explained: true }); break; }
+      let answer = null;
       try {
-        emitJoinProcess('joining', 'running', attempt === 1 ? `جاري الدخول إلى ${inviteGuildName}...` : `إعادة محاولة الدخول (${attempt}/${TS_JOIN_MAX_ATTEMPTS})...`, {
-          guild: { id: guildId, name: inviteGuildName },
-          attempt,
-          captchaRequired,
-          captchaSolved,
-        });
-        const headers = {};
-        if (captchaKey) headers['X-Captcha-Key'] = captchaKey;
-        if (captchaRqtoken) headers['X-Captcha-Rqtoken'] = captchaRqtoken;
-        if (captchaSessionId) headers['X-Captcha-Session-Id'] = captchaSessionId;
-
-        let joinedGuild = null;
-        if (captchaKey && typeof client.api?.invites === 'function') {
-          const response = await client.api.invites(inviteCode).post({
+        emitJoinProcess('join', 'running', attempt === 1 ? `جاري الدخول إلى ${inviteGuildName}...` : `إعادة محاولة الدخول (${attempt}/${TS_JOIN_MAX_ATTEMPTS})...`, { attempt, captchaRequired, captchaSolved });
+        if (client.guilds?.cache?.has?.(guildId)) {
+          answer = {}; // Only the answer to the last attempt was lost.
+        } else if (captchaKey && typeof client.api?.invites === 'function') {
+          const headers = {};
+          if (captchaKey) headers['X-Captcha-Key'] = captchaKey;
+          if (captchaRqtoken) headers['X-Captcha-Rqtoken'] = captchaRqtoken;
+          if (captchaSessionId) headers['X-Captcha-Session-Id'] = captchaSessionId;
+          answer = await client.api.invites(inviteCode).post({
             data: { session_id: client.sessionId || undefined },
             headers,
           });
-          joinedGuild = response?.guild || invite.guild;
         } else {
-          joinedGuild = await client.acceptInvite(inviteCode, {
-            bypassOnboarding: false,
-            bypassVerify: false,
-          });
+          answer = await acceptDiscordInvite(client, inviteCode);
         }
-
-        emitJoinProcess('verifying', 'running', 'جاري تأكيد العضوية الفعلية في السيرفر...', {
-          guild: { id: guildId, name: inviteGuildName },
-          attempt,
-          captchaRequired,
-          captchaSolved,
-        });
-
-        const check = await verifyServerMembership(client, guildId, 7000);
-        const cachedGuild = check.guild || client.guilds?.cache?.get?.(guildId);
-        const returnedGuild = String(joinedGuild?.id || '') === guildId ? joinedGuild : null;
-        if (!cachedGuild && !returnedGuild) {
-          throw new Error('Discord accepted the invite request but did not confirm server membership');
-        }
-
-        const guild = cachedGuild || returnedGuild || invite.guild;
-        const verified = Boolean(check.verified || client.guilds?.cache?.has?.(guildId));
-        const finalGuildName = String(guild?.name || inviteGuildName);
-        emitJoinProcess(verified ? 'joined' : 'pending', verified ? 'done' : 'pending', verified ? `تم الدخول الفعلي إلى ${finalGuildName} وتأكيد العضوية` : 'تم قبول الدعوة — بانتظار تأكيد العضوية', {
-          guild: { id: guildId, name: finalGuildName },
-          attempt,
-          verified,
-          alreadyJoined: false,
-          captchaRequired,
-          captchaSolved,
-        });
-        return {
-          ok: true,
-          name: account,
-          joined: true,
-          verified,
-          alreadyJoined: false,
-          captchaSolved,
-          attempts: attempt,
-          durationMs: Date.now() - startedAt,
-          inviteCode,
-          guild: { id: guildId, name: finalGuildName },
-          message: check.verified
-            ? 'Account joined the server and membership was confirmed'
-            : 'Invite accepted, membership confirmation pending',
-        };
       } catch (error) {
         lastError = error;
         const captcha = extractCaptchaPayload(error);
-        if (captcha && attempt < TS_JOIN_MAX_ATTEMPTS) {
+        if (captcha && CAPTCHA_SERVICE_CONFIGURED && attempt < TS_JOIN_MAX_ATTEMPTS) {
           captchaRequired = true;
           emitJoinProcess('captcha_detected', 'running', 'تم اكتشاف كابتشا — جاري الحل التلقائي...', {
-            guild: { id: guildId, name: inviteGuildName },
             attempt,
             captchaRequired: true,
             captchaSolved: false,
           });
           try {
             emitJoinProcess('captcha_solving', 'running', `جاري حل الكابتشا (${captcha.service || 'hcaptcha'})...`, {
-              guild: { id: guildId, name: inviteGuildName },
               attempt,
               captchaRequired: true,
               captchaSolved: false,
@@ -6385,7 +6509,6 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
             captchaSessionId = captcha.sessionId || null;
             captchaSolved = true;
             emitJoinProcess('captcha_solved', 'running', 'تم حل الكابتشا بنجاح — جاري إكمال الدخول...', {
-              guild: { id: guildId, name: inviteGuildName },
               attempt,
               captchaRequired: true,
               captchaSolved: true,
@@ -6393,82 +6516,106 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
             await applyHumanStepPause(account, 'captchaStep', 1200);
             continue;
           } catch (solveError) {
-            lastError = solveError;
-            emitJoinProcess('captcha_failed', 'failed', `فشل حل الكابتشا: ${redact(solveError?.message || String(solveError))}`, {
-              guild: { id: guildId, name: inviteGuildName },
-              attempt,
-              captchaRequired: true,
-              captchaSolved: false,
-              error: discordErrorDetails(solveError, 'CAPTCHA solving failed'),
-            });
+            console.warn(`[join] CAPTCHA service failed for ${account}:`, redact(solveError?.message || String(solveError)));
             break;
           }
         }
+        if (captcha || attempt === TS_JOIN_MAX_ATTEMPTS) break;
 
-        if (isRateLimitFailure(error) && attempt < TS_JOIN_MAX_ATTEMPTS) {
+        if (isRateLimitFailure(error)) {
           const waitMs = Math.max(1500, discordRetryAfterMs(error) || 4000);
-          emitJoinProcess('joining', 'running', `تأخير مؤقت (Rate Limit) — انتظار ${Math.ceil(waitMs / 1000)} ث...`, {
-            guild: { id: guildId, name: inviteGuildName },
-            attempt,
-            captchaRequired,
-            captchaSolved,
-          });
+          if (waitMs > MAX_JOIN_WAIT_MS) break;
+          emitJoinProcess('join', 'running', `تأخير مؤقت (Rate Limit) — انتظار ${Math.ceil(waitMs / 1000)} ث...`, { attempt });
           await new Promise((r) => setTimeout(r, waitMs));
           continue;
         }
-
-        if (retryableError(error) && attempt < TS_JOIN_MAX_ATTEMPTS) {
-          const delay = retryDelayWithJitter(attempt - 1, 1000, 12_000);
-          emitJoinProcess('joining', 'running', `إعادة المحاولة بعد خطأ مؤقت...`, {
-            guild: { id: guildId, name: inviteGuildName },
-            attempt,
-            captchaRequired,
-            captchaSolved,
-          });
-          await new Promise((r) => setTimeout(r, delay));
-          continue;
-        }
-
-        break;
+        // An answer from Discord is final. Only a request that got none is sent again.
+        const status = httpStatusOf(error);
+        if ((status && status < 500) || !retryableError(error)) break;
+        emitJoinProcess('join', 'running', 'إعادة المحاولة بعد خطأ مؤقت...', { attempt });
+        await new Promise((r) => setTimeout(r, retryDelayWithJitter(attempt - 1, 1000, 12_000)));
+        continue;
       }
-    }
 
-    const httpStatus = Number(lastError?.status || lastError?.statusCode || lastError?.httpStatus);
-    const errText = discordErrorDetails(lastError, 'Discord invite join failed');
-    emitJoinProcess('failed', 'failed', errText, {
-      guild: { id: guildId, name: inviteGuildName },
-      captchaRequired,
-      captchaSolved,
-      error: errText,
-    });
-    return {
-      ok: false,
-      name: account,
-      joined: false,
-      verified: false,
-      captchaSolved,
-      status: Number.isInteger(httpStatus) && httpStatus >= 400 && httpStatus <= 599 ? httpStatus : 400,
-      durationMs: Date.now() - startedAt,
-      error: errText,
-    };
-  } catch (outerError) {
-    const errText = discordErrorDetails(outerError, 'Discord invite join failed');
-    emitJoinProcess('failed', 'failed', errText, { error: errText });
-    const httpStatus = Number(outerError?.status || outerError?.statusCode || outerError?.httpStatus);
-    return {
-      ok: false,
-      name: account,
-      joined: false,
-      verified: false,
-      captchaSolved: false,
-      status: Number.isInteger(httpStatus) && httpStatus >= 400 && httpStatus <= 599 ? httpStatus : 400,
-      durationMs: Date.now() - startedAt,
-      error: errText,
-    };
+      // Discord took the request. Whatever follows, it is not sent a second time.
+      emitJoinProcess('member', 'running', 'جاري تأكيد العضوية الفعلية في السيرفر...', { attempt, captchaRequired, captchaSolved });
+      // A server without a preview does not arrive before the join request is accepted;
+      // Discord then leaves out whether the member is new.
+      const rulesShown = answer?.show_verification_form === true;
+      const needsRequest = rulesShown && answer.new_member === undefined;
+      const request = needsRequest && wanted.acceptRules ? await meetServerConditions(client, guildId, conditions, { inviteCode, rules: true }) : null;
+      const guild = await waitForServer(client, guildId, needsRequest && request !== 'APPROVED' ? 2500 : 8000);
+      if (guild) return await memberResult(guild, { attempts: attempt, rulesShown: rulesShown && !conditions.rulesAccepted });
+      const needs = request === 'SUBMITTED' ? 'staff' : request !== 'APPROVED' && (rulesShown || features.includes('MEMBER_VERIFICATION_MANUAL_APPROVAL')) ? 'approval' : null;
+      const text = needs === 'staff' ? MEMBERSHIP_NEEDS_TEXT.staff
+        : needs ? 'هذا السيرفر لا يضيف العضو مباشرة. أكمل طلب الانضمام بهذا الحساب في تطبيق Discord؛ تتحدث الحالة هنا تلقائيًا بعد قبوله.'
+          : 'قبل Discord الدعوة ولم يصل تأكيد العضوية بعد. تتحدث الحالة هنا تلقائيًا عند وصوله.';
+      emitJoinProcess('member', 'pending', text, { verified: false, needs });
+      return { ok: true, name: account, joined: false, verified: false, alreadyJoined: false, captchaSolved, attempts: attempt, durationMs: Date.now() - startedAt, inviteCode, guild: guildInfo, needs, message: text, ...conditions };
+    }
+    return failed(lastError);
+  } catch (error) {
+    return failed(error);
   } finally {
     pendingServerJoins.delete(opKey);
   }
 }
+
+// --- Several accounts ----------------------------------------------------------
+// One after another and on the server: the page only follows the live events, so
+// it can be closed meanwhile.
+const JOIN_PAUSE_MS = 2000;
+const JOIN_REFUSALS_BEFORE_STOP = 3;
+function startServerJoins(accountNames, { inviteCode, invite, context, postJoin }) {
+  const guild = { id: String(invite.guild.id), name: String(invite.guild.name || 'Discord server') };
+  const wanted = wantedSteps(postJoin);
+  const run = { id: crypto.randomUUID(), active: true, stopping: false, refused: false, guild, total: accountNames.length, done: 0, current: null };
+  const changed = () => emitLive('join.run', { run: { ...run } });
+  joinRun = run;
+  // The accounts of this run come first in the list, in their order.
+  const earlier = [...joinProcesses.values()].filter((join) => !accountNames.some((name) => joinOf(name) === join));
+  joinProcesses.clear();
+  const queue = accountNames.map((name) => {
+    recordJoinProcess(name, { runId: run.id, inviteCode, guild, step: 'invite', status: 'waiting', message: '', needs: null, wanted }, { fresh: true });
+    return { name, identity: captureAccountIdentity(name) };
+  });
+  for (const join of earlier) joinProcesses.set(join.account.toLocaleLowerCase(), join);
+  changed();
+
+  const work = async () => {
+    let refusals = 0;
+    let requested = false;
+    for (const { name: requestedName, identity } of queue) {
+      if (requested && !run.stopping) await new Promise((resolve) => setTimeout(resolve, JOIN_PAUSE_MS));
+      const name = currentIdentityName(identity) || requestedName;
+      if (run.stopping) { recordJoinProcess(name, { status: 'stopped' }); continue; }
+      run.current = name;
+      changed();
+      const result = await joinServerForAccount(name, inviteCode, { invite, context, postJoin, runId: run.id });
+      if (result.verified) await runPostJoinSteps(name, result, postJoin, identity);
+      requested = !result.alreadyJoined;
+      run.done += 1;
+      // Discord finds these joins suspicious. Going on would put more accounts at risk.
+      refusals = result.needs === 'byHand' ? refusals + 1 : 0;
+      if (refusals >= JOIN_REFUSALS_BEFORE_STOP && run.done < run.total) Object.assign(run, { stopping: true, refused: true });
+    }
+  };
+  work().catch((error) => console.error('[join] run failed:', redact(error?.message || error))).finally(() => {
+    Object.assign(run, { active: false, current: null });
+    changed();
+  });
+  return run;
+}
+app.get('/api/ts/joins', (_req, res) => ok(res, { run: joinRun, processes: [...joinProcesses.values()] }));
+app.post('/api/ts/joins/stop', (_req, res) => {
+  if (joinRun?.active) { joinRun.stopping = true; emitLive('join.run', { run: { ...joinRun } }); }
+  return ok(res, { run: joinRun });
+});
+app.post('/api/ts/joins/clear', (_req, res) => {
+  for (const [key, join] of joinProcesses) if (!['running', 'waiting'].includes(join.status)) joinProcesses.delete(key);
+  if (!joinRun?.active) joinRun = null;
+  return ok(res, { run: joinRun, processes: [...joinProcesses.values()] });
+});
 
 app.get('/api/accounts/:account/session-context', (req, res) => {
   const account = String(req.params?.account || '').trim();
@@ -6495,15 +6642,13 @@ app.post('/api/ts/join-server', async (req, res) => {
     const inviteCode = parseDiscordInviteCode(req.body?.inviteUrl || req.body?.inviteCode);
     const context = req.body?.context && typeof req.body.context === 'object' ? req.body.context : null;
     const identity = captureAccountIdentity(account);
-    const result = await joinServerForAccount(account, inviteCode, { context });
+    const result = await joinServerForAccount(account, inviteCode, { context, postJoin: req.body?.postJoin });
     const contextSummary = sanitizeContextSummaryForAccount(account);
     if (!result.ok) return fail(res, new Error(result.error), result.status || 400, { ...result, context: contextSummary });
     const postJoin = await runPostJoinSteps(account, result, req.body?.postJoin, identity);
     return ok(res, { ...result, postJoin, context: contextSummary });
   } catch (error) {
-    const httpStatus = Number(error?.status || error?.statusCode || error?.httpStatus);
-    const status = Number.isInteger(httpStatus) && httpStatus >= 400 && httpStatus <= 599 ? httpStatus : 400;
-    return fail(res, new Error(discordErrorDetails(error, 'Discord invite join failed')), status);
+    return fail(res, new Error(discordErrorDetails(error, 'Discord invite join failed')), httpStatusOf(error) || 400);
   }
 });
 
@@ -6522,17 +6667,21 @@ app.post('/api/ts/join-server-bulk', async (req, res) => {
   let invite;
   try { invite = await resolveInviteCached(resolver, inviteCode); }
   catch (error) {
-    const httpStatus = Number(error?.status || error?.statusCode || error?.httpStatus);
-    const status = Number.isInteger(httpStatus) && httpStatus >= 400 && httpStatus <= 599 ? httpStatus : 400;
-    return fail(res, new Error(discordErrorDetails(error, 'Unable to resolve Discord invite')), status);
+    return fail(res, new Error(discordErrorDetails(error, 'Unable to resolve Discord invite')), httpStatusOf(error) || 400);
   }
 
   const context = req.body?.context && typeof req.body.context === 'object' ? req.body.context : null;
+  if (req.body?.background === true) {
+    if (!invite?.guild?.id) return fail(res, new Error('This invite does not point to a Discord server'), 400);
+    if (invite.guild.features?.includes('INVITES_DISABLED')) return fail(res, new Error(INVITES_DISABLED_TEXT), 400);
+    if (joinRun?.active) return fail(res, new Error('يعمل دخول سيرفر آخر الآن. انتظر انتهاءه أو أوقفه.'), 409);
+    return ok(res, { inviteCode, run: startServerJoins(accountNames, { inviteCode, invite, context, postJoin: req.body?.postJoin }) });
+  }
   const concurrency = Math.max(1, Math.min(TS_JOIN_CONCURRENCY, Number(req.body?.concurrency || TS_JOIN_CONCURRENCY)));
   const results = await mapWithConcurrency(accountNames, concurrency, async (name) => {
     await applyHumanStepPause(name, 'joinQueue', 600);
     const identity = captureAccountIdentity(name);
-    const item = await joinServerForAccount(name, inviteCode, { invite, context });
+    const item = await joinServerForAccount(name, inviteCode, { invite, context, postJoin: req.body?.postJoin });
     const postJoin = await runPostJoinSteps(name, item, req.body?.postJoin, identity);
     return { ...item, postJoin, context: sanitizeContextSummaryForAccount(name) };
   });
@@ -6562,9 +6711,7 @@ app.post('/api/ts/check-membership', async (req, res) => {
   let invite;
   try { invite = await resolveInviteCached(inviteResolver, inviteCode); }
   catch (error) {
-    const httpStatus = Number(error?.status || error?.statusCode || error?.httpStatus);
-    const status = Number.isInteger(httpStatus) && httpStatus >= 400 && httpStatus <= 599 ? httpStatus : 400;
-    return fail(res, new Error(discordErrorDetails(error, 'Unable to resolve Discord invite')), status);
+    return fail(res, new Error(discordErrorDetails(error, 'Unable to resolve Discord invite')), httpStatusOf(error) || 400);
   }
   const guildId = String(invite?.guild?.id || '').trim();
   if (!guildId) return fail(res, new Error('This invite does not point to a Discord server'), 400);
@@ -6582,10 +6729,22 @@ app.post('/api/ts/check-membership', async (req, res) => {
         guild = guilds?.get?.(guildId) || client.guilds?.cache?.get?.(guildId) || null;
       }
       const member = Boolean(guild);
+      const needs = membershipNeeds(guild);
+      const known = String(joinOf(name)?.guild?.id || '') === guildId ? joinOf(name) : null;
+      if (member && known?.status === 'done') updateMembershipNeeds(name, guild);
+      else if (member && known) await confirmWaitingJoin(name, guild);
+      // Why it is not a member stays visible: refused, stopped, or waiting for the staff.
+      else if (!known || known.status === 'done') {
+        recordJoinProcess(name, {
+          inviteCode, guild: { id: guildId, name: String(guild?.name || invite.guild?.name || 'Discord server') }, alreadyJoined: member,
+          step: 'member', status: member ? 'done' : 'outside', needs, message: needs ? MEMBERSHIP_NEEDS_TEXT[needs] : '',
+        }, { fresh: true });
+      }
       return {
         name,
         ok: true,
         member,
+        needs,
         skipped: member,
         status: member ? 'already_member' : 'not_member',
         guild: { id: guildId, name: String(guild?.name || invite.guild?.name || 'Discord server') },
@@ -6688,6 +6847,7 @@ async function disconnectAccountFromSelfCommand(name, requesterId) {
   stopSyntheticStream(accountName, { leaveVoice: true });
   removeSessionsForAccount(accountName);
   clearConnectedAccountCache(accountName);
+  renameJoinProcess(accountName, null);
   clients.delete(accountName);
   forgetPersistedAccount(accountName);
   persistConnectedAccounts();
@@ -7997,7 +8157,9 @@ async function runPostJoinSteps(requestedName, joinResult, requested, identity =
       catch (error) { outcome.rotation = { status: 'failed', message: redact(error?.message || error) }; }
     }
   }
-  emitLive('join.post_steps', { account: requestedName, postJoin: outcome });
+  const join = joinOf(name || requestedName);
+  if (join) join.postJoin = outcome;
+  emitLive('join.post_steps', { account: name || requestedName, postJoin: outcome });
   return outcome;
 }
 
