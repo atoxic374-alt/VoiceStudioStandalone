@@ -3218,7 +3218,7 @@ test('profileStore keeps legacy Discord Client profiles and migration contexts c
   // Migrating into an existing target account must keep profileStore and contextStore aligned
   suite.profileStore.getOrCreateProfile('target-acct', { profileId: 'macos-safari-18' });
   suite.contextStore.getOrCreateContext('target-acct', suite.profileStore.getOrCreateProfile('target-acct'));
-  suite.profileStore.getOrCreateProfile('temp-acct', { profileId: 'win11-edge-131' });
+  suite.profileStore.getOrCreateProfile('temp-acct', { profileId: 'win10-edge-131' });
   suite.contextStore.getOrCreateContext('temp-acct', suite.profileStore.getOrCreateProfile('temp-acct'));
 
   assert.equal(suite.profileStore.migrateAccountName('temp-acct', 'target-acct'), true);

@@ -102,7 +102,7 @@ const MEDIA_RETRY_STATE_FILE = path.join(DATA_DIR, 'media-retry-state.json');
 const PORTABLE_BACKUP_FILE = path.join(DATA_DIR, 'voice-studio-portable-backup.json');
 const PORTABLE_BACKUP_MARKER = path.join(DATA_DIR, '.voice-studio-portable-backup-applied');
 fs.mkdirSync(DATA_DIR, { recursive: true });
-const { createHumanBehaviorSuite } = require('./humanBehaviorModule');
+const { createHumanBehaviorSuite, cookiesFromResponse } = require('./humanBehaviorModule');
 const humanSuite = createHumanBehaviorSuite({
   dataDir: DATA_DIR,
   filePath: path.join(DATA_DIR, 'discord-client-profiles.json'),
@@ -5722,6 +5722,9 @@ async function connectOne(token, name) {
         // Validate through REST first. Revoked tokens fail here without allocating
         // a Gateway/WebSocket session, which is much cheaper during bulk restore.
         const response = await requestTokenOwner(normalizedToken, clientOptions);
+        // Discord's cookies are kept with the device, as a browser keeps them.
+        const setCookies = cookiesFromResponse(response);
+        if (Object.keys(setCookies).length > 0) humanSuite.profiles.updateAccountCookies(profileAccountName, setCookies);
         if (!response.ok) throw await discordPreflightError(response);
         await client.login(normalizedToken);
         await humanSuite.behavior.pauseAfterReady(profileAccountName);
@@ -6532,7 +6535,7 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
     if (existingGuild) return await memberResult(existingGuild, { alreadyJoined: true, attempts: 0 });
     if (features.includes('INVITES_DISABLED')) throw Object.assign(new Error(INVITES_DISABLED_TEXT), { explained: true });
 
-    // Human-like pre-join pause synchronized with humanBehaviorModule
+    // Human-like pause before joining; its pace is set by the simulator.
     await applyHumanStepPause(account, 'joinStep', 900);
 
     let lastError = null;
