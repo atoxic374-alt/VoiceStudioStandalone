@@ -963,7 +963,7 @@ function discordErrorDetails(error, fallback = 'Discord request failed') {
   if (Number(error?.code) === 10006) return 'رابط الدعوة غير صالح أو منتهي الصلاحية. انسخ رابط دعوة جديدًا من السيرفر ثم أعد المحاولة. (Unknown Invite — 10006)';
   const code = error?.code == null ? '' : `Discord code ${String(error.code).slice(0, 40)}`;
   const status = Number(error?.status || error?.statusCode || error?.httpStatus);
-  const statusText = Number.isInteger(status) && status >= 400 && status <= 599 ? `HTTP ${status}` : '';
+  const statusText = Number.isInteger(status) && status >= 400 && status <= 599 && !String(error?.message || '').includes(`HTTP ${status}`) ? `HTTP ${status}` : '';
   const detail = error?.rawError?.message && error.rawError.message !== error.message ? String(error.rawError.message).slice(0, 500) : '';
   let validation = '';
   try { if (error?.rawError?.errors) validation = JSON.stringify(error.rawError.errors).slice(0, 700); } catch {}
@@ -8500,7 +8500,10 @@ async function discordUserRestOnce(accountName, endpoint, options = {}) {
   try { data = text ? JSON.parse(text) : null; } catch { data = { message: text }; }
   if (!response.ok) {
     if (response.status === 401) found.entry.checkToken?.();
-    const err = new Error(data?.message || `Discord HTTP ${response.status}`);
+    // A CAPTCHA and some refusals come without a message; then show what did come.
+    const err = new Error(extractCaptchaPayload({ rawError: data })
+      ? 'Discord wants the owner of the account to confirm this (CAPTCHA)'
+      : data?.message || `Discord HTTP ${response.status}${data ? `: ${JSON.stringify(data).slice(0, 300)}` : ''}`);
     err.status = response.status;
     err.code = data?.code;
     err.rawError = data;
@@ -8739,6 +8742,7 @@ async function runProfileRotationTick({ manual = false, accountsOverride = null,
       } catch (error) {
         itemResult.ok = false;
         itemResult.error = discordErrorDetails(error, 'فشل تحديث البروفايل');
+        console.warn(`[profile] the images of ${accountName} were not changed: ${itemResult.error}`);
       }
 
       results.push(itemResult);

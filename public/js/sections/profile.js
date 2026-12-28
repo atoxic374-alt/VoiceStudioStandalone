@@ -242,8 +242,10 @@ async function rotationAction(path, body, message) {
     const answer = await post(path, body);
     formEdited = false;
     applyProfile(answer.snapshot);
-    toast(message, 'success');
-    logActivity({ title: t('rotation.title'), detail: message, tone: 'success' });
+    const failed = (answer.results || []).some((result) => !result.ok);
+    const [text, tone] = failed ? [t('rotation.ranFailed'), 'error'] : [message, 'success'];
+    toast(text, tone);
+    logActivity({ title: t('rotation.title'), detail: text, tone });
   } catch (error) { toast(errorText(error), 'error'); }
 }
 function changeRow(result) {
