@@ -10,8 +10,8 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "test": "node --test",
-    "check": "node --check server.js && node --check public/app.js && node --check scripts/scale-smoke.js",
+    "test": "node --test \"test/*.test.js\"",
+    "check": "node scripts/check-syntax.js",
     "test:scale": "node --expose-gc scripts/scale-smoke.js"
   },
   "dependencies": {

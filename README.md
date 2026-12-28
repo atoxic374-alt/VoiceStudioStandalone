@@ -1,12 +1,14 @@
 # Voice Studio Standalone
 
-Voice Studio is a single-purpose dashboard extracted from the original Discord Account Manager. It focuses on one personal workflow: connect a Discord account, choose a voice channel, control the voice state, and preview a camera or screen source locally before changing the corresponding Discord gateway state.
+Voice Studio is a single-purpose dashboard extracted from the original Discord Account Manager. It connects Discord accounts, moves them into voice rooms, controls their voice state (including a test picture for camera and Go Live), runs repeating room and state tasks, and manages server tags, profile images and Playing buttons.
 
 ## What changed
 
-The extracted app has its own Express server, browser UI, encrypted persistent account store, persisted voice-session metadata, and focused test suite. The interface was rebuilt as a personal control room with a glass-card layout, subtle animated signal bars, animated media stage, responsive mobile layout, dark/light theme support, and Arabic/English direction switching. The browser media flow now uses the real `getUserMedia` and `getDisplayMedia` APIs, binds the stream to a muted inline video preview, handles the browser's native track-ended event, and always stops tracks during source changes and page unload.
+The extracted app has its own Express server, browser UI, encrypted persistent account store, persisted voice-session metadata, and focused test suite. The page is made of native ES modules and needs no build step. It is Arabic by default with an English switch, has a dark and a light theme, works on phones, and stays current through the server's live events. A live update never changes what is typed or selected in a form.
 
 The gateway confirmation path was also hardened. The timer is created before any early failure can call cleanup, so a missing shard or a non-ready gateway returns immediately instead of leaving a request stuck. State changes are validated so a deafened account cannot be marked as broadcasting video or screen share.
+
+Rooms are entered and changed with one Gateway voice-state update, and an action only counts as done when Discord's own event confirms it. The app does not open the login library's voice socket for this: since March 2026 Discord closes voice connections without DAVE (end-to-end encryption) with code `4017` everywhere except in Stage rooms.
 
 ## Run locally
 
@@ -15,7 +17,7 @@ npm install
 npm start
 ```
 
-Open [http://localhost:5050](http://localhost:5050). Connected Discord tokens are stored encrypted in `data/accounts.enc` and saved accounts are restored after restart; voice sessions, automation tasks, and Playing sessions are persisted in their corresponding JSON files. The loader accepts canonical and uploader-renamed files (for example `accounts.enc(1).txt` or `voice-sessions (1).json`) and merges valid copies instead of silently reading just the first file. A portable backup should include `accounts.enc`, `voice-sessions.json`, `automation-tasks.json`, `playing-sessions.json`, and the same `DATA_ENCRYPTION_KEY` configured on the source host. Keep the key in the host's secret-variable store; without it the encrypted account file cannot be decrypted. Never replace `accounts.enc` with a plaintext token JSON. There is no account-count restore limit: 50 or more saved accounts are processed through a small concurrency window of 2, so they do not all open Gateway sessions at the same instant. Each token is checked through Discord REST before a Gateway session is opened, so revoked tokens fail cheaply; failed Gateway clients are destroyed immediately. After account restoration, saved automation and Playing settings are restored for the matching account names. Set `ACCOUNT_RESTORE_CONCURRENCY` and `ACCOUNT_CONNECT_CONCURRENCY` explicitly in Railway when the instance has measured memory headroom. Set `DATA_ENCRYPTION_KEY` to a stable random value in production; the loader also tries the current `APP_PASSWORD` and the local-development fallback so an older export can be migrated when its original key is still available. Set `DATA_DIR` only when the Railway Volume is mounted at `/app/data` or another custom path. Use HTTPS or `localhost` when deploying the browser UI so browser media permissions are available.
+Open [http://localhost:5050](http://localhost:5050). Connected Discord tokens are stored encrypted in `data/accounts.enc` and saved accounts are restored after restart; voice sessions, automation tasks, and Playing sessions are persisted in their corresponding JSON files. The loader accepts canonical and uploader-renamed files (for example `accounts.enc(1).txt` or `voice-sessions (1).json`) and merges valid copies instead of silently reading just the first file. A portable backup should include `accounts.enc`, `voice-sessions.json`, `automation-tasks.json`, `playing-sessions.json`, and the same `DATA_ENCRYPTION_KEY` configured on the source host. Keep the key in the host's secret-variable store; without it the encrypted account file cannot be decrypted. Never replace `accounts.enc` with a plaintext token JSON. There is no account-count restore limit: 50 or more saved accounts are processed through a small concurrency window of 2, so they do not all open Gateway sessions at the same instant. Each token is checked through Discord REST before a Gateway session is opened, so revoked tokens fail cheaply; failed Gateway clients are destroyed immediately. An account that cannot connect because of an outage is tried again after 5 minutes, then less often, up to once an hour (`ACCOUNT_RETRY_MS`). A token that Discord rejects is not tried again: link the account with its new token, and it continues with its name, room, tasks, and Playing setup. After account restoration, saved automation and Playing settings are restored for the matching account names. Set `ACCOUNT_RESTORE_CONCURRENCY` and `ACCOUNT_CONNECT_CONCURRENCY` explicitly in Railway when the instance has measured memory headroom. Set `DATA_ENCRYPTION_KEY` to a stable random value in production; the loader also tries the current `APP_PASSWORD` and the local-development fallback so an older export can be migrated when its original key is still available. Set `DATA_DIR` only when the Railway Volume is mounted at `/app/data` or another custom path. Use HTTPS or `localhost` when deploying the browser UI so browser media permissions are available.
 
 At every process start and account change, the server writes two local JSON diagnostic snapshots in `data/`: `active-tokens.json` and `failed-tokens.json` retain their legacy filenames but contain account names, status, timestamps, and a sanitized error only—not tokens. In addition to the encrypted `accounts.enc`, the app now mirrors saved account names and tokens into `data/accounts.json` in readable plaintext, as explicitly requested by the owner. The JSON mirror is atomically replaced and restricted to file mode `0600`, and `data/*.json` is ignored by Git; these controls do not encrypt it. Protect the Railway Volume and backups, never upload or share `accounts.json`, and rotate all tokens immediately if it is exposed. Set a stable, random `DATA_ENCRYPTION_KEY` in production to protect the encrypted copy.
 
@@ -26,11 +28,12 @@ On the source deployment, sign in as the owner and download `https://<source-hos
 ## Test and check
 
 ```bash
-npm run check
-npm test
+npm run check       # syntax of every script
+npm test            # all tests
+npm run test:scale  # load test with many simulated accounts
 ```
 
-The tests cover the complete gateway OP4 payload, gateway confirmation, non-ready gateway errors, and the no-shard early-exit path that previously risked a hanging request.
+The tests keep their data in a temporary folder and never touch `data/`. `voice-core.test.js` covers the Gateway payloads, their confirmation and the failure paths. `discord-flows.test.js` runs whole workflows (linking, rooms, tasks, restore, tags, Playing, profile images) with the real login library on a simulated Discord. `discord-commands.test.js` does the same for the commands written in Discord, and `server-joins.test.js` for joining servers by invite: rules, questions, approval, refusals, and several accounts. `ui.test.js` checks that the files of the page fit together, that every text exists in both languages, and that the translated server messages are still the ones the server sends.
 
 ## Account dashboard and background tasks
 
@@ -42,43 +45,77 @@ The dashboard accepts one account at a time or a bulk list. Bulk lines may be wr
 
 Each connected account is shown with its avatar, display name, username, guild nickname when available, Discord user ID, presence status, current guild/channel, and current voice flags. Active sessions also show in the session list and refresh automatically.
 
-The automation panel starts and stops channel rotation and voice-state cycling. Rotation visits only the voice channels explicitly selected by the user in the selected guild at the configured interval. State cycling applies the selected sequence of mute, deaf, video, and stream flags at the same interval. Both task types are kept in memory, exposed through status endpoints, and stopped cleanly by their task ID.
+The Automation section starts and stops room rotation and voice-state cycling. Rotation visits only the voice rooms explicitly selected in the selected server at the configured interval, in order or at random. State cycling applies the selected states one after another. An account has one state at a time: Stream, Video, Deafen, Mute or Unmute. It can be in one task of each kind, both in the same server; a new task of the same kind replaces the old one. Tasks are saved in `automation-tasks.json` and continue after a restart.
 
-A connected account can pause or resume its own active room rotation and voice-state cycle by sending `off` or `on` in Discord, optionally with the configured `DISCORD_COMMAND_PREFIX` (for example, `!off` and `!on`). The message must be authored by that same connected account; commands heard by other connected accounts are ignored. Optionally restrict these commands with `DISCORD_COMMAND_CHANNEL_ID`. An accepted command shows a temporary `⏳` acknowledgement while it runs, followed by `✅` or `❌`. `off` pauses every active task for that account, including multiple state cycles, and disconnects the account from its current voice room. The room and voice state are saved so a state-only cycle can rejoin that room when resumed. For room rotation, `off` also cancels that account's timer and freezes its remaining countdown, so it cannot be moved while paused. If no automation or voice session remains to stop, `off` succeeds as an idempotent no-op. If Discord's Gateway is unavailable, an accepted `off` queues the remote leave for retry and still reacts with `✅`; this confirms that automation is paused and the leave request is queued, not that Discord has already confirmed disconnection. `on` resumes state cycles from their saved progress; if there is exactly one room rotation, it immediately moves the account to the next room and starts a fresh interval. An already-active `on` also succeeds without changing the task. If several room rotations make the destination ambiguous—or a state-only cycle has no unambiguous room to rejoin—`on` is rejected rather than resuming unpredictably. A rejoin that cannot be confirmed leaves the account paused and `on` fails so it can be retried after Gateway recovery. An action already sent to Discord may finish before the pause takes full effect. Bare `start` and `stop` retain their existing meaning for all Playing sessions and continue to require `DISCORD_COMMAND_OWNERS`.
+A change made by hand holds until the next step of the task: moving an account or changing its state in the Voice section is not undone in between.
 
-The same connected account can create or replace its own automatic rotation with `rot <room-id> <room-id> ...` (for example, `!rot 123456789012345678 234567890123456789`). Separate IDs with spaces, commas, semicolons, pipes, or Discord channel mentions. The command must be sent in the target server; every ID is checked against that server and must identify an accessible voice room. At least two distinct voice rooms are required. On success, the account moves into the first room, then rotates rooms every 15 minutes; its voice state changes every 10 minutes among Unmute, Mute, Camera, and Stream. State selection is randomized and avoids repeating a state until all four have been used. The final `✅` confirms that the account joined the first room and the room-rotation task was started; initial voice-state application runs separately in the background and cannot turn a successful room join into `❌`. Reissuing `rot` first removes the account from its previous room/state automation tasks and discards empty tasks, while other accounts in shared tasks remain enrolled. Starting a new room-rotation or state-cycle task from the UI similarly replaces only that account's previous task of the same type; a paused task of the other type remains paused with its progress. `off` never deletes tasks, while `on` resumes them. Accepted `rot` commands receive the same processing acknowledgement followed by their final result reaction.
+### Commands written in Discord
+
+| Command | Written by | What it does |
+| --- | --- | --- |
+| `off` | the connected account | Pauses its tasks and takes it out of its room |
+| `on` | the connected account | Brings it back to its room and continues its tasks |
+| `rot <room-id> <room-id> ...` | the connected account | Moves it between these rooms every 15 minutes and changes its voice state every 10 minutes |
+| `disconnect` | the connected account | Removes the account and its tasks. The page cannot remove accounts. |
+| `time 10m <room-id>`, `time off` | an owner | Gathers all accounts in one room for a while |
+| `start`, `stop` | an owner | Starts or stops every saved Playing setup |
+
+A command is written in a text room, with or without `DISCORD_COMMAND_PREFIX` (for example `!off`). The first four act only on the account that wrote them. The others need the author's Discord ID in `DISCORD_COMMAND_OWNERS` and are ignored while that list is empty. `DISCORD_COMMAND_CHANNEL_ID` limits all commands to one channel.
+
+The message shows `⏳` while the command runs, then `✅` or `❌`. `⚠️` is added when the command was carried out but some accounts had to be left out. The **Commands** section of the page lists the last 20 commands with the reason of every failure, and warns when no owner is set or when no connected account can see the configured channel.
+
+**`off`** saves the room and the voice state of the account, also when it has no task, and it survives a restart. A room rotation keeps its remaining time and a state cycle its position. If the account is in no room and has no task, nothing happens and the command succeeds. While Discord's Gateway reconnects, the leave is queued and the command still gets `✅`: the tasks are paused and the account leaves as soon as the connection is back.
+
+**`on`** returns the account to that room. If someone put it into another room since `off`, it stays there. A room rotation moves it to its next room at once and starts a fresh interval. `on` gets `❌` when there is nothing to turn on, when several room rotations or tasks in different servers make the destination unclear, or when Discord does not confirm the room. The tasks then stay paused, so `on` can be sent again.
+
+Neither command waits for a camera or stream that is still connecting. An action already sent to Discord may still finish.
+
+**`rot`** is written in the server that has the rooms. It needs at least two different voice rooms that the account may enter; IDs or room mentions are separated by spaces, commas, semicolons, or pipes. The account enters the first room, and `✅` confirms that. The voice states are Unmute, Mute, Camera, and Stream in random order, each once before any repeats; the first one is applied in the background. A new `rot` replaces the older tasks of this account, while other accounts in shared tasks stay enrolled. A task started from the page replaces only the account's task of the same kind.
 
 ### Temporary room override (`time`)
 
-أرسل `time 10m <room-id>` من حساب Discord معرف في `DISCORD_COMMAND_OWNERS` لتثبيت كل الحسابات المتصلة التي تستطيع دخول الروم في ذلك الروم/الستيج للمدة المحددة. بخلاف `on/off/rot`، أمر `time` للمالك فقط؛ إذا كانت قائمة المالكين فارغة أو لم يكن مرسل الأمر مدرجًا فيها، يُرفض الأمر دون تغيير حالة الحسابات. يقبل الأمر مدة بالثواني أو الدقائق أو الساعات (`time 30s`, `time 10m`, `time 2h`) حتى 24 ساعة؛ يجب أن يكون الروم متاحًا لكل الحسابات المتصلة في السيرفر نفسه. يوقف الأمر تدويرات الروم ودورات الحالة ذات الصلة مؤقتًا مع حفظ مؤقتاتها، ثم يعيد التدويرات التي كانت نشطة تلقائيًا عند انتهاء الوقت. الحسابات التي كانت متوقفة قبل الأمر تبقى متوقفة. استخدم `time off` لإلغاء المؤقت فورًا واستعادة الأتمتة المحفوظة. لا يمكن تشغيل مؤقت ثانٍ أثناء وجود مؤقت فعّال؛ الأوامر المتزامنة تُسلسل ويُرفض التكرار بعد بدء المؤقت، كما تُمنع عمليات النقل والمهام المتعارضة للحسابات المقيدة. حالة المؤقت محفوظة ضمن `automation-tasks.json` لتستكمل بعد إعادة تشغيل الخادم. إذا اكتشف التطبيق نقلًا أو فصلًا يدويًا، يحاول قراءة سجل التدقيق: عند ثبوت تنفيذ طرف آخر النقل، يحاول إعادة الحساب إلى الروم مع محاولات محدودة؛ أما إذا ثبت أن صاحب الحساب هو من نقله، أو تعذر تحديد الفاعل، فينهي مؤقت `time` ويستعيد المهام. يتطلب تمييز النقل الخارجي صلاحية `View Audit Log` في السيرفر؛ وسجل `MEMBER_DISCONNECT` لا يحدد الحساب المستهدف، لذلك يظل تمييز الفصل الخارجي أفضل جهد فقط. لا يستطيع التطبيق إعادة الحساب إلى سيرفر طُرد منه أو إلى روم لا يملك صلاحية دخوله.
+أرسل `time 10m <room-id>` من حساب معرّفه في `DISCORD_COMMAND_OWNERS` لجمع الحسابات المتصلة في روم أو Stage واحد. تُكتب المدة بالثواني أو الدقائق أو الساعات (`30s` و`10m` و`2h`) حتى 24 ساعة، ويُكتب الأمر داخل السيرفر الذي فيه الروم. الحساب غير المتصل أو الذي لا يستطيع دخول الروم يُستثنى ولا يمنع البقية، وتظهر `⚠️` على الرسالة، والاسم والسبب في قسم **Commands**. يُرفض الأمر إذا لم يستطع أي حساب الدخول، أو كان الروم لا يتسع للجميع، أو كان مؤقت آخر يعمل.
 
-## تخصص اختيار الحسابات والسيرفر والرومات
+أثناء المؤقت تتوقف كل مهام هذه الحسابات، حتى مهامها في سيرفرات أخرى، لأن الحساب لا يكون إلا في روم واحد. ولا يمكن نقلها أو ربط حسابات جديدة، ويظهر تنبيه بالوقت المتبقي في كل أقسام الواجهة. عند انتهاء المدة أو بأمر `time off` يعود كل حساب إلى الروم الذي كان فيه، ويخرج من لم يكن في روم، وتكمل المهام التي كانت تعمل. ما كان متوقفًا قبل الأمر يبقى متوقفًا. حالة المؤقت محفوظة ضمن `automation-tasks.json` فيكمل بعد إعادة تشغيل الخادم.
 
-يبدأ الاستخدام من قسم الاتصال. يمكنك إضافة حساب واحد بإدخال اسم اختياري والتوكن، أو إضافة مجموعة حسابات في مربع الاستيراد الجماعي؛ استخدم الصيغة `name | token`، أو ضع توكنًا واحدًا في كل سطر. بعد الاتصال، تظهر الحسابات في دليل البروفايلات مع الأفاتار والنيك نيم والـ ID والحالة.
+إذا نُقل حساب أو فُصل أثناء المؤقت، يقرأ التطبيق سجل التدقيق: إن ثبت أن شخصًا آخر نقله، يعيده إلى الروم بمحاولات محدودة؛ وإن نقله صاحب الحساب أو تعذر تحديد الفاعل، ينتهي المؤقت وتعود المهام. يحتاج ذلك صلاحية `View Audit Log` في السيرفر، وسجل الفصل (`MEMBER_DISCONNECT`) لا يحدد الحساب المستهدف، لذلك لا يمكن الجزم فيه. لا يستطيع التطبيق إعادة الحساب إلى سيرفر طُرد منه أو إلى روم لا يملك صلاحية دخوله.
 
-في العملية الجماعية المتخصصة يبدأ التدفق بالسيرفر، ثم الروم، ثم الحسابات. قائمة السيرفرات تجمع السيرفرات التي يراها أي حساب متصل، وليست مبنية على حساب واحد فقط. بعد اختيار السيرفر والروم، يستعلم التطبيق عن كل حساب متصل ويعرضه كبطاقة **متاح** أو **مستبعد**. الحساب المستبعد يبقى ظاهرًا مع سبب واضح مثل عدم العضوية في السيرفر، عدم وجود الروم لديه، عدم امتلاك صلاحية الدخول، أو امتلاء الروم. الحسابات المتاحة فقط يمكن تحديدها للتنفيذ.
+## طريقة الاستخدام
 
-كل بطاقة حساب تعرض الأفاتار والنيك نيم والـ ID، وإذا كان داخل فويس تعرض الروم الحالي وحالته الفردية: صوت مفتوح أو مكتوم، معزول، فيديو، أو مشاركة شاشة. زر **دخول الحسابات المحددة إلى الروم** ينفذ العملية دفعة واحدة ويرجع نتيجة منفصلة لكل حساب مع ملخص النجاح والفشل. أما التنقل الدوري فيملك قائمة رومات مستقلة؛ تحدد منها رومتين أو أكثر، ويستخدم التنقل هذه الرومات فقط، مع خيار العشوائية أو التسلسل.
+1. **Accounts**: اربط حسابًا واحدًا بالتوكن، أو عدة حسابات دفعة واحدة: كل حساب في سطر، بصيغة `name | token` أو التوكن وحده. السطر الذي يفشل يبقى في المربع ويظهر سببه. إذا رفض Discord توكن حساب محفوظ، الصق توكنه الجديد هنا ويكمل باسمه ورومه ومهامه؛ أما بعد انقطاع Discord أو الشبكة فيعود الحساب تلقائيًا. من القسم نفسه تُدخل الحسابات إلى سيرفر برابط دعوة (التفاصيل في الأسفل)، أو تفحص عضويتها فيه.
+2. **Voice**: حدد الحسابات، ثم السيرفر والروم، ثم اضغط **دخول الروم**. تجمع القائمة سيرفرات كل الحسابات المتصلة، ويظهر عند السيرفر والروم كم حسابًا من المحدد يصل إليه، ومن داخله الآن، وهل هو ممتلئ. أزرار `Unmute` و`Mute` و`Deafen` و`Video` و`Stream` تضع الحالة المختارة على الحسابات المحددة الموجودة داخل روم، ولا تعكسها. تظهر نتيجة كل حساب وحده مع سبب الفشل.
+3. **Automation**: اختر نوع المهمة (تنقّل بين الرومات أو تبديل الحالات)، ثم السيرفر والحسابات، ثم رومين أو حالتين على الأقل، ثم الفاصل. الحساب الذي لا يستطيع المشاركة يبقى ظاهرًا مع السبب. لا تستخدم المهمة أي روم خارج ما حددته، ويمكن أن يكون الترتيب عشوائيًا. من المهام العاملة تفتح التفاصيل أو تضيف حسابات أو توقف المهمة. إذا نقلت حسابًا أو غيّرت حالته بيدك أثناء المهمة، يبقى تغييرك حتى خطوتها القادمة.
+4. **Profile**: حدد الحسابات ثم اعرض تاقات السيرفرات المتاحة لها واضغط التاق لوضعه. يُعرض ما إذا كان التاق متاحًا لكل المحدد أو لبعضه، ولا يُحسب ناجحًا إلا إذا ظهر على الحساب في Discord. ومن القسم نفسه ترفع صور الأفتار والبنر وتضبط تبديلها تلقائيًا. البنر يحتاج Nitro كاملًا.
+5. **Playing**: اختر السيرفر والروم الكتابي والأزرار بالترتيب، وعبارة تُرسل بعد كل زر إن أردت، ثم الحسابات. يُفحص الروم بالفاصل الذي تحدده، ويُضغط الزر فور ظهوره. يمكن حفظ الإعداد بدون تشغيل، وتعديله، ونسخه إلى حسابات أخرى.
+6. **Commands**: يشرح الأوامر التي تُكتب في Discord، ويعرض آخرها مع نتيجة كل أمر وسبب فشله أو الحسابات التي لم يشملها.
+7. **Activity** يحفظ آخر 500 عملية في هذا المتصفح فقط، و**Resources** يعرض استهلاك الخادم.
 
-للمهام الدورية، انتقل إلى قسم **المهام الدورية**. في الخطوة الأولى اختر السيرفر، وفي الثانية اختر الروم المرجعي الذي تريد تنفيذ الدخول الجماعي إليه. بعد ذلك تظهر كل الحسابات المتصلة كبطاقات، مع تفعيل الحسابات القابلة للدخول وتعطيل الحسابات المستبعدة وذكر السبب. اختر الحسابات المتاحة واضغط **دخول الحسابات المحددة إلى الروم** للحصول على تقرير نجاح وفشل مستقل. وللتنقل الدوري، حدد رومتين أو أكثر من قسم رومات التنقل؛ لن تستخدم المهمة أي روم خارج هذه القائمة. فعّل التنقل العشوائي لتغيير ترتيب الرومات في كل دورة، أو اتركه مغلقًا للتنقل بالتسلسل. عند الضغط على بدء التنقل، ينقل النظام الحسابات الناجحة إلى أول روم محدد ثم يبدأ التنقل بينها حسب الفترة.
+### دخول الحسابات إلى سيرفر
 
-لتدوير الحالة الصوتية، استخدم نفس اختيار الحسابات والسيرفر، ثم اختر حالتين أو أكثر من قائمة الحالات، مثل كتم ثم صوت مفتوح أو فيديو ثم صوت مفتوح، وحدد الفترة بالدقائق. هذه المهمة تطبق أعلام الحالة على الجلسات الصوتية للحسابات المستهدفة، ويمكن إيقاف أي مهمة من قائمة المهام النشطة.
+ضع رابط الدعوة، وحدد الحسابات، واضغط **دخول السيرفر**. تدخل الحسابات واحدًا بعد الآخر، ويكمل الخادم ولو أغلقت الصفحة، ويوقف زر **إيقاف** الحسابات التي لم يأتِ دورها. تظهر لكل حساب خطواته، وسبب الرفض إن رُفض.
+
+- **القوانين والأسئلة:** يوافق الحساب على قوانين السيرفر، ويختار أول خيار في كل سؤال إلزامي، ويظهر في النتائج ما اختاره. السؤال الذي يحتاج كتابة تجيبه بنفسك في تطبيق Discord. وإذا أردت أن تفعل ذلك كله بنفسك، ألغِ خيار **اقبل القوانين وأجب أسئلة السيرفر**.
+- **سيرفر توافق إدارته على كل عضو:** يُرسل طلب الانضمام، وتتحدث الحالة تلقائيًا بعد الموافقة، ثم يوضع التاق إن اخترته.
+- **طلب تحقق (CAPTCHA) أو رفض بسبب نشاط غير معتاد:** أدخل الحساب بنفسك من تطبيق Discord. يلاحظ الخادم أنه صار عضوًا ويكمل الخطوات الباقية. وإذا رُفضت ثلاثة حسابات متتالية بهذا السبب، لا تُجرَّب بقية الحسابات.
 
 ## Camera and screen-share behavior
 
-The camera preview is a generated blank canvas; it does not access the device camera or request camera permission. The backend still attempts to apply Discord's camera voice state. The screen-share preview uses its own local capture flow.
+`Video` and `Stream` send a short generated H.264 test picture made with `ffmpeg-static`. The app never uses the camera or the screen of your device.
 
-Camera and Go Live prefer the existing authenticated VoiceManager connection, restoring the older October media flow and avoiding a second voice handshake while that connection is active. The isolated `Streamer` remains only as a fallback when the primary transport is unavailable. Railway's Railpack deployment includes `libzstd1` for the WebRTC native addon, and a missing addon is detected before a long dedicated handshake. The media source is a short synthetic H.264 stream produced with `ffmpeg-static`. This is an experimental, unofficial client path and may fail when Discord changes Go Live/WebRTC or DAVE/E2EE requirements. Failures are logged in `data/media-events.log`.
+Both use the streaming library `@dank074/discord-video-stream`, because it supports DAVE and the login library does not. The account leaves the room for a moment and enters it again when a stream starts, since Discord sends the connection details only on entry. Only one media connection exists per account, and starts are queued. Railway's Railpack deployment includes `libzstd1` for the WebRTC native addon, and a missing addon is detected before a long handshake. This is an experimental, unofficial client path and may fail when Discord changes its media requirements. Failures are logged in `data/media-events.log`.
 
 ## Project layout
 
 | Path | Responsibility |
 | --- | --- |
-| `server.js` | Standalone Express API, account connections, voice state, session persistence, rotations, and state cycles |
-| `public/index.html` | Single-purpose dashboard structure |
-| `public/styles.css` | Visual system, responsive layout, animation, and themes |
-| `public/app.js` | UI state, API calls, media capture lifecycle, and notifications |
-| `test/voice-core.test.js` | Gateway payload and failure-path tests |
+| `server.js` | Express API, account connections, voice state, media, tasks, tags, Playing, and storage |
+| `public/index.html` | Structure of the page and its icons |
+| `public/styles.css` | Colors, components, both themes, and the phone layout |
+| `public/app.js` | Start, navigation, login, theme, and language |
+| `public/js/` | Shared state and API calls (`core.js`), live events (`live.js`), texts (`messages.js`, `i18n.js`), lists, pickers, and windows |
+| `public/js/sections/` | One file per section of the page |
+| `test/` | Voice core, whole workflows on a simulated Discord, and the page |
+| `scripts/` | Syntax check and load test |
 
 ## Security note
 
@@ -87,14 +124,13 @@ Automating Discord user accounts can violate Discord's Terms of Service and may 
 
 ## Simple interface
 
-The interface is intentionally organized into six English product sections: `Dashboard`, `Accounts`, `Voice`, `Automation`, `Media`, and `Activity`. Only one section is shown at a time, so connection forms, voice controls, automation settings, media preview, and logs do not compete for attention on the same screen. The breadcrumb updates with the active section.
+The interface has nine sections with English names and a short hint in the chosen language: `Dashboard`, `Accounts`, `Profile`, `Voice`, `Automation`, `Playing`, `Commands`, `Activity`, and `Resources`. Only one section is shown at a time. The address keeps the section (`#voice`), so reloading the page and the browser's back button work.
 
-All write operations use one consistent processing dialog. It shows the operation name, a loading state while the request is running, the selected account avatar and nickname when available, and an individual `Success` or failure message after completion. The dialog remains available until the user closes it, while background refreshes stay silent so they do not interrupt the workflow.
-
+Actions on accounts use one result window. It shows the name of the action, its progress, and for every account that it is done or why it failed. Background refreshes stay silent and do not interrupt the workflow. Deleting, stopping a task and stopping everything ask first. A sign at the top shows whether the page is connected to the server.
 
 ## Clear status controls and large account lists
 
-Technical voice states use consistent English labels throughout the interface: `Mute`, `Unmute`, `Deafen`, `Video`, and `Stream`. The Automation state selector is a large visual panel rather than a compact multi-select, with a separate card for each state and a short explanation. The Accounts and live profile lists use bounded scrolling so a large number of connected accounts remains usable without stretching the page indefinitely.
+Technical voice states use the same English names everywhere: `Mute`, `Unmute`, `Deafen`, `Video`, and `Stream`, each with its own icon and a short explanation. Lists to choose from can be searched and scroll inside their own frame, so a large number of accounts remains usable without stretching the page.
 
 
 ## Railway security requirements

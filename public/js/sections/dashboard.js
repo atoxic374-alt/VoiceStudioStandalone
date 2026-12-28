@@ -1,0 +1,126 @@
+// Overview: every account, where it is, and what needs attention.
+import { accountStatus, accountTitle, isOnline, modeOf, onlineClients, post, store } from '../core.js';
+import { count, ltr, serverText, t } from '../i18n.js';
+import { runOperation } from '../operations.js';
+import { allTasks, tasksOf } from '../tasks.js';
+import { avatar, button, byId, chip, countdown, empty, errorText, fillSelect, h, icon, nameLine, renderList, setText, toast, withBusy } from '../ui.js';
+
+const PAGE = 20;
+const STATUS_TONES = { room: 'success', ready: '', reconnecting: 'warn', offline: 'error', credential: 'error' };
+let filter = 'all';
+let shown = PAGE;
+
+export const leaveRoom = (accounts) => runOperation({
+  title: t('voice.leaving'), accounts, run: () => post('/api/voice/leave', { accounts }),
+});
+
+function needsAttention(client) {
+  return ['offline', 'credential', 'reconnecting'].includes(accountStatus(client)) || tasksOf(client.name).some((task) => task.error);
+}
+const filters = {
+  all: () => true,
+  room: (client) => isOnline(client) && !!client.voice,
+  ready: (client) => isOnline(client) && !client.voice,
+  attention: needsAttention,
+};
+
+function rowData(client) {
+  const session = store.sessions.find((item) => item.name === client.name && item.guildId === client.voice?.guildId);
+  return { client, title: accountTitle(client), status: accountStatus(client), members: session?.memberCount || 0, tasks: tasksOf(client.name) };
+}
+
+function taskChip(task) {
+  const label = t(task.type === 'rotation' ? 'task.rotation' : 'task.cycle');
+  return h('a', { class: `chip task-chip ${task.error ? 'error' : ''}`, href: '#automation', title: task.error ? `${label}: ${serverText(task.error)}` : label },
+    icon(task.type === 'rotation' ? 'rotate' : 'cycle'),
+    h('span', { class: 'sr-only' }, label),
+    task.paused ? t('task.paused') : countdown(task.nextAt));
+}
+
+function accountRow({ client, title, status, members, tasks }) {
+  const { voice } = client;
+  const mode = modeOf(voice);
+  const problem = status === 'ready' || status === 'room' ? tasks.find((task) => task.error)?.error : client.health?.lastError;
+  return h('div', { class: 'row account-row' },
+    h('div', { class: 'row-who' }, avatar(client),
+      h('span', { class: 'row-text' }, h('strong', {}, nameLine(title)), title !== client.name && h('small', {}, nameLine(client.name)))),
+    h('div', { class: 'row-where' },
+      voice
+        ? [h('strong', {}, icon('volume'), nameLine(voice.channelName)), h('small', {}, h('bdi', {}, voice.guildName), members > 0 && ` · ${count(members, 'member')}`)]
+        : chip(t(`status.${status}`), STATUS_TONES[status])),
+    h('div', { class: 'row-tags' },
+      voice && status !== 'room' && chip(t(`status.${status}`), STATUS_TONES[status]),
+      mode && chip(t(`mode.${mode}`), `mode-${mode}`),
+      tasks.map(taskChip)),
+    voice && button(t('voice.leave'), { icon: 'leave', tone: 'danger small', dataset: { act: 'leave' }, onclick: () => leaveRoom([client.name]) }),
+    status === 'credential' && h('a', { class: 'button small', href: '#accounts' }, icon('link'), h('span', {}, t('accounts.relinkAction'))),
+    problem && h('p', { class: 'row-problem' }, serverText(problem)));
+}
+
+const sorters = {
+  account: (a, b) => a.title.localeCompare(b.title),
+  server: (a, b) => (a.client.voice?.guildName || '\uffff').localeCompare(b.client.voice?.guildName || '\uffff') || a.title.localeCompare(b.title),
+  members: (a, b) => b.members - a.members || a.title.localeCompare(b.title),
+};
+
+function matches(client, query) {
+  if (!query) return true;
+  return [accountTitle(client), client.name, client.username, client.voice?.guildName, client.voice?.channelName]
+    .some((value) => String(value || '').toLocaleLowerCase().includes(query));
+}
+
+async function downloadBackup() {
+  try {
+    const response = await fetch('/api/storage/portable-backup', { credentials: 'same-origin' });
+    if (!response.ok) throw new Error((await response.json().catch(() => null))?.error || t('error.http', { status: response.status }));
+    const name = /filename="([^"]+)"/.exec(response.headers.get('content-disposition') || '')?.[1] || 'voice-studio-backup.json';
+    const url = URL.createObjectURL(await response.blob());
+    h('a', { href: url, download: name }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    toast(t('backup.done'), 'success');
+  } catch (error) { toast(errorText(error), 'error'); }
+}
+
+function renderStats() {
+  const online = onlineClients();
+  const tasks = allTasks();
+  const failing = tasks.reduce((sum, task) => sum + (task.accounts || []).filter((name) => tasksOf(name).some((item) => item.id === task.id && item.error)).length, 0);
+  const playing = store.playing.filter((session) => session.active).length;
+  setText(byId('statAccounts'), store.loaded ? ltr(`${online.length} / ${store.clients.length}`) : '—');
+  setText(byId('statRooms'), store.loaded ? ltr(online.filter((client) => client.voice).length) : '—');
+  setText(byId('statTasks'), ltr(tasks.length));
+  setText(byId('statPlaying'), ltr(playing));
+  setText(byId('statAccountsNote'), store.clients.length > online.length ? t('dashboard.notConnected', { count: count(store.clients.length - online.length, 'account') }) : '');
+  setText(byId('statTasksNote'), failing ? t('dashboard.taskErrors', { count: count(failing, 'account') }) : '');
+}
+
+export const dashboard = {
+  init() {
+    byId('dashboardSearch').addEventListener('input', () => { shown = PAGE; this.render(); });
+    byId('dashboardSort').addEventListener('input', () => this.render());
+    byId('dashboardMore').addEventListener('click', () => { shown += PAGE; this.render(); });
+    for (const tab of document.querySelectorAll('[data-filter]')) {
+      tab.addEventListener('click', () => { filter = tab.dataset.filter; shown = PAGE; this.render(); });
+    }
+    byId('backupButton').addEventListener('click', (event) => withBusy(event.currentTarget, downloadBackup));
+  },
+  render() {
+    renderStats();
+    const sort = byId('dashboardSort');
+    fillSelect(sort, ['account', 'server', 'members'].map((value) => ({ value, label: t(`dashboard.sort.${value}`) })), sort.value || 'account');
+    for (const tab of document.querySelectorAll('[data-filter]')) {
+      tab.setAttribute('aria-pressed', String(tab.dataset.filter === filter));
+      setText(tab.querySelector('.tab-count'), ltr(store.clients.filter(filters[tab.dataset.filter]).length));
+    }
+    const query = byId('dashboardSearch').value.trim().toLocaleLowerCase();
+    const rows = store.clients.filter((client) => filters[filter](client) && matches(client, query)).map(rowData).sort(sorters[sort.value]);
+    renderList(byId('dashboardList'), rows.slice(0, shown), {
+      key: (row) => row.client.name,
+      render: accountRow,
+      emptyNode: !store.loaded ? empty(t('common.loading'))
+        : store.clients.length ? empty(t('common.noMatch'), 'search')
+          : h('div', { class: 'empty' }, icon('users'), h('p', {}, t('dashboard.noAccounts')), h('a', { class: 'button primary', href: '#accounts' }, t('dashboard.connectFirst'))),
+    });
+    byId('dashboardMore').hidden = rows.length <= shown;
+  },
+};

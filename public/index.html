@@ -1,433 +1,502 @@
 <!doctype html>
 <html lang="ar" dir="rtl">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="theme-color" content="#0b0a09" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0a09">
   <title>Voice Studio — مساحة التحكم الصوتي</title>
-  <link rel="stylesheet" href="/styles.css" />
-  <link rel="stylesheet" href="/playing.css" />
-  <style>
-    /* Profile Section */
-    .profile-card { display: flex; flex-direction: column; gap: 16px; }
-    .profile-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
-    .profile-toolbar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-    .profile-account-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 8px; max-height: 240px; overflow-y: auto; padding: 2px; }
-    .profile-account-item { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.09); background: rgba(255,255,255,0.03); cursor: pointer; transition: border-color .15s, background .15s; }
-    .profile-account-item:hover { border-color: rgba(255,255,255,0.2); background: rgba(255,255,255,0.05); }
-    .profile-account-item input[type="checkbox"] { accent-color: #d9a05b; width: 15px; height: 15px; flex: 0 0 auto; }
-    .profile-account-avatar { width: 30px; height: 30px; border-radius: 50%; overflow: hidden; display: inline-flex; align-items: center; justify-content: center; background: rgba(255,255,255,0.08); font-size: 12px; font-weight: 700; flex: 0 0 auto; }
-    .profile-account-avatar img { width: 100%; height: 100%; object-fit: cover; }
-    .profile-account-meta { display: flex; flex-direction: column; min-width: 0; gap: 2px; flex: 1; }
-    .profile-account-meta strong { font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .profile-account-badges { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
-    .profile-mini-badge { font-size: 10px; padding: 1px 6px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.12); background: rgba(255,255,255,0.05); opacity: .9; }
-    .profile-mini-badge.is-nitro { color: #f47fff; border-color: rgba(244,127,255,0.45); background: rgba(244,127,255,0.12); }
-    .profile-mini-badge.is-no-nitro { color: #9ea3ae; border-color: rgba(158,163,174,0.25); }
-    .profile-mini-badge.is-tag { color: #f3c677; border-color: rgba(243,198,119,0.4); background: rgba(243,198,119,0.1); }
-    .profile-shared-tags { display: flex; flex-wrap: wrap; gap: 8px; }
-    .profile-tag-btn { display: inline-flex; align-items: center; gap: 8px; padding: 8px 14px; border-radius: 10px; border: 1px solid rgba(243,198,119,0.35); background: rgba(243,198,119,0.08); color: inherit; cursor: pointer; font-size: 13px; font-weight: 600; transition: transform .12s, background .15s, border-color .15s; }
-    .profile-tag-btn:hover:not(:disabled) { background: rgba(243,198,119,0.18); border-color: rgba(243,198,119,0.7); transform: translateY(-1px); }
-    .profile-tag-btn:disabled { opacity: .5; cursor: not-allowed; }
-    .profile-tag-btn img { width: 18px; height: 18px; border-radius: 4px; object-fit: cover; }
-    .profile-tag-btn small { font-size: 11px; font-weight: 400; opacity: .75; }
-    .profile-tag-process { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
-    .profile-process-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 11px; border-radius: 9px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.025); font-size: 12px; }
-    .profile-process-row.is-done { border-color: rgba(74,222,128,0.35); background: rgba(74,222,128,0.07); }
-    .profile-process-row.is-failed { border-color: rgba(248,113,113,0.4); background: rgba(248,113,113,0.07); }
-    .profile-process-row.is-running { border-color: rgba(243,198,119,0.4); background: rgba(243,198,119,0.07); }
-    .profile-divider { border: 0; height: 1px; background: linear-gradient(90deg, transparent, rgba(255,255,255,0.16), transparent); margin: 6px 0; }
-    .profile-media-buttons { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-    @media (max-width: 600px) { .profile-media-buttons { grid-template-columns: 1fr; } }
-    .profile-upload-btn { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 14px 16px; border-radius: 12px; border: 1px dashed rgba(255,255,255,0.22); background: rgba(255,255,255,0.03); color: inherit; cursor: pointer; text-align: start; transition: border-color .15s, background .15s; }
-    .profile-upload-btn:hover { border-color: rgba(243,198,119,0.65); background: rgba(243,198,119,0.08); }
-    .profile-upload-btn strong { display: block; font-size: 14px; }
-    .profile-upload-btn small { display: block; font-size: 11.5px; opacity: .7; margin-top: 2px; }
-    .profile-upload-count { font-size: 12px; font-weight: 700; padding: 4px 10px; border-radius: 999px; background: rgba(255,255,255,0.08); white-space: nowrap; }
-    .profile-upload-progress { font-size: 12px; padding: 8px 12px; border-radius: 8px; background: rgba(243,198,119,0.1); border: 1px solid rgba(243,198,119,0.3); }
-    .profile-rotation-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; align-items: end; }
-    .profile-preset-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-    .profile-preset-btn { padding: 4px 10px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.14); background: rgba(255,255,255,0.04); color: inherit; font-size: 11.5px; cursor: pointer; }
-    .profile-preset-btn.is-active, .profile-preset-btn:hover { border-color: rgba(243,198,119,0.6); background: rgba(243,198,119,0.14); }
-    .profile-media-previews { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-    @media (max-width: 720px) { .profile-media-previews { grid-template-columns: 1fr; } }
-    .profile-preview-box { border: 1px solid rgba(255,255,255,0.08); border-radius: 11px; padding: 10px; background: rgba(255,255,255,0.02); }
-    .profile-preview-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; font-size: 12px; }
-    .profile-thumb-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(54px, 1fr)); gap: 6px; max-height: 180px; overflow-y: auto; }
-    .profile-thumb { position: relative; aspect-ratio: 1; border-radius: 7px; overflow: hidden; border: 1px solid rgba(255,255,255,0.1); background: rgba(0,0,0,0.25); }
-    .profile-thumb.is-banner { aspect-ratio: 16 / 7; }
-    .profile-thumb-grid.is-banner-grid { grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); }
-    .profile-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
-    .profile-thumb-del { position: absolute; top: 2px; inset-inline-end: 2px; width: 18px; height: 18px; border-radius: 50%; border: 0; background: rgba(0,0,0,0.72); color: #fff; font-size: 11px; line-height: 1; cursor: pointer; opacity: 0; transition: opacity .12s; }
-    .profile-thumb:hover .profile-thumb-del { opacity: 1; }
-    .profile-status-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.025); font-size: 12px; }
-    /* Join Process List */
-    .join-process-list { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
-    .join-process-item { border: 1px solid rgba(255,255,255,0.1); background: rgba(255,255,255,0.03); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 7px; font-size: 12px; }
-    .join-process-item.is-done { border-color: rgba(74,222,128,0.4); background: rgba(74,222,128,0.06); }
-    .join-process-item.is-failed { border-color: rgba(248,113,113,0.45); background: rgba(248,113,113,0.06); }
-    .join-process-item.is-running { border-color: rgba(243,198,119,0.45); background: rgba(243,198,119,0.06); }
-    .join-process-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-    .join-process-steps { display: flex; flex-wrap: wrap; gap: 6px; }
-    .join-step-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; font-size: 11px; border: 1px solid rgba(255,255,255,0.12); background: rgba(255,255,255,0.04); opacity: .75; }
-    .join-step-chip.is-done { opacity: 1; color: #4ade80; border-color: rgba(74,222,128,0.45); background: rgba(74,222,128,0.1); }
-    .join-step-chip.is-active { opacity: 1; color: #f3c677; border-color: rgba(243,198,119,0.5); background: rgba(243,198,119,0.12); }
-    .join-step-chip.is-failed { opacity: 1; color: #f87171; border-color: rgba(248,113,113,0.5); background: rgba(248,113,113,0.12); }
-    .join-step-chip.is-skipped { opacity: .65; }
-    .join-process-msg { font-size: 11.5px; opacity: .82; }
-  </style>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23191613'/%3E%3Cg fill='%23e0c99f'%3E%3Crect x='8' y='12' width='4' height='8' rx='2'/%3E%3Crect x='14' y='7' width='4' height='18' rx='2'/%3E%3Crect x='20' y='11' width='4' height='10' rx='2'/%3E%3C/g%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/js/early.js"></script>
+  <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <div class="ambient ambient-one"></div>
-  <div class="ambient ambient-two"></div>
-  <div class="noise"></div>
+  <svg class="sprite" aria-hidden="true">
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.5-3.6 3-5.5 6.5-5.5s6 1.9 6.5 5.5"/><path d="M16 5a3.5 3.5 0 0 1 0 6.5M18 14.8c2 .7 3.2 2.5 3.5 5.2"/></symbol>
+    <symbol id="i-tag" viewBox="0 0 24 24"><path d="M3.5 11.5V5a1.5 1.5 0 0 1 1.5-1.5h6.5a2 2 0 0 1 1.4.6l7 7a2 2 0 0 1 0 2.8l-6 6a2 2 0 0 1-2.8 0l-7-7a2 2 0 0 1-.6-1.4Z"/><circle cx="8" cy="8" r="1.3"/></symbol>
+    <symbol id="i-volume" viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4Z"/><path d="M15.5 9a4.2 4.2 0 0 1 0 6M18.2 6.3a8 8 0 0 1 0 11.4"/></symbol>
+    <symbol id="i-rotate" viewBox="0 0 24 24"><path d="M4 9h13.5M14 5.5 17.5 9 14 12.5M20 15H6.5M10 11.5 6.5 15l3.5 3.5"/></symbol>
+    <symbol id="i-cycle" viewBox="0 0 24 24"><path d="M20 12a8 8 0 0 1-14.3 4.9M4 12a8 8 0 0 1 14.3-4.9"/><path d="M18.5 3v4.2h-4.2M5.5 21v-4.2h4.2"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M7.5 5v14l11-7Z"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path d="M8.5 6.5H20M8.5 12H20M8.5 17.5H20"/><path d="M4 6.5h.01M4 12h.01M4 17.5h.01"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="m7.5 9.5 3 2.5-3 2.5M12.5 15H17"/></symbol>
+    <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M4.5 17.5a8.5 8.5 0 1 1 15 0"/><path d="m12 14 3.5-4.5"/><circle cx="12" cy="14.5" r="1.2"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 5 5"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4 2.8 19.5h18.4Z"/><path d="M12 10v4.5M12 17h.01"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8h.01"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
+    <symbol id="i-leave" viewBox="0 0 24 24"><path d="M13.5 4H6a1.5 1.5 0 0 0-1.5 1.5v13A1.5 1.5 0 0 0 6 20h7.5"/><path d="M10 12h10M16.5 8.5 20 12l-3.5 3.5"/></symbol>
+    <symbol id="i-enter" viewBox="0 0 24 24"><path d="M10.5 4H18a1.5 1.5 0 0 1 1.5 1.5v13A1.5 1.5 0 0 1 18 20h-7.5"/><path d="M4 12h10M10.5 8.5 14 12l-3.5 3.5"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l.8 12.5h9.4L17.5 7M10 11v5M14 11v5"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4.5 19.5h4L19 9l-4-4L4.5 15.5ZM13 7l4 4"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5V6a1.5 1.5 0 0 0-1.5-1.5H6A1.5 1.5 0 0 0 4.5 6v8A1.5 1.5 0 0 0 6 15.5h2.5"/></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6"/></symbol>
+    <symbol id="i-hash" viewBox="0 0 24 24"><path d="M9.5 4 7.5 20M16.5 4l-2 16M4.5 9h16M3.5 15h16"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 15.5V4.5M7.5 9 12 4.5 16.5 9M4.5 15v3A1.5 1.5 0 0 0 6 19.5h12a1.5 1.5 0 0 0 1.5-1.5v-3"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4.5v11M7.5 11l4.5 4.5 4.5-4.5M4.5 15v3A1.5 1.5 0 0 0 6 19.5h12a1.5 1.5 0 0 0 1.5-1.5v-3"/></symbol>
+    <symbol id="i-gem" viewBox="0 0 24 24"><path d="M7 5h10l4 5-9 10L3 10Z"/><path d="M3 10h18M9.5 10 12 19.5 14.5 10 12 5Z"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3A4 4 0 0 0 13 5.3l-1.2 1.2"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3A4 4 0 0 0 11 18.7l1.2-1.2"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="9.5" rx="2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/></symbol>
+    <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v2.5"/></symbol>
+    <symbol id="i-mic-off" viewBox="0 0 24 24"><path d="M15 10.5v-4a3 3 0 0 0-5.7-1.3M9 9v2.5a3 3 0 0 0 4.5 2.6"/><path d="M5.5 11.5a6.5 6.5 0 0 0 10.3 5.3M18.5 11.5a6.5 6.5 0 0 1-.6 2.7M12 18v2.5M4 4l16 16"/></symbol>
+    <symbol id="i-deaf" viewBox="0 0 24 24"><path d="M4.5 15v-3a7.5 7.5 0 0 1 12.3-5.8M19.5 12v3"/><rect x="3.5" y="13.5" width="4" height="6.5" rx="1.5"/><path d="M16.5 16.5v2A1.5 1.5 0 0 0 18 20M4 4l16 16"/></symbol>
+    <symbol id="i-camera" viewBox="0 0 24 24"><rect x="3" y="6.5" width="12.5" height="11" rx="2"/><path d="m15.5 11 5.5-3v8l-5.5-3Z"/></symbol>
+    <symbol id="i-screen" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M8.5 20h7M12 16.5V20M12 13V8M9.5 10 12 7.5l2.5 2.5"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M18.7 5.3l-1.4 1.4M6.7 17.3l-1.4 1.4"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M19.5 14.5A8 8 0 0 1 9.5 4.5a8 8 0 1 0 10 10Z"/></symbol>
+  </svg>
 
-  <div class="app-shell">
-    <aside class="sidebar" aria-label="التنقل الرئيسي">
-      <div class="brand-lockup">
-        <div class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></div>
-        <div><strong>VOICE</strong><small>STUDIO</small></div>
-      </div>
-      <div class="side-status"><span class="status-dot"></span><span id="connectionLabel">جاهز للاتصال</span></div>
-      <nav class="side-nav" aria-label="Main navigation">
-        <button class="side-nav-item is-active" type="button" data-section="dashboard" aria-label="Dashboard" title="Dashboard"><span class="nav-glyph">⌂</span><span>Dashboard</span></button>
-        <button class="side-nav-item" type="button" data-section="accounts" aria-label="Accounts" title="Accounts"><span class="nav-glyph">◎</span><span>Accounts</span><span id="navAccountCount" class="nav-count">0</span></button>
-        <button class="side-nav-item" type="button" data-section="profile" aria-label="Profile" title="Profile"><span class="nav-glyph">✦</span><span>Profile</span></button>
-        <button class="side-nav-item" type="button" data-section="voice" aria-label="Voice" title="Voice"><span class="nav-glyph">♫</span><span>Voice</span></button>
-        <button class="side-nav-item" type="button" data-section="automation" aria-label="Automation" title="Automation"><span class="nav-glyph">↻</span><span>Automation</span></button>
-        <button class="side-nav-item" type="button" data-section="playing" aria-label="Playing" title="Playing"><span class="nav-glyph">▶</span><span>Playing</span><span id="navPlayingCount" class="nav-count">0</span></button>
-        <button class="side-nav-item" type="button" data-section="activity" aria-label="Activity" title="Activity"><span class="nav-glyph">≋</span><span>Activity</span><span id="navSessionCount" class="nav-count">0</span></button>
-        <button class="side-nav-item" type="button" data-section="resources" aria-label="Resources" title="Resources"><span class="nav-glyph">▤</span><span>Resources</span></button>
+  <a class="skip-link" href="#main" data-i18n="shell.skip"></a>
+  <noscript><p class="noscript">لوحة Voice Studio تحتاج JavaScript. فعّله في المتصفح ثم أعد تحميل الصفحة.</p></noscript>
+
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="#dashboard">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span class="brand-text"><strong>Voice Studio</strong><small data-i18n="shell.tagline"></small></span>
+      </a>
+      <nav class="nav" data-i18n-label="shell.sections">
+        <a href="#dashboard"><svg class="icon" aria-hidden="true"><use href="#i-grid"/></svg><span class="nav-text"><strong lang="en">Dashboard</strong><small data-i18n="nav.dashboard"></small></span></a>
+        <a href="#accounts"><svg class="icon" aria-hidden="true"><use href="#i-users"/></svg><span class="nav-text"><strong lang="en">Accounts</strong><small data-i18n="nav.accounts"></small></span><span class="nav-count" data-count="accounts"></span></a>
+        <a href="#profile"><svg class="icon" aria-hidden="true"><use href="#i-tag"/></svg><span class="nav-text"><strong lang="en">Profile</strong><small data-i18n="nav.profile"></small></span></a>
+        <a href="#voice"><svg class="icon" aria-hidden="true"><use href="#i-volume"/></svg><span class="nav-text"><strong lang="en">Voice</strong><small data-i18n="nav.voice"></small></span><span class="nav-count" data-count="rooms"></span></a>
+        <a href="#automation"><svg class="icon" aria-hidden="true"><use href="#i-cycle"/></svg><span class="nav-text"><strong lang="en">Automation</strong><small data-i18n="nav.automation"></small></span><span class="nav-count" data-count="tasks"></span></a>
+        <a href="#playing"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span class="nav-text"><strong lang="en">Playing</strong><small data-i18n="nav.playing"></small></span><span class="nav-count" data-count="playing"></span></a>
+        <a href="#commands"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg><span class="nav-text"><strong lang="en">Commands</strong><small data-i18n="nav.commands"></small></span></a>
+        <a href="#activity"><svg class="icon" aria-hidden="true"><use href="#i-list"/></svg><span class="nav-text"><strong lang="en">Activity</strong><small data-i18n="nav.activity"></small></span></a>
+        <a href="#resources"><svg class="icon" aria-hidden="true"><use href="#i-gauge"/></svg><span class="nav-text"><strong lang="en">Resources</strong><small data-i18n="nav.resources"></small></span></a>
       </nav>
-      <div class="sidebar-footer">
-        <div class="ens-mark" aria-label="Ens store">E</div>
-        <div><span>Ens store</span><small>Voice Operations</small></div>
-      </div>
+      <p class="owner"><span class="owner-mark" aria-hidden="true">E</span><span><strong>Ens store</strong><small>Voice Operations</small></span></p>
     </aside>
 
-    <main class="main-panel">
+    <div class="page">
       <header class="topbar">
-        <div class="breadcrumb"><span>VOICE STUDIO</span><i>/</i><strong>Dashboard</strong></div>
-        <div class="top-actions">
-          <button id="themeToggle" class="icon-button" type="button" title="تبديل المظهر" aria-label="تبديل المظهر">☼</button>
-          <button id="languageToggle" class="language-button" type="button">EN</button>
-          <div class="top-mic" title="Voice Studio" aria-label="Voice Studio microphone"><span class="top-mic-pulse"></span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Zm-7 9a7 7 0 0 0 14 0m-7 7v3m-4 0h8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+        <div class="topbar-text"><h1 id="sectionTitle" lang="en">Dashboard</h1><p id="sectionNote"></p></div>
+        <div class="topbar-tools">
+          <span class="live" id="liveState" role="status"><i aria-hidden="true"></i><span></span></span>
+          <button class="icon-button" type="button" id="languageButton"></button>
+          <button class="icon-button" type="button" id="themeButton"></button>
         </div>
       </header>
 
-      <div class="content-wrap">
-        <section class="hero-block">
-          <div>
-            <div class="eyebrow"><span class="eyebrow-line"></span> VOICE CONTROL CENTER</div>
-            <h1>Voice Control</h1>
-            <p>Manage connected accounts, voice rooms, and automation.</p>
+      <main id="main" tabindex="-1">
+        <div id="notices"></div>
+        <section id="dashboard" hidden>
+          <div class="stats">
+            <a class="stat" href="#accounts"><span data-i18n="dashboard.stat.accounts"></span><strong id="statAccounts">—</strong><small id="statAccountsNote"></small></a>
+            <a class="stat" href="#voice"><span data-i18n="dashboard.stat.rooms"></span><strong id="statRooms">—</strong></a>
+            <a class="stat" href="#automation"><span data-i18n="dashboard.stat.tasks"></span><strong id="statTasks">—</strong><small id="statTasksNote"></small></a>
+            <a class="stat" href="#playing"><span data-i18n="dashboard.stat.playing"></span><strong id="statPlaying">—</strong></a>
           </div>
-          <div class="hero-signal" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
-        </section>
-
-        <section class="dashboard-grid">
-          <div class="column-main">
-            <article class="card setup-card" data-panel="accounts">
-              <div class="card-heading">
-                <div><span class="card-kicker">ACCOUNTS / CONNECT</span><h2>Connect accounts</h2></div>
-                <span id="accountBadge" class="soft-badge">لا توجد حسابات</span>
+          <div class="card">
+            <div class="card-head">
+              <h2 data-i18n="dashboard.title"></h2>
+              <div class="tabs" role="group" data-i18n-label="dashboard.filter">
+                <button type="button" data-filter="all"><span data-i18n="dashboard.filter.all"></span><span class="tab-count"></span></button>
+                <button type="button" data-filter="room"><span data-i18n="dashboard.filter.room"></span><span class="tab-count"></span></button>
+                <button type="button" data-filter="ready"><span data-i18n="dashboard.filter.ready"></span><span class="tab-count"></span></button>
+                <button type="button" data-filter="attention"><span data-i18n="dashboard.filter.attention"></span><span class="tab-count"></span></button>
               </div>
-              <div class="form-grid">
-                <label class="field"><span>Discord Token</span><input id="tokenInput" type="password" placeholder="أدخل التوكن محليًا" autocomplete="off" /></label>
-              </div>
-              <div class="setup-actions"><button id="connectButton" class="primary-button" type="button"><span class="button-icon">↗</span><span>Connect</span></button></div>
-              <div id="connectFeedback" class="inline-feedback" role="status" aria-live="polite"></div>
-              <div class="bulk-import"><div class="bulk-copy"><span>Bulk import</span><small>توكن واحد في كل سطر، وسيظهر nickname تلقائيًا</small></div><textarea id="bulkTokensInput" rows="2" placeholder="token...&#10;token..."></textarea><button id="bulkConnectButton" class="ghost-button" type="button">Add accounts</button><div id="bulkFeedback" class="inline-feedback" role="status" aria-live="polite"></div></div>
-            </article>
-
-            <article class="card join-server-card" data-panel="accounts">
-              <div class="card-heading compact"><div><span class="card-kicker">ACCOUNTS / SERVER</span><h2>Join a Discord server</h2></div></div>
-              <form id="joinServerForm" class="join-server-form">
-                <label class="select-field"><span>Account</span><select id="joinServerAccount" class="site-select" required><option value="">Connect an account first</option></select></label>
-                <label class="field"><span>Invite link or code</span><input id="joinServerInvite" type="text" maxlength="2048" placeholder="https://discord.gg/..." autocomplete="off" required /></label>
-                <button id="joinServerButton" class="primary-button" type="submit" disabled>Join server</button>
-              </form>
-              <div class="join-post-options">
-                <label class="random-toggle"><input id="postJoinTag" type="checkbox" /><span>وضع تاق السيرفر بعد الدخول</span></label>
-                <label class="random-toggle"><input id="postJoinRotation" type="checkbox" /><span>إضافة الحساب لتدوير الصور (إذا كان يعمل)</span></label>
-              </div>
-              <p class="join-server-note">استخدم رابط الدعوة لإدخال الحساب المحدد أو الحسابات المختارة. يتم حل الكابتشا تلقائياً عند تفعيل مزود الخدمة (مثل 2Captcha)، ومتابعة حالة كل حساب بالخطوات في لوحة التتبع أدناه.</p>
-              <div id="joinServerFeedback" class="inline-feedback" role="status" aria-live="polite"></div>
-              <section class="membership-check-panel" aria-labelledby="membershipCheckTitle">
-                <div class="membership-check-head"><div><strong id="membershipCheckTitle">Server membership</strong><small>Check status or join selected accounts using the invite above</small></div><div class="membership-check-actions"><button id="selectAllMembershipAccounts" class="ghost-button" type="button" disabled>Select all</button><button id="clearMembershipAccounts" class="ghost-button" type="button" disabled>Clear</button></div></div>
-                <div id="membershipAccountList" class="account-targets membership-account-list"><div class="task-empty">Connect accounts to check membership</div></div>
-                <button id="checkMembershipButton" class="action-button action-secondary membership-check-button" type="button" disabled>Check selected accounts</button>
-                <button id="joinSelectedServerButton" class="action-button membership-check-button" type="button" disabled>Join selected accounts</button>
-                <div id="membershipCheckSummary" class="inline-feedback" role="status" aria-live="polite"></div>
-                <div id="membershipCheckResults" class="membership-check-results" aria-live="polite"></div>
-                            <section id="joinProcessPanel" class="membership-check-panel join-process-panel" aria-labelledby="joinProcessTitle">
-                <div class="membership-check-head">
-                  <div>
-                    <strong id="joinProcessTitle">عملية الدخول وحل الكابتشا (Process)</strong>
-                    <small>متابعة لحظية لحالة كل حساب أثناء محاولة الدخول وحل الكابتشا وتأكيد العضوية.</small>
-                  </div>
-                  <div class="membership-check-actions">
-                    <span id="joinProcessSummary" class="pill muted">جاهز</span>
-                    <button id="clearJoinProcessButton" class="ghost-button" type="button">مسح</button>
-                  </div>
-                </div>
-                <div id="joinProcessList" class="join-process-list">
-                  <div class="muted" style="font-size:12px;padding:8px 0;">لا توجد عمليات دخول جارية حالياً.</div>
-                </div>
-              </section>
-              <section id="sessionContextPanel" class="membership-check-panel session-context-panel" aria-labelledby="sessionContextTitle" hidden style="display:none !important;">
-                <div class="membership-check-head"><div><strong id="sessionContextTitle">Session &amp; proxy context</strong><small>Inspect or update per-account session ID, cookies, and context properties</small></div><button id="refreshSessionContextButton" class="ghost-button" type="button">Refresh context</button></div>
-                <div class="join-server-form">
-                  <label class="field"><span>Session ID</span><input id="sessionContextSessionId" type="text" placeholder="Auto-generated or custom session ID" autocomplete="off" /></label>
-                  <label class="field"><span>Cookies (raw or key=val; ...)</span><input id="sessionContextCookies" type="text" placeholder="__dcfduid=...; __sdcfduid=... or JSON" autocomplete="off" /></label>
-                  <label class="field"><span>Context properties (JSON)</span><input id="sessionContextProps" type="text" placeholder='{"location":"Join Guild","source":"invite"}' autocomplete="off" /></label>
-                  <label class="field"><span>Proxy label / endpoint</span><input id="sessionContextProxy" type="text" placeholder="e.g. residential-us-1 or host:port" autocomplete="off" /></label>
-                  <button id="saveSessionContextButton" class="ghost-button" type="button">Save context</button>
-                </div>
-                <div id="sessionContextSummary" class="inline-feedback" role="status" aria-live="polite"></div>
-              </section>
-              </section>
-            </article>
-
-            <article class="card profile-card" data-panel="profile" hidden>
-              <div class="card-heading compact">
-                <div>
-                  <span class="card-kicker">PROFILE / TAGS &amp; MEDIA</span>
-                  <h2>Profile</h2>
-                </div>
-                <span id="profileSelectionBadge" class="soft-badge">0 محدد</span>
-              </div>
-
-              <!-- 1. Select accounts & Shared Guild Tags -->
-              <div class="profile-toolbar">
-                <div>
-                  <strong style="font-size:13.5px;">الحسابات المحددة والتاقات المشتركة</strong>
-                  <small style="display:block;opacity:.7;font-size:11.5px;">حدد الحسابات لتظهر التاقات المشتركة بينها، واضغط على أي تاق ليتم وضعه تلقائياً لكل الحسابات المحددة.</small>
-                </div>
-                <div class="profile-toolbar-actions">
-                  <button id="profileSelectAllBtn" class="ghost-button" type="button">تحديد الكل</button>
-                  <button id="profileClearSelectionBtn" class="ghost-button" type="button">مسح التحديد</button>
-                  <button id="profileCheckNitroBtn" class="ghost-button" type="button">فحص النيترو</button>
-                </div>
-              </div>
-
-              <div id="profileAccountList" class="profile-account-grid">
-                <div class="task-empty">لا توجد حسابات متصلة</div>
-              </div>
-
-              <div class="profile-toolbar">
-                <button id="profileFetchTagsBtn" class="primary-button" type="button">عرض التاقات المشتركة</button>
-                <button id="profileRemoveTagBtn" class="ghost-button" type="button" disabled>إزالة التاق عن المحدد</button>
-              </div>
-
-              <div id="profileTagsFeedback" class="inline-feedback" role="status" aria-live="polite"></div>
-
-              <div>
-                <div style="font-size:12px;opacity:.75;margin-bottom:6px;">التاقات المشتركة بين الحسابات المحددة:</div>
-                <div id="profileSharedTagsList" class="profile-shared-tags">
-                  <div class="task-empty">حدد الحسابات واضغط "عرض التاقات المشتركة"</div>
-                </div>
-              </div>
-
-              <div id="profileTagProcessWrap" hidden>
-                <div style="display:flex;align-items:center;justify-content:space-between;font-size:12px;margin-bottom:4px;">
-                  <strong>حالة وضع التاق (Live Process)</strong>
-                  <button id="profileClearTagProcessBtn" class="ghost-button" type="button" style="padding:2px 8px;font-size:11px;">مسح</button>
-                </div>
-                <div id="profileTagProcessList" class="profile-tag-process"></div>
-              </div>
-
-              <!-- 2. Divider + Banners & Avatars Upload + Rotation -->
-              <hr class="profile-divider" />
-
-              <div class="profile-toolbar">
-                <div>
-                  <strong style="font-size:14px;">تدوير الافتارات والبنرات تلقائياً</strong>
-                  <small style="display:block;opacity:.7;font-size:11.5px;">ارفع مئات الصور المحلية. أول دفعة بدون تكرار بين الحسابات، وبعدها بالترتيب أو عشوائي بدون تكرار إلا بعد انتهاء القائمة. البنرات تتخطى تلقائياً الحسابات بدون نيترو.</small>
-                </div>
-                <span id="profileRotationBadge" class="soft-badge">متوقف</span>
-              </div>
-
-              <div class="profile-media-buttons">
-                <button id="profileUploadAvatarsBtn" class="profile-upload-btn" type="button">
-                  <div>
-                    <strong>افتارات (Avatars)</strong>
-                    <small>رفع صور محلية متعددة (PNG / JPG / GIF / WEBP)</small>
-                  </div>
-                  <span id="profileAvatarCountBadge" class="profile-upload-count">0 صورة</span>
-                </button>
-                <button id="profileUploadBannersBtn" class="profile-upload-btn" type="button">
-                  <div>
-                    <strong>بنرات (Banners)</strong>
-                    <small>رفع صور محلية متعددة — يتطلب نيترو للتطبيق</small>
-                  </div>
-                  <span id="profileBannerCountBadge" class="profile-upload-count">0 صورة</span>
-                </button>
-                <input id="profileAvatarsFileInput" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden />
-                <input id="profileBannersFileInput" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden />
-              </div>
-
-              <div id="profileUploadProgress" class="profile-upload-progress" hidden></div>
-
-              <div class="profile-rotation-grid">
-                <label class="field">
-                  <span>الفترة الزمنية</span>
-                  <input id="profileIntervalValue" type="number" min="1" max="720" value="24" />
-                </label>
-                <label class="select-field">
-                  <span>الوحدة</span>
-                  <select id="profileIntervalUnit" class="site-select">
-                    <option value="hours" selected>ساعة (h)</option>
-                    <option value="minutes">دقيقة (m)</option>
-                  </select>
-                </label>
-                <label class="select-field">
-                  <span>طريقة التبديل</span>
-                  <select id="profileOrderMode" class="site-select">
-                    <option value="sequential" selected>بالترتيب (بدون تكرار)</option>
-                    <option value="random">عشوائي (بدون تكرار حتى الانتهاء)</option>
-                  </select>
-                </label>
-              </div>
-
-              <div class="profile-preset-row">
-                <span style="font-size:11.5px;opacity:.7;">اختصار:</span>
-                <button type="button" class="profile-preset-btn" data-profile-preset="1h">1h</button>
-                <button type="button" class="profile-preset-btn" data-profile-preset="6h">6h</button>
-                <button type="button" class="profile-preset-btn" data-profile-preset="12h">12h</button>
-                <button type="button" class="profile-preset-btn is-active" data-profile-preset="24h">24h</button>
-                <button type="button" class="profile-preset-btn" data-profile-preset="48h">48h</button>
-                <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;margin-inline-start:auto;cursor:pointer;">
-                  <input id="profileApplyAvatarChk" type="checkbox" checked /> افتار
-                </label>
-                <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer;">
-                  <input id="profileApplyBannerChk" type="checkbox" checked /> بنر (للنيترو)
-                </label>
-              </div>
-
-              <div class="profile-toolbar-actions">
-                <button id="profileStartRotationBtn" class="action-button action-join" type="button">بدء التدوير التلقائي</button>
-                <button id="profileRunNowBtn" class="action-button action-secondary" type="button">تغيير الآن (دفعة واحدة)</button>
-                <button id="profileStopRotationBtn" class="action-button action-danger" type="button" disabled>إيقاف التدوير</button>
-              </div>
-
-              <div id="profileRotationStatusBar" class="profile-status-bar">
-                <span id="profileRotationSummary">جاهز — ارفع الصور وحدد الحسابات للبدء.</span>
-                <span id="profileRotationCountdown" style="opacity:.8;"></span>
-              </div>
-
-              <div id="profileRotationProcessList" class="profile-tag-process"></div>
-
-              <div class="profile-media-previews">
-                <div class="profile-preview-box">
-                  <div class="profile-preview-head">
-                    <strong>معاينة الافتارات (<span id="profileAvatarPreviewTotal">0</span>)</strong>
-                    <button id="profileClearAvatarsBtn" class="ghost-button" type="button" style="padding:2px 8px;font-size:11px;">مسح الكل</button>
-                  </div>
-                  <div id="profileAvatarThumbGrid" class="profile-thumb-grid">
-                    <div class="task-empty" style="grid-column:1/-1;font-size:11px;">لا توجد افتارات مرفوعة</div>
-                  </div>
-                </div>
-                <div class="profile-preview-box">
-                  <div class="profile-preview-head">
-                    <strong>معاينة البنرات (<span id="profileBannerPreviewTotal">0</span>)</strong>
-                    <button id="profileClearBannersBtn" class="ghost-button" type="button" style="padding:2px 8px;font-size:11px;">مسح الكل</button>
-                  </div>
-                  <div id="profileBannerThumbGrid" class="profile-thumb-grid is-banner-grid">
-                    <div class="task-empty" style="grid-column:1/-1;font-size:11px;">لا توجد بنرات مرفوعة</div>
-                  </div>
-                </div>
-              </div>
-            </article>
-
-            <article class="card channel-card" data-panel="voice">
-              <div class="card-heading compact"><div><span class="card-kicker">VOICE / DESTINATION</span><h2>Choose a voice room</h2></div><span id="channelStatus" class="live-label"><span></span> غير محدد</span></div>
-              <div class="selection-row">
-                <label class="select-field"><span>Account</span><select id="accountSelect" class="site-select account-select"><option value="">اتصل بحساب أولًا</option></select></label>
-                <label class="select-field"><span>Server</span><select id="serverSelect" class="site-select server-select"><option value="">اختر السيرفر</option></select></label>
-                <label class="select-field wide"><span>Room</span><select id="channelSelect" class="site-select voice-channel-select"><option value="">اختر القناة الصوتية</option></select><input id="roomSearch" class="room-search-input" type="search" placeholder="Search rooms" autocomplete="off" /></label>
-              </div>
-              <div id="channelSummary" class="channel-summary empty"><span class="summary-icon">⌁</span><div><strong>لم يتم اختيار وجهة بعد</strong><small>بعد الاتصال، ستظهر الخوادم والقنوات المتاحة هنا.</small></div></div>
-              <div class="voice-actions">
-                <button id="joinButton" class="action-button action-join" type="button"><span>＋</span> Join room</button>
-                <button id="joinAllButton" class="action-button action-secondary" type="button">Join all</button>
-                <button id="leaveButton" class="action-button action-danger" type="button">Leave</button><button id="leaveAllButton" class="action-button action-danger" type="button">Leave all</button>
-              </div>
-            </article>
-
-            <article class="card playing-card" data-panel="playing">
-              <header class="playing-hero"><div class="playing-hero-copy"><span class="card-kicker">PLAYING / CONTROL ROOM</span><h2>Playbook studio</h2><p>أنشئ سيناريو واضحًا، اختر الحسابات، ثم راقب التنفيذ من مكان واحد.</p></div><div class="playing-live"><span class="playing-live-dot"></span><div><strong id="playingStatus">0 active</strong><small>Live sessions</small></div></div></header>
-              <div class="playing-summary-toggle"><button id="playingSummaryToggle" class="ghost-button" type="button" aria-expanded="false" aria-controls="playingSummary">⌁ <span>Show overview</span></button></div><div id="playingSummary" class="playing-summary" hidden><span>0 connected</span><span>0 selected</span><span>No server</span><span>No room</span><span>0 actions</span></div>
-              <nav class="playing-tabs" role="tablist" aria-label="Playing workspace"><button class="playing-tab is-active" aria-selected="true" data-playing-tab="setup" type="button"><b>01</b><span>Build</span><small>Scenario & buttons</small></button><button class="playing-tab" aria-selected="false" data-playing-tab="accounts" type="button"><b>02</b><span>Target</span><small>Choose accounts</small></button><button class="playing-tab" aria-selected="false" data-playing-tab="review" type="button"><b>03</b><span>Run</span><small>Review & control</small></button><button class="playing-tab" aria-selected="false" data-playing-tab="activity" type="button"><b>⌁</b><span>Activity</span><small>Live audit trail</small></button></nav>
-              <div id="playingEditBanner" class="playing-edit-banner" hidden><strong>Editing saved scenario</strong><span id="playingEditAccount"></span><button id="playingCancelEdit" class="ghost-button" type="button">Cancel edit</button></div>
-              <section class="playing-pane is-active" data-playing-pane="setup"><div class="playing-pane-head"><div><span class="playing-step-label">STEP 01</span><h3>Build your playbook</h3><p>حدد المكان والفاصل ثم أضف الأزرار التي يجب مراقبتها.</p></div><span class="playing-pane-icon">✦</span></div><div class="playing-grid"><label class="field"><span>Scenario name</span><input id="playingScenarioName" type="text" placeholder="مثال: دخول اللعبة" /></label><label class="select-field playing-channel-field"><span>Server</span><select id="playingGuildSelect" class="site-select playing-channel-select"><option value="">Connect an account to load servers</option></select></label><label class="select-field playing-channel-field"><span>Game text room</span><select id="playingChannelSelect" class="site-select playing-channel-select" disabled><option value="">Select a server first</option></select><input id="playingChannelId" type="hidden" /><input id="playingChannelName" type="hidden" /><input id="playingChannelSearch" class="playing-channel-search" type="search" placeholder="Search rooms…" autocomplete="off" disabled /></label><label class="field"><span>Action interval <em>(seconds)</em></span><input id="playingInterval" type="number" min="1.5" max="86400" step="0.5" value="5" /></label></div><details class="playing-advanced"><summary>Advanced timing</summary><label class="field"><span>Delay between accounts (seconds)</span><input id="playingAccountDelay" type="number" min="0" max="600" step="0.5" value="0" /></label><small>يبدأ كل حساب بعد الفاصل المحدد عن الحساب السابق.</small></details><div class="playing-section-head"><div><span class="playing-section-kicker">MATCH RULES</span><strong>Configured buttons</strong><small>يبحث النظام عن أي زر مطابق من القائمة بشكل فوري.</small></div><button id="playingAddStep" class="ghost-button" type="button">＋ Add button</button></div><div id="playingSteps" class="playing-steps"></div><div class="playing-account-hint">الكلمات اختيارية. استخدم <b>|</b> لبدائل متعددة، وسيتم ربط كل كلمة بزرها فقط.</div></section>
-              <section class="playing-pane" data-playing-pane="accounts"><div class="playing-pane-head"><div><span class="playing-step-label">STEP 02</span><h3>Choose your targets</h3><p>حدد الحسابات التي ستستخدم هذا السيناريو. الحسابات غير المتاحة تظهر بحالة واضحة.</p></div><button id="playingSelectAll" class="ghost-button" type="button">Select all</button></div><div id="playingChecklist" class="playing-checklist"></div><div class="playing-selection-bar"><span><b id="playingSelectionCount">0</b> accounts selected</span><small>Individual phrases are optional</small></div><div id="playingAccounts" class="playing-accounts"><div class="task-empty">لا توجد حسابات متصلة</div></div><div class="playing-account-hint">اضغط تخصيص لإظهار كلمات خاصة للحساب. اتركه مغلقًا لاستخدام الإعداد العام.</div></section>
-              <section class="playing-pane" data-playing-pane="review"><div class="playing-pane-head"><div><span class="playing-step-label">STEP 03</span><h3>Review & run</h3><p>راجع المطابقة قبل الحفظ، ثم تحكم في الجلسات من هنا.</p></div><span class="playing-pane-icon">◉</span></div><div class="playing-preview-toolbar"><strong>Preview</strong><button id="playingPreviewToggle" class="ghost-button" type="button" aria-expanded="true">Hide preview</button></div><div class="playing-review-grid"><div id="playingPreview" class="playing-preview"><div class="task-empty">أضف أزرارًا لرؤية المعاينة</div></div><aside class="playing-run-panel"><strong>Control center</strong><small>احفظ الإعداد أو شغّل الحسابات المحددة مباشرة.</small><div class="playing-actions"><button id="playingPreviewButton" class="action-button action-secondary" type="button">Preview</button><button id="playingSave" class="action-button action-secondary" type="button">Save setup</button><button id="playingSaveRun" class="action-button action-join" type="button">Save & run</button><button id="playingStart" class="action-button action-join" type="button">Start selected</button><button id="playingStop" class="action-button action-danger" type="button">Stop selected</button><button id="playingRestart" class="action-button action-secondary" type="button">Restart saved</button><button id="playingEmergency" class="action-button action-danger" type="button">Emergency stop all</button></div></aside></div><div id="playingFeedback" class="inline-feedback" role="status" aria-live="polite"></div><div class="playing-section-head"><div><span class="playing-section-kicker">RUNTIME</span><strong>Sessions</strong><small>اختر جلسة أو أكثر لإيقافها وحفظها داخل Restart</small></div><span id="playingControlCount" class="soft-badge">0 selected</span></div><div id="playingControlList" class="playing-control-list"><div class="task-empty">لا توجد جلسات محفوظة</div></div><div id="playingSessions" class="playing-sessions"><div class="task-empty">لا توجد جلسات محفوظة</div></div></section>
-              <section class="playing-pane" data-playing-pane="activity"><div class="playing-pane-head"><div><span class="playing-step-label">MONITOR</span><h3>Activity timeline</h3><p>تتبع الضغطات والرسائل والأخطاء لحظيًا.</p></div><button id="playingRefreshEvents" class="ghost-button" type="button">Refresh</button></div><div class="playing-event-filters"><input id="playingEventSearch" type="search" placeholder="Search account, button or error…" /><select id="playingEventAccount"><option value="">All accounts</option></select><select id="playingEventFilter"><option value="">All events</option><option value="button.waiting">Waiting</option><option value="button.click.started">Click started</option><option value="button.click.completed">Click completed</option><option value="button.click.failed">Click failed</option><option value="phrase.send.completed">Message sent</option><option value="action.completed">Action completed</option></select></div><div id="playingEvents" class="playing-events"><div class="task-empty">لا يوجد نشاط بعد</div></div></section>
-            </article>
-
-            <article class="card automation-card" data-panel="automation">
-              <div class="card-heading compact"><div><span class="card-kicker">AUTOMATION / TASKS</span><h2>Recurring tasks</h2></div><span class="soft-badge accent">Workspace</span></div><div class="bulk-voice-controls compact-bulk"><div class="profiles-heading"><span>تحكم صوتي جماعي</span><small>اختر الحسابات ثم طبق الحالة</small></div><div class="bulk-control-row"><select id="bulkStateTemplate" class="automation-guild"><option value="unmute">Unmute</option><option value="mute">Mute</option><option value="deaf">Deaf</option><option value="cam">Video</option><option value="stream">Stream</option></select><button id="applyBulkStateButton" class="action-button action-secondary" type="button">Apply</button></div></div>
-              <div class="automation-step"><span class="step-number">1</span><div><strong>Server</strong><small>Servers visible to any connected account</small></div></div>
-              <select id="automationGuild" class="automation-guild"><option value="">اختر السيرفر</option></select>
-              <div class="automation-step"><span class="step-number">2</span><div><strong>Voice room</strong><small>Choose the room for this operation</small></div></div>
-              <select id="automationChannel" class="automation-guild"><option value="">اختر الروم</option></select>
-              <div class="automation-step"><span class="step-number">3</span><div><strong>Accounts</strong><small>Connected accounts that can access this room</small></div></div>
-              <div id="automationAccounts" class="automation-channels account-targets"><div class="task-empty">اختر سيرفرًا ورومًا لعرض الحسابات</div></div>
-              <button id="bulkJoinButton" class="action-button action-join automation-join" type="button">Join selected accounts</button>
-              <div class="automation-step"><span class="step-number">4</span><div><strong>Rotation rooms</strong><small>Select two or more rooms for rotation</small></div></div>
-              <div class="room-browser-tools"><input id="rotationRoomFilter" type="search" placeholder="Search rooms" autocomplete="off" /><span id="rotationRoomCount" class="room-count"></span></div>
-              <div id="rotationChannels" class="automation-channels"><div class="task-empty">اختر سيرفرًا لعرض رومات التنقل</div></div>
-              <div class="room-browser-footer"><button id="rotationPrevButton" class="room-page-button" type="button">Previous</button><span id="rotationPageLabel"></span><button id="rotationNextButton" class="room-page-button" type="button">Next</button></div>
-              <div class="automation-grid">
-                <label class="field"><span>Room rotation interval (minutes)</span><input id="rotationMinutes" type="number" min="1" max="1440" value="5" /></label>
-                <label class="field"><span>State cycle interval (minutes)</span><input id="stateCycleMinutes" type="number" min="1" max="1440" value="5" /></label>
-                <div class="state-picker-field"><span class="field-label">States</span><div id="statePicker" class="state-picker"><label class="state-option"><input type="checkbox" value="unmute" /><span class="state-option-icon">♫</span><span><strong>Unmute</strong><small>Voice on</small></span></label><label class="state-option"><input type="checkbox" value="mute" /><span class="state-option-icon">◼</span><span><strong>Mute</strong><small>Microphone off</small></span></label><label class="state-option"><input type="checkbox" value="deaf" /><span class="state-option-icon">◌</span><span><strong>Deafen</strong><small>Audio off</small></span></label><label class="state-option"><input type="checkbox" value="cam" /><span class="state-option-icon">▣</span><span><strong>Video</strong><small>Camera on</small></span></label><label class="state-option"><input type="checkbox" value="stream" /><span class="state-option-icon">▤</span><span><strong>Stream</strong><small>Screen share</small></span></label></div></div>
-              </div>
-              <label class="random-toggle"><input id="randomRotation" type="checkbox" checked /><span>Random order inside selected rooms</span></label>
-              <div class="automation-actions"><button id="startRotationButton" class="action-button action-secondary" type="button">Start rotation</button><button id="startCycleButton" class="action-button action-secondary" type="button">Start state cycle</button></div>
-              <div id="tasksList" class="tasks-list"><div class="task-empty">لا توجد مهام قيد التشغيل</div></div>
-            </article>
-
-            <article id="sessionsCard" class="card sessions-card" data-panel="dashboard">
-              <div class="card-heading compact"><div><span class="card-kicker">DASHBOARD / LIVE</span><h2>Live overview</h2></div><span id="sessionLiveLabel" class="soft-badge accent">تحديث تلقائي</span></div>
-              <div class="overview-tools"><input id="overviewFilter" type="search" placeholder="Search account, server or room" autocomplete="off" /><select id="overviewSort"><option value="account">Sort by account</option><option value="server">Sort by server</option><option value="members">Sort by room members</option></select></div><div id="healthSummary" class="health-summary"></div><div id="sessionsList" class="sessions-list"><div class="empty-state"><span class="empty-pulse"></span><p>لا توجد جلسات نشطة الآن</p><small>عند الدخول إلى غرفة ستظهر تفاصيلها هنا.</small></div></div>
-              <div class="profiles-heading"><div class="profiles-heading-copy"><span>ملفات الحسابات</span><small>Accounts</small></div><a id="portableBackupDownload" class="room-page-button" href="/api/storage/portable-backup" download aria-label="Download portable backup" title="Download connected accounts and sessions">Download</a></div><div id="profilesList" class="profiles-list"><div class="task-empty">لا توجد حسابات متصلة</div></div><div id="profilesPager" class="profiles-pager" hidden><button id="profilesPrevButton" class="room-page-button" type="button">Previous</button><span id="profilesPageLabel"></span><button id="profilesNextButton" class="room-page-button" type="button">Next</button></div>
-            </article>
-          </div>
-
-          <div class="column-side">
-<article class="card quick-card" data-panel="voice">
-              <div class="card-heading compact"><div><span class="card-kicker">VOICE / QUICK STATE</span><h2>Quick controls</h2></div><span class="shortcut-hint">⌘ K</span></div>
-              <div class="state-grid"><button class="state-button" data-state="mute" type="button"><span class="state-icon">♩</span><span>Mute</span><small>Microphone off</small></button><button class="state-button" data-state="deaf" type="button"><span class="state-icon">◌</span><span>Deafen</span><small>Audio off</small></button><button class="state-button" data-state="unmute" type="button"><span class="state-icon">♫</span><span>Unmute</span><small>Voice on</small></button><button class="state-button" data-state="cam" type="button"><span class="state-icon">▣</span><span>Video</span><small>Camera on</small></button><button class="state-button" data-state="stream" type="button"><span class="state-icon">▤</span><span>Stream</span><small>Screen share</small></button></div>
-              <div id="stateFeedback" class="inline-feedback" role="status" aria-live="polite"></div>
-            </article>
-
-          </div>
-          <article class="card resource-page" data-panel="resources" hidden>
-            <div class="card-heading"><div><span class="card-kicker">RUNTIME / LIVE TELEMETRY</span><h2>Server resources</h2></div><span id="resourceLiveStatus" class="soft-badge accent">Connecting…</span></div>
-            <p class="resource-note">Live measurements of this application process and its container. These are not Railway plan usage or billing figures.</p>
-            <div class="resource-metrics">
-              <section class="resource-metric"><div class="resource-metric-heading"><strong>CPU</strong><span id="resourceCpuValue">—</span></div><div class="resource-track"><span id="resourceCpuBar"></span></div><small id="resourceCpuDetail">Application process utilization</small></section>
-              <section class="resource-metric"><div class="resource-metric-heading"><strong>RAM</strong><span id="resourceRamValue">—</span></div><div class="resource-track"><span id="resourceRamBar"></span></div><small id="resourceRamDetail">Process resident memory</small></section>
-              <section class="resource-metric"><div class="resource-metric-heading"><strong>Data storage</strong><span id="resourceStorageValue">—</span></div><div class="resource-track"><span id="resourceStorageBar"></span></div><small id="resourceStorageDetail">Application data directory size</small></section>
             </div>
-            <div class="resource-foot"><span id="resourceFilesystemDetail">Filesystem capacity unavailable</span><span>Updated: <time id="resourceUpdatedAt">—</time></span></div>
-            <div class="resource-platform-note"><strong>Railway usage</strong><span id="resourceBillingNote">Railway account-level usage and billing require an authorized Railway API integration; container metrics cannot provide those figures.</span></div>
-          </article>
-          <article class="card activity-card" data-panel="activity"><div class="card-heading compact"><div><span class="card-kicker">ACTIVITY / LOG</span><h2>Recent activity</h2></div><span class="activity-led"></span></div><div id="activityList" class="activity-list"><div class="activity-row"><span class="activity-dot"></span><div><strong>Workspace ready</strong><small>بانتظار أول اتصال</small></div><time>الآن</time></div></div><div class="activity-actions"><button id="activityExpandButton" class="ghost-button activity-expand" type="button">View full activity</button><button id="activityClearButton" class="ghost-button activity-clear" type="button">Clear log</button></div></article>
+            <div class="toolbar">
+              <label class="search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input class="input" type="search" id="dashboardSearch" autocomplete="off" data-i18n-placeholder="dashboard.search"></label>
+              <label class="field field-inline"><span data-i18n="dashboard.sort"></span><select class="input" id="dashboardSort"></select></label>
+            </div>
+            <div class="rows" id="dashboardList"></div>
+            <button class="button ghost more" type="button" id="dashboardMore" hidden data-i18n="common.more"></button>
+          </div>
+          <div class="card card-line">
+            <div><h2 data-i18n="backup.title"></h2><p class="note" data-i18n="backup.note"></p></div>
+            <button class="button" type="button" id="backupButton"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="backup.download"></span></button>
+          </div>
         </section>
-        <footer class="app-footer"><span>Voice Studio v1.0</span><span>By Ahmed. | 4_3a</span></footer>
-      </div>
-    </main>
+
+        <section id="accounts" hidden>
+          <div class="columns">
+            <form class="card" id="connectForm" autocomplete="off">
+              <div class="card-head"><h2 data-i18n="accounts.title"></h2><span class="chip" id="connectedCount"></span></div>
+              <div class="tabs" role="group" data-i18n-label="accounts.howMany">
+                <button type="button" data-connect-mode="one" data-i18n="accounts.one"></button>
+                <button type="button" data-connect-mode="many" data-i18n="accounts.many"></button>
+              </div>
+              <label class="field" id="tokenField"><span data-i18n="accounts.token"></span><input class="input" type="password" id="tokenInput" dir="ltr" autocomplete="off" spellcheck="false"></label>
+              <label class="field" id="tokensField" hidden><span data-i18n="accounts.tokens"></span><textarea class="input" id="tokensInput" rows="6" dir="ltr" autocomplete="off" spellcheck="false"></textarea><small data-i18n="accounts.tokensNote"></small></label>
+              <p class="hint is-warn" id="relinkNote" hidden></p>
+              <p class="note" data-i18n="accounts.tokenNote"></p>
+              <button class="button primary" type="submit" id="connectButton"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg><span></span></button>
+              <p class="feedback" id="connectFeedback" role="status" hidden></p>
+              <div class="rows rows-compact" id="connectResults"></div>
+              <p class="note"><span data-i18n="accounts.remove"></span> <a href="#commands" data-i18n="accounts.allCommands"></a></p>
+            </form>
+
+            <form class="card" id="joinForm" autocomplete="off">
+              <div class="card-head"><h2 data-i18n="join.title"></h2></div>
+              <p class="note" data-i18n="join.note"></p>
+              <label class="field"><span data-i18n="join.invite"></span><input class="input" type="text" id="inviteInput" dir="ltr" inputmode="url" autocomplete="off" spellcheck="false" placeholder="discord.gg/…"></label>
+              <div class="field"><span data-i18n="join.accounts"></span><div id="joinAccounts"></div></div>
+              <fieldset class="checks">
+                <legend data-i18n="join.after"></legend>
+                <label class="check"><input type="checkbox" id="postJoinRules" checked aria-describedby="postJoinRulesNote"><span data-i18n="join.acceptRules"></span></label>
+                <p class="note" id="postJoinRulesNote" data-i18n="join.acceptRulesNote"></p>
+                <label class="check"><input type="checkbox" id="postJoinTag"><span data-i18n="join.applyTag"></span></label>
+                <label class="check"><input type="checkbox" id="postJoinRotation"><span data-i18n="join.addToRotation"></span></label>
+              </fieldset>
+              <div class="actions">
+                <button class="button primary" type="submit" id="joinServerButton"><svg class="icon" aria-hidden="true"><use href="#i-enter"/></svg><span></span></button>
+                <button class="button" type="button" id="membershipButton"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span data-i18n="join.check"></span></button>
+              </div>
+              <p class="feedback" id="joinFeedback" role="status" hidden></p>
+            </form>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2 data-i18n="join.results"></h2><button class="button ghost small" type="button" id="joinClearButton" hidden data-i18n="join.clear"></button></div>
+            <div class="stack" id="joinRun" hidden>
+              <div class="run-line">
+                <p class="feedback" id="joinStatus" role="status"></p>
+                <button class="button danger" type="button" id="joinStopButton"><svg class="icon" aria-hidden="true"><use href="#i-stop"/></svg><span data-i18n="join.stop"></span></button>
+              </div>
+              <progress id="joinBar" value="0" max="1" data-i18n-label="join.title"></progress>
+            </div>
+            <div class="rows" id="joinList"></div>
+          </div>
+        </section>
+
+        <section id="profile" hidden>
+          <div class="card">
+            <div class="card-head"><h2 data-i18n="profile.accounts"></h2><button class="button small" type="button" id="nitroButton"><svg class="icon" aria-hidden="true"><use href="#i-gem"/></svg><span data-i18n="profile.checkNitro"></span></button></div>
+            <div id="profileAccounts"></div>
+            <p class="feedback" id="profileFeedback" role="status" hidden></p>
+          </div>
+          <div class="columns">
+            <div class="card">
+              <div class="card-head"><h2 data-i18n="tags.title"></h2></div>
+              <p class="note" data-i18n="tags.note"></p>
+              <div class="actions">
+                <button class="button primary" type="button" id="tagsButton"><svg class="icon" aria-hidden="true"><use href="#i-tag"/></svg><span></span></button>
+                <button class="button ghost" type="button" id="tagRemoveButton"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg><span data-i18n="tags.remove"></span></button>
+              </div>
+              <p class="feedback" id="tagsFeedback" role="status" hidden></p>
+              <p class="hint" id="tagsStale" hidden data-i18n="tags.stale"></p>
+              <div class="tag-list" id="tagsShared"></div>
+              <div class="stack" id="tagsSomeGroup" hidden>
+                <h3 data-i18n="tags.some"></h3>
+                <p class="note" data-i18n="tags.someNote"></p>
+                <div class="tag-list" id="tagsSome"></div>
+              </div>
+              <details class="more-info" id="tagsUnresolved" hidden><summary id="tagsUnresolvedTitle"></summary><ul id="tagsUnresolvedList"></ul></details>
+            </div>
+            <div class="card">
+              <div class="card-head"><h2 data-i18n="rotation.title"></h2></div>
+              <p class="status-line" id="rotationStatus"></p>
+              <form class="stack" id="rotationForm">
+                <div class="field-row">
+                  <div class="field"><label for="rotationValue" data-i18n="rotation.every"></label>
+                    <span class="joined"><input class="input" type="number" id="rotationValue" min="1" max="43200" step="1" value="24" inputmode="numeric"><select class="input" id="rotationUnit" data-i18n-label="common.unit"><option value="minutes" data-i18n="common.minutes"></option><option value="hours" data-i18n="common.hours" selected></option><option value="days" data-i18n="common.days"></option></select></span>
+                  </div>
+                  <label class="field"><span data-i18n="rotation.orderLabel"></span><select class="input" id="rotationOrder"><option value="sequential" data-i18n="rotation.order.sequential"></option><option value="random" data-i18n="rotation.order.random"></option></select></label>
+                </div>
+                <div class="presets" role="group" data-i18n-label="rotation.every">
+                  <button type="button" data-preset="3600000"></button>
+                  <button type="button" data-preset="21600000"></button>
+                  <button type="button" data-preset="43200000"></button>
+                  <button type="button" data-preset="86400000"></button>
+                  <button type="button" data-preset="172800000"></button>
+                </div>
+                <div class="checks">
+                  <label class="check"><input type="checkbox" id="rotationAvatar" checked><span data-i18n="rotation.avatar"></span></label>
+                  <label class="check"><input type="checkbox" id="rotationBanner"><span data-i18n="rotation.banner"></span></label>
+                </div>
+              </form>
+              <p class="hint" id="rotationHint" hidden></p>
+              <div class="actions">
+                <button class="button primary" type="button" id="rotationStart"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span></span></button>
+                <button class="button" type="button" id="rotationRun"><svg class="icon" aria-hidden="true"><use href="#i-cycle"/></svg><span data-i18n="rotation.run"></span></button>
+                <button class="button danger" type="button" id="rotationStop"><svg class="icon" aria-hidden="true"><use href="#i-stop"/></svg><span data-i18n="rotation.stop"></span></button>
+              </div>
+              <div class="rows rows-compact" id="rotationResults"></div>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2 data-i18n="images.title"></h2></div>
+            <p class="note" data-i18n="images.note"></p>
+            <p class="feedback" id="uploadFeedback" role="status" hidden></p>
+            <progress id="uploadProgress" max="1" value="0" hidden data-i18n-label="images.progress"></progress>
+            <div class="columns">
+              <div class="stack">
+                <div class="card-head"><h3 data-i18n="images.avatars"></h3><span class="chip" id="avatarsCount"></span></div>
+                <div class="actions">
+                  <label class="button"><svg class="icon" aria-hidden="true"><use href="#i-upload"/></svg><span data-i18n="images.uploadAvatars"></span><input class="sr-only" type="file" id="avatarsInput" accept="image/png,image/jpeg,image/gif,image/webp" multiple></label>
+                  <button class="button ghost" type="button" id="avatarsClear" hidden data-i18n="images.clearAction"></button>
+                </div>
+                <div class="thumbs" id="avatarsGrid"></div>
+                <button class="button ghost more" type="button" id="avatarsMore" hidden data-i18n="common.more"></button>
+              </div>
+              <div class="stack">
+                <div class="card-head"><h3 data-i18n="images.banners"></h3><span class="chip" id="bannersCount"></span></div>
+                <div class="actions">
+                  <label class="button"><svg class="icon" aria-hidden="true"><use href="#i-upload"/></svg><span data-i18n="images.uploadBanners"></span><input class="sr-only" type="file" id="bannersInput" accept="image/png,image/jpeg,image/gif,image/webp" multiple></label>
+                  <button class="button ghost" type="button" id="bannersClear" hidden data-i18n="images.clearAction"></button>
+                </div>
+                <div class="thumbs thumbs-wide" id="bannersGrid"></div>
+                <button class="button ghost more" type="button" id="bannersMore" hidden data-i18n="common.more"></button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="voice" hidden>
+          <div class="columns">
+            <div class="card">
+              <div class="card-head"><h2 data-i18n="voice.accounts"></h2></div>
+              <div id="voiceAccounts"></div>
+            </div>
+            <div class="card">
+              <div class="card-head"><h2 data-i18n="voice.room"></h2></div>
+              <label class="field"><span data-i18n="voice.server"></span><select class="input" id="voiceGuild"></select></label>
+              <div id="voiceRooms"></div>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2 data-i18n="voice.actions"></h2></div>
+            <p class="hint" id="voiceHint" hidden></p>
+            <div class="actions actions-split">
+              <button class="button primary" type="button" id="voiceJoin"><svg class="icon" aria-hidden="true"><use href="#i-enter"/></svg><span></span></button>
+              <button class="button" type="button" id="voiceJoinAll"><svg class="icon" aria-hidden="true"><use href="#i-users"/></svg><span></span></button>
+              <button class="button danger" type="button" id="voiceLeave"><svg class="icon" aria-hidden="true"><use href="#i-leave"/></svg><span data-i18n="voice.leaveSelected"></span></button>
+              <button class="button ghost" type="button" id="voiceLeaveAll"><svg class="icon" aria-hidden="true"><use href="#i-leave"/></svg><span data-i18n="voice.leaveAll"></span></button>
+            </div>
+            <h3 data-i18n="voice.state"></h3>
+            <p class="note" id="modeHint"></p>
+            <div class="modes" role="group" data-i18n-label="voice.state">
+              <button type="button" class="mode" data-voice-mode="unmute"><svg class="icon" aria-hidden="true"><use href="#i-mic"/></svg><strong data-i18n="mode.unmute"></strong><small data-i18n="mode.unmute.note"></small><span class="mode-count"></span></button>
+              <button type="button" class="mode" data-voice-mode="mute"><svg class="icon" aria-hidden="true"><use href="#i-mic-off"/></svg><strong data-i18n="mode.mute"></strong><small data-i18n="mode.mute.note"></small><span class="mode-count"></span></button>
+              <button type="button" class="mode" data-voice-mode="deaf"><svg class="icon" aria-hidden="true"><use href="#i-deaf"/></svg><strong data-i18n="mode.deaf"></strong><small data-i18n="mode.deaf.note"></small><span class="mode-count"></span></button>
+              <button type="button" class="mode" data-voice-mode="cam"><svg class="icon" aria-hidden="true"><use href="#i-camera"/></svg><strong data-i18n="mode.cam"></strong><small data-i18n="mode.cam.note"></small><span class="mode-count"></span></button>
+              <button type="button" class="mode" data-voice-mode="stream"><svg class="icon" aria-hidden="true"><use href="#i-screen"/></svg><strong data-i18n="mode.stream"></strong><small data-i18n="mode.stream.note"></small><span class="mode-count"></span></button>
+            </div>
+          </div>
+        </section>
+
+        <section id="automation" hidden>
+          <div class="card">
+            <div class="card-head"><h2 data-i18n="task.running"></h2></div>
+            <div class="stack" id="taskList"></div>
+          </div>
+          <form class="card" id="taskForm">
+            <div class="card-head"><h2 data-i18n="task.new"></h2></div>
+            <div class="choices" role="group" data-i18n-label="task.type">
+              <button type="button" class="choice" data-task-type="rotation"><svg class="icon" aria-hidden="true"><use href="#i-rotate"/></svg><span><strong data-i18n="task.rotation"></strong><small data-i18n="task.rotation.note"></small></span></button>
+              <button type="button" class="choice" data-task-type="cycle"><svg class="icon" aria-hidden="true"><use href="#i-cycle"/></svg><span><strong data-i18n="task.cycle"></strong><small data-i18n="task.cycle.note"></small></span></button>
+            </div>
+            <label class="field"><span data-i18n="voice.server"></span><select class="input" id="taskGuild"></select></label>
+            <div class="columns">
+              <div class="field"><span data-i18n="voice.accounts"></span><div id="taskAccounts"></div></div>
+              <div class="field" data-only="rotation"><span data-i18n="task.rooms"></span><div id="taskRooms"></div></div>
+              <div class="field" data-only="cycle" hidden><span data-i18n="task.states"></span>
+                <div class="checks checks-column" id="taskStates" role="group" data-i18n-label="task.states">
+                  <label class="check"><input type="checkbox" value="unmute" checked><strong data-i18n="mode.unmute"></strong><small data-i18n="mode.unmute.note"></small></label>
+                  <label class="check"><input type="checkbox" value="mute" checked><strong data-i18n="mode.mute"></strong><small data-i18n="mode.mute.note"></small></label>
+                  <label class="check"><input type="checkbox" value="deaf"><strong data-i18n="mode.deaf"></strong><small data-i18n="mode.deaf.note"></small></label>
+                  <label class="check"><input type="checkbox" value="cam"><strong data-i18n="mode.cam"></strong><small data-i18n="mode.cam.note"></small></label>
+                  <label class="check"><input type="checkbox" value="stream"><strong data-i18n="mode.stream"></strong><small data-i18n="mode.stream.note"></small></label>
+                </div>
+              </div>
+            </div>
+            <div class="field-row">
+              <div class="field"><label for="taskInterval" data-i18n="task.interval"></label>
+                <span class="joined"><input class="input" type="number" id="taskInterval" min="1" max="1440" step="1" value="5" inputmode="numeric"><select class="input" id="taskUnit" data-i18n-label="common.unit"><option value="minutes" data-i18n="common.minutes"></option><option value="hours" data-i18n="common.hours"></option></select></span>
+              </div>
+              <label class="check" data-only="rotation"><input type="checkbox" id="taskRandom"><span data-i18n="task.randomLabel"></span></label>
+            </div>
+            <p class="hint" id="taskHint"></p>
+            <div class="actions"><button class="button primary" type="submit" id="taskStart"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="task.start"></span></button></div>
+            <p class="feedback" id="taskFeedback" role="status" hidden></p>
+          </form>
+        </section>
+
+        <section id="playing" hidden>
+          <div class="tabs" role="tablist" data-i18n-label="nav.playing">
+            <button type="button" role="tab" data-playing-tab="sessions" data-i18n="playing.tab.sessions"></button>
+            <button type="button" role="tab" data-playing-tab="setup" data-i18n="playing.tab.setup"></button>
+            <button type="button" role="tab" data-playing-tab="log" data-i18n="playing.tab.log"></button>
+          </div>
+
+          <div class="card" data-playing-panel="sessions">
+            <div class="card-head"><h2 data-i18n="playing.sessions"></h2><button class="button small" type="button" id="sessionsNew"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span data-i18n="playing.new"></span></button></div>
+            <div class="actions">
+              <button class="button primary" type="button" id="sessionsStart"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span></span></button>
+              <button class="button" type="button" id="sessionsStop"><svg class="icon" aria-hidden="true"><use href="#i-stop"/></svg><span></span></button>
+              <button class="button danger" type="button" id="sessionsStopAll"><svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg><span data-i18n="playing.stopAll"></span></button>
+            </div>
+            <div class="rows" id="sessionsList"></div>
+          </div>
+
+          <form id="playingForm" class="section-stack" data-playing-panel="setup" hidden>
+            <div class="edit-bar" id="playingEditBar" hidden><svg class="icon" aria-hidden="true"><use href="#i-edit"/></svg><span id="playingEditText"></span><button class="button small" type="button" id="playingCancelEdit" data-i18n="playing.cancelEdit"></button></div>
+            <div class="columns">
+              <div class="card">
+                <div class="card-head"><h2 data-i18n="playing.room"></h2></div>
+                <label class="field"><span data-i18n="voice.server"></span><select class="input" id="playingGuild"></select></label>
+                <div id="playingRooms"></div>
+              </div>
+              <div class="card">
+                <div class="card-head"><h2 data-i18n="voice.accounts"></h2></div>
+                <div id="playingAccounts"></div>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-head"><h2 data-i18n="playing.steps"></h2></div>
+              <p class="note" data-i18n="playing.stepsNote"></p>
+              <div class="stack" id="playingSteps"></div>
+              <div class="actions"><button class="button" type="button" id="playingAddStep"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span data-i18n="playing.addStep"></span></button></div>
+              <div class="stack" id="playingPhrasesGroup" hidden>
+                <h3 data-i18n="playing.own"></h3>
+                <p class="note" data-i18n="playing.ownNote"></p>
+                <div class="stack" id="playingPhrases"></div>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-head"><h2 data-i18n="playing.options"></h2></div>
+              <div class="field-row">
+                <label class="field"><span data-i18n="playing.name"></span><input class="input" type="text" id="playingName" maxlength="80" autocomplete="off" data-i18n-placeholder="playing.nameExample"></label>
+                <label class="field"><span data-i18n="playing.interval"></span><input class="input" type="number" id="playingInterval" min="1.5" max="86400" step="0.5" inputmode="decimal"><small data-i18n="playing.intervalNote"></small></label>
+                <label class="field"><span data-i18n="playing.delay"></span><input class="input" type="number" id="playingDelay" min="0" max="600" step="0.5" inputmode="decimal"><small data-i18n="playing.delayNote"></small></label>
+              </div>
+              <p class="hint" id="playingHint"></p>
+              <div class="actions">
+                <button class="button primary" type="button" id="playingRun"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="playing.saveRun"></span></button>
+                <button class="button" type="button" id="playingSave"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span data-i18n="playing.save"></span></button>
+              </div>
+              <p class="feedback" id="playingFeedback" role="status" hidden></p>
+            </div>
+          </form>
+
+          <div class="card" data-playing-panel="log" hidden>
+            <div class="toolbar">
+              <label class="search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input class="input" type="search" id="eventSearch" autocomplete="off" data-i18n-placeholder="playing.searchEvents"></label>
+              <select class="input" id="eventAccount" data-i18n-label="common.account"></select>
+              <select class="input" id="eventKind" data-i18n-label="playing.kind"></select>
+            </div>
+            <div class="rows rows-compact" id="eventsList"></div>
+            <button class="button ghost more" type="button" id="eventsMore" hidden data-i18n="common.more"></button>
+          </div>
+        </section>
+
+        <section id="commands" hidden>
+          <div class="columns">
+            <div class="card">
+              <h2 data-i18n="commands.available"></h2>
+              <p class="note"><span data-i18n="commands.note"></span> <span id="commandRules"></span></p>
+              <p class="hint is-warn" id="commandChannelProblem" hidden></p>
+              <h3 data-i18n="commands.own"></h3>
+              <dl class="commands">
+                <div><dt><code dir="ltr">off</code></dt><dd data-i18n="commands.off"></dd></div>
+                <div><dt><code dir="ltr">on</code></dt><dd data-i18n="commands.on"></dd></div>
+                <div><dt><code dir="ltr">rot ID ID …</code></dt><dd data-i18n="commands.rot"></dd></div>
+                <div><dt><code dir="ltr">disconnect</code></dt><dd data-i18n="commands.disconnect"></dd></div>
+              </dl>
+              <h3 data-i18n="commands.owner"></h3>
+              <p class="hint is-warn" id="commandOwnerProblem" hidden data-i18n="commands.noOwner"></p>
+              <dl class="commands">
+                <div><dt><code dir="ltr">time 10m ID</code></dt><dd data-i18n="commands.time"></dd></div>
+                <div><dt><code dir="ltr">time off</code></dt><dd data-i18n="commands.timeOff"></dd></div>
+                <div><dt><code dir="ltr">start</code></dt><dd data-i18n="commands.start"></dd></div>
+                <div><dt><code dir="ltr">stop</code></dt><dd data-i18n="commands.stop"></dd></div>
+              </dl>
+              <p class="note" data-i18n="commands.roomId"></p>
+            </div>
+            <div class="card">
+              <h2 data-i18n="commands.recent"></h2>
+              <div class="rows" id="commandList"></div>
+            </div>
+          </div>
+        </section>
+
+        <section id="activity" hidden>
+          <div class="card">
+            <div class="card-head"><h2 data-i18n="activity.title"></h2><button class="button ghost small" type="button" id="activityClear" hidden data-i18n="activity.clear"></button></div>
+            <p class="note" data-i18n="activity.note"></p>
+            <div class="toolbar">
+              <label class="search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input class="input" type="search" id="activitySearch" autocomplete="off" data-i18n-placeholder="activity.search"></label>
+              <select class="input" id="activityAccount" data-i18n-label="common.account"></select>
+              <select class="input" id="activityTone" data-i18n-label="activity.tone"></select>
+            </div>
+            <div class="rows rows-compact" id="activityList"></div>
+            <button class="button ghost more" type="button" id="activityMore" hidden data-i18n="common.more"></button>
+          </div>
+        </section>
+
+        <section id="resources" hidden>
+          <div class="stats stats-three">
+            <div class="stat"><span data-i18n="resources.cpu"></span><strong id="cpuValue">—</strong><progress id="cpuBar" max="100" value="0" data-i18n-label="resources.cpu"></progress><small id="cpuDetail"></small></div>
+            <div class="stat"><span data-i18n="resources.ram"></span><strong id="ramValue">—</strong><progress id="ramBar" max="100" value="0" data-i18n-label="resources.ram"></progress><small id="ramDetail"></small></div>
+            <div class="stat"><span data-i18n="resources.disk"></span><strong id="diskValue">—</strong><progress id="diskBar" max="100" value="0" data-i18n-label="resources.disk"></progress><small id="diskDetail"></small></div>
+          </div>
+          <div class="card">
+            <p class="note"><span id="resourcesUpdated"></span> <span id="resourcesEvery"></span></p>
+            <p class="note" data-i18n="resources.note"></p>
+          </div>
+        </section>
+      </main>
+      <footer class="footer"><span>Voice Studio v1.0</span><span>By Ahmed. | 4_3a</span></footer>
+    </div>
   </div>
-  <div id="operationModal" class="operation-modal" hidden><div class="operation-dialog" role="dialog" aria-modal="true" aria-labelledby="operationTitle"><div class="operation-head"><div class="operation-loader"></div><div><strong id="operationTitle">Processing</strong><small id="operationSubtitle">Please wait…</small></div></div><div id="operationAccounts" class="operation-accounts"></div><div id="operationResult" class="operation-result"></div><button id="operationClose" class="ghost-button" type="button" hidden>Close</button></div></div>
-  <div id="taskDetailsModal" class="task-details-modal" hidden><div class="task-details-dialog" role="dialog" aria-modal="true" aria-labelledby="taskDetailsTitle"><div class="task-details-head"><div><span class="task-details-kicker">TASK DETAILS</span><h2 id="taskDetailsTitle">تفاصيل المهمة</h2><p id="taskDetailsSubtitle"></p></div><div class="task-details-head-actions"><button id="taskAddAccountsButton" class="task-add-button" type="button">إضافة حسابات</button><button id="taskDetailsClose" class="modal-close-button" type="button" aria-label="إغلاق">×</button></div></div><div id="taskDetailsSummary" class="task-details-summary"></div><div id="taskDetailsCycle" class="task-details-cycle"></div><div id="taskDetailsAccounts" class="task-details-accounts"></div></div></div>
-  <div id="taskAccountsModal" class="task-details-modal" hidden><div class="task-details-dialog task-accounts-dialog" role="dialog" aria-modal="true" aria-labelledby="taskAccountsTitle"><div class="task-details-head"><div><span class="task-details-kicker">ADD ACCOUNTS</span><h2 id="taskAccountsTitle">إضافة حسابات</h2><p id="taskAccountsSubtitle">سيتم فحص الاتصال والعضوية والتعارض قبل الإضافة.</p></div><button id="taskAccountsClose" class="modal-close-button" type="button" aria-label="إغلاق">×</button></div><div id="taskAccountsList" class="task-add-accounts-list"></div><div class="task-accounts-actions"><button id="taskAccountsConfirm" class="action-button action-join" type="button">إضافة المحدد</button><button id="taskAccountsCancel" class="ghost-button" type="button">إلغاء</button></div></div></div>
-  <div id="authModal" class="auth-modal" hidden><div class="auth-dialog" role="dialog" aria-modal="true" aria-labelledby="authTitle" aria-describedby="authMessage"><div class="auth-orb" aria-hidden="true"><span></span><span></span><span></span></div><div class="auth-copy"><h2 id="authTitle">Voice</h2><span class="auth-brand-subtitle">manager</span><p id="authMessage" hidden></p></div><form id="authForm" class="auth-form"><label class="field"><span>Password</span><input id="authPasswordInput" type="password" autocomplete="current-password" required autofocus /></label><div id="authFeedback" class="auth-feedback" role="alert" aria-live="assertive"></div><div class="auth-actions"><button id="authSubmitButton" class="primary-button" type="submit">Login</button><button id="authCancelButton" class="ghost-button" type="button">Cancel</button></div></form></div></div>
-  <div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="true"></div>
-  <script type="module" src="/app.js"></script>
-<div id="leaveModal" class="operation-modal" hidden><div class="operation-dialog" role="dialog" aria-modal="true"><div class="operation-head"><div><strong>Leave connected accounts</strong><small>Select only accounts currently in a voice room</small></div></div><div id="leaveAccountList" class="profiles-list leave-account-list"></div><div class="setup-actions"><button id="confirmLeaveButton" class="action-button action-danger" type="button">Leave selected</button><button id="cancelLeaveButton" class="ghost-button" type="button">Cancel</button></div></div></div>
-<div id="activityModal" class="operation-modal" hidden><div class="operation-dialog activity-dialog" role="dialog" aria-modal="true"><div class="operation-head activity-modal-head"><div><strong>Full activity log</strong><small>All recorded actions, newest first</small></div><button id="activityCloseTopButton" class="modal-close-button" type="button" aria-label="Close activity log">×</button></div><select id="activityAccountFilter" class="automation-guild"><option value="">All accounts</option></select><div id="fullActivityList" class="activity-list full-activity-list"></div><div class="activity-pagination"><button id="activityPrevButton" class="ghost-button" type="button">Previous</button><span id="activityPageLabel"></span><button id="activityNextButton" class="ghost-button" type="button">Next</button></div><div class="activity-actions"><button id="activityClearModalButton" class="ghost-button activity-clear" type="button">Clear log</button><button id="activityCloseButton" class="ghost-button" type="button">Close</button></div></div></div>
+
+  <dialog id="loginDialog" aria-labelledby="loginTitle">
+    <form class="dialog-body" id="loginForm">
+      <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+      <h2 id="loginTitle">Voice Studio</h2>
+      <p class="note" data-i18n="login.note"></p>
+      <label class="field"><span data-i18n="login.password"></span><input class="input" type="password" id="loginPassword" name="password" autocomplete="current-password" dir="ltr" required></label>
+      <p class="feedback" id="loginFeedback" role="alert" hidden></p>
+      <button class="button primary" type="submit" id="loginButton"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg><span data-i18n="login.enter"></span></button>
+    </form>
+  </dialog>
+
+  <dialog id="operationDialog" aria-labelledby="operationTitle">
+    <div class="dialog-body">
+      <div class="dialog-head"><h2 id="operationTitle"></h2><button class="icon-button" type="button" data-close data-i18n-label="common.close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+      <p class="status-line" id="operationStatus" role="status"></p>
+      <div class="rows rows-compact dialog-scroll" id="operationRows"></div>
+    </div>
+  </dialog>
+
+  <dialog id="chooserDialog" aria-labelledby="chooserTitle">
+    <div class="dialog-body">
+      <div class="dialog-head"><h2 id="chooserTitle"></h2><button class="icon-button" type="button" data-close data-i18n-label="common.close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+      <p class="note" id="chooserText"></p>
+      <div id="chooserList"></div>
+      <p class="feedback" id="chooserFeedback" role="status" hidden></p>
+      <div class="actions"><button class="button primary" type="button" id="chooserConfirm"></button><button class="button ghost" type="button" data-close data-i18n="common.cancel"></button></div>
+    </div>
+  </dialog>
+
+  <dialog id="taskDialog" aria-labelledby="taskDialogTitle">
+    <div class="dialog-body">
+      <div class="dialog-head"><h2 id="taskDialogTitle"></h2><button class="icon-button" type="button" data-close data-i18n-label="common.close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+      <div class="dialog-scroll">
+        <dl class="facts" id="taskFacts"></dl>
+        <h3 data-i18n="voice.accounts"></h3>
+        <div class="rows rows-compact" id="taskMembers"></div>
+      </div>
+      <div class="actions"><button class="button" type="button" id="taskDialogAdd"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span data-i18n="task.add"></span></button><button class="button danger" type="button" id="taskDialogStop"><svg class="icon" aria-hidden="true"><use href="#i-stop"/></svg><span data-i18n="task.stop"></span></button></div>
+    </div>
+  </dialog>
+
+  <dialog id="confirmDialog" role="alertdialog" aria-labelledby="confirmTitle" aria-describedby="confirmText">
+    <div class="dialog-body">
+      <h2 id="confirmTitle"></h2>
+      <p id="confirmText"></p>
+      <div class="actions"><button class="button danger" type="button" id="confirmButton"></button><button class="button ghost" type="button" data-close data-i18n="common.cancel" autofocus></button></div>
+    </div>
+  </dialog>
+
+  <div class="toasts" id="toasts" popover="manual"></div>
 </body>
 </html>
