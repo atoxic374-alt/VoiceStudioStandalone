@@ -101,6 +101,18 @@ Neither command waits for a camera or stream that is still connecting. An action
 - **سيرفر توافق إدارته على كل عضو:** يُرسل طلب الانضمام، وتتحدث الحالة تلقائيًا بعد الموافقة، ثم يوضع التاق إن اخترته.
 - **طلب تحقق (CAPTCHA) أو رفض بسبب نشاط غير معتاد:** أدخل الحساب بنفسك من تطبيق Discord. يلاحظ الخادم أنه صار عضوًا ويكمل الخطوات الباقية. وإذا رُفضت ثلاثة حسابات متتالية بهذا السبب، لا تُجرَّب بقية الحسابات.
 
+## Simulated device limits
+
+Each account keeps one simulated device (`discord-client-profiles.json`). What it imitates, and what it does not:
+
+- **Headers and properties only.** The TLS handshake (JA3/JA4) and the Gateway protocol are those of Node and the login library, not of Chrome or the Discord client. Discord can tell them apart; the simulation does not hide that.
+- **Versions are hand-written.** The browser and Discord versions in the catalog are set from `SIM_CHROME_VERSION`, `SIM_DISCORD_CLIENT_VERSION`, `SIM_DISCORD_ELECTRON_VERSION` and `SIM_DISCORD_CHROMIUM_VERSION`. When they fall behind the real builds, the device looks unusual. The server logs a `[devices]` warning at startup when the catalog's date is more than 90 days old. Update the variables to the real builds.
+- **Saved devices follow the catalog.** A saved device keeps its id, timezone and rhythm. Its browser and client versions are updated from the catalog. If its catalog entry was removed, it gets a current device with the same account key and rhythm.
+- **Cookies come from the login page.** `__dcfduid` and `__sdcfduid` are read from the response to `https://discord.com/login`, before the token check, as a browser would receive them. They are then sent on later requests. This path has not been checked against the live Discord service.
+- **Clean shutdown keeps the rhythm.** SIGTERM and SIGINT write the rhythm of every account. A hard kill (power loss, SIGKILL) can still lose up to the last 30 seconds.
+- **Accounts without a device** follow the time zone their device would get from the catalog, not the server clock.
+- **Names with the shape of a key** (exactly 16 hexadecimal characters) are stored with the suffix ` account`, so they cannot share a store key with an account that has no name. A saved account with such a name is renamed the next time it connects, and its device moves with it.
+
 ## Camera and screen-share behavior
 
 `Video` and `Stream` send a short generated H.264 test picture made with `ffmpeg-static`. The app never uses the camera or the screen of your device.

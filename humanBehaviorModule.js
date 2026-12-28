@@ -6,15 +6,30 @@ const crypto = require('crypto');
 
 const DEFAULT_PROFILE_STORE_PATH = path.join(__dirname, 'discord-client-profiles.json');
 
+// The versions the simulated devices claim. They are written by hand, so they age:
+// Discord and the browsers move on. Set these when the real builds change, without
+// editing the catalog. CATALOG_VERSIONS_DATE is when they were last written; the
+// server warns at startup once they are older than CATALOG_MAX_AGE_DAYS.
+const CHROME_VERSION = process.env.SIM_CHROME_VERSION || '131.0.0.0';
+const CHROME_MAJOR = CHROME_VERSION.split('.')[0];
+const DISCORD_CLIENT_VERSION = process.env.SIM_DISCORD_CLIENT_VERSION || '1.0.9175';
+const DISCORD_ELECTRON_VERSION = process.env.SIM_DISCORD_ELECTRON_VERSION || '33.2.0';
+const DISCORD_CHROMIUM_VERSION = process.env.SIM_DISCORD_CHROMIUM_VERSION || '130.0.6723.137';
+const CATALOG_VERSIONS_DATE = '2026-12-27';
+const CATALOG_MAX_AGE_DAYS = 90;
+
+// The catalog describes devices, not Discord's real network fingerprint. The TLS
+// handshake (JA3/JA4) and the Gateway's own behaviour are those of Node, not of the
+// browser or the Discord client, so only headers and properties are imitated.
 const PROFILE_CATALOG = [
   {
     id: 'win10-chrome-131',
     os: 'Windows',
     osVersion: '10',
     browser: 'Chrome',
-    browserVersion: '131.0.0.0',
+    browserVersion: CHROME_VERSION,
     browserUserAgent:
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_MAJOR}.0.0.0 Safari/537.36`,
     clientBuildNumber: 348920,
     locale: 'en-US',
     timezone: 'America/New_York',
@@ -27,9 +42,9 @@ const PROFILE_CATALOG = [
     os: 'Windows',
     osVersion: '10',
     browser: 'Edge',
-    browserVersion: '131.0.0.0',
+    browserVersion: CHROME_VERSION,
     browserUserAgent:
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0',
+      `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_MAJOR}.0.0.0 Safari/537.36 Edg/${CHROME_MAJOR}.0.0.0`,
     clientBuildNumber: 348920,
     locale: 'en-GB',
     timezone: 'Europe/London',
@@ -45,10 +60,10 @@ const PROFILE_CATALOG = [
     appArch: 'x64',
     osSdkVersion: '19045',
     browser: 'Discord Client',
-    clientVersion: '1.0.9175',
-    browserVersion: '33.2.0',
+    clientVersion: DISCORD_CLIENT_VERSION,
+    browserVersion: DISCORD_ELECTRON_VERSION,
     browserUserAgent:
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) discord/1.0.9175 Chrome/130.0.6723.137 Electron/33.2.0 Safari/537.36',
+      `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) discord/${DISCORD_CLIENT_VERSION} Chrome/${DISCORD_CHROMIUM_VERSION} Electron/${DISCORD_ELECTRON_VERSION} Safari/537.36`,
     clientBuildNumber: 348920,
     hasClientMods: false,
     locale: 'ar',
@@ -62,9 +77,9 @@ const PROFILE_CATALOG = [
     os: 'Mac OS X',
     osVersion: '14.7.1',
     browser: 'Chrome',
-    browserVersion: '131.0.0.0',
+    browserVersion: CHROME_VERSION,
     browserUserAgent:
-      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_MAJOR}.0.0.0 Safari/537.36`,
     clientBuildNumber: 348920,
     locale: 'en-US',
     timezone: 'America/Los_Angeles',
@@ -104,6 +119,18 @@ const PROFILE_CATALOG = [
     device: '',
   },
 ];
+
+/** Whole days since the hand-written versions were last set, relative to `now`. */
+function catalogVersionAgeDays(now = Date.now()) {
+  return Math.floor((now - Date.parse(`${CATALOG_VERSIONS_DATE}T00:00:00Z`)) / 86_400_000);
+}
+
+/** A message for the operator when the hand-written versions are old, otherwise null. */
+function catalogVersionWarning(now = Date.now()) {
+  const age = catalogVersionAgeDays(now);
+  if (age <= CATALOG_MAX_AGE_DAYS) return null;
+  return `Device versions were last set ${age} days ago (${CATALOG_VERSIONS_DATE}). Check the real Discord and Chrome builds and set SIM_CHROME_VERSION, SIM_DISCORD_CLIENT_VERSION, SIM_DISCORD_ELECTRON_VERSION and SIM_DISCORD_CHROMIUM_VERSION.`;
+}
 
 function clamp(value, min, max) {
   if (!Number.isFinite(value)) return min;
@@ -176,6 +203,23 @@ function cookiesFromResponse(response) {
     if (match && match[2]) found[match[1]] = match[2];
   }
   return found;
+}
+
+/**
+ * Adds cookies that Discord has just set to a Cookie header ("a=1; b=2").
+ * A cookie with the same name is replaced; the others are kept as they were.
+ */
+function mergeCookieHeader(header, fresh = {}) {
+  const jar = new Map();
+  for (const part of String(header || '').split(';')) {
+    const separator = part.indexOf('=');
+    const name = part.slice(0, separator).trim();
+    if (separator > 0 && name) jar.set(name, part.slice(separator + 1).trim());
+  }
+  for (const [name, value] of Object.entries(fresh || {})) {
+    if (name && value) jar.set(name, String(value));
+  }
+  return [...jar].map(([name, value]) => `${name}=${value}`).join('; ');
 }
 
 /** Hour of the day, with minutes as a fraction, on the clock of a time zone (server clock if unknown). */
@@ -542,6 +586,19 @@ class AccountSessionContextStore {
   }
 }
 
+/** The device an account gets from the catalog: the same for the same account, every time. */
+function pickCatalogEntry(catalog, accountKey, profileId) {
+  const digest = hashKey(accountKey);
+  const base =
+    catalog.find((entry) => entry.id === profileId) ||
+    catalog[parseInt(digest.slice(0, 8), 16) % catalog.length];
+  const picked = { ...base };
+  // إزاحة بسيطة في رقم البناء لكل حساب لإضفاء تباين طفيف ومتسق
+  const buildOffset = parseInt(digest.slice(8, 12), 16) % 250;
+  picked.clientBuildNumber = (Number(picked.clientBuildNumber) || 348920) + buildOffset;
+  return picked;
+}
+
 class ClientProfileStore {
   constructor(options = {}) {
     this.filePath =
@@ -584,15 +641,7 @@ class ClientProfileStore {
   }
 
   _pickCatalogEntry(accountKey, profileId) {
-    const digest = hashKey(accountKey);
-    const base =
-      this.catalog.find((entry) => entry.id === profileId) ||
-      this.catalog[parseInt(digest.slice(0, 8), 16) % this.catalog.length];
-    const picked = { ...base };
-    // إزاحة بسيطة في رقم البناء لكل حساب لإضفاء تباين طفيف ومتسق
-    const buildOffset = parseInt(digest.slice(8, 12), 16) % 250;
-    picked.clientBuildNumber = (Number(picked.clientBuildNumber) || 348920) + buildOffset;
-    return picked;
+    return pickCatalogEntry(this.catalog, accountKey, profileId);
   }
 
   _normalizeStoredProfile(profile) {
@@ -618,6 +667,31 @@ class ClientProfileStore {
     return profile;
   }
 
+  /**
+   * A saved device keeps its identity, but its versions follow the catalog: a browser
+   * updates itself, so an old version number is the odd one out. A device whose
+   * catalog entry no longer exists gets a current one, and keeps its rhythm.
+   */
+  _refreshStoredDevice(profile, accountKey) {
+    const entry = this.catalog.find((item) => item.id === profile.profileId);
+    if (!entry) {
+      const { id, ...device } = this._pickCatalogEntry(String(accountKey || '').trim() || DEFAULT_ACCOUNT_KEY);
+      const kept = { keyHash: profile.keyHash, createdAt: profile.createdAt, lastUsedAt: profile.lastUsedAt, rhythm: profile.rhythm };
+      for (const name of Object.keys(profile)) delete profile[name];
+      Object.assign(profile, kept, { profileId: id, ...device, deviceRefreshedAt: new Date().toISOString() });
+      return true;
+    }
+    let changed = false;
+    for (const field of ['browserVersion', 'browserUserAgent', 'clientVersion']) {
+      if (entry[field] !== undefined && profile[field] !== entry[field]) {
+        profile[field] = entry[field];
+        changed = true;
+      }
+    }
+    if (changed) profile.versionsSyncedAt = new Date().toISOString();
+    return changed;
+  }
+
   getOrCreateProfile(accountKey, hints = {}) {
     const keyHash = accountStoreKey(accountKey);
     const now = new Date().toISOString();
@@ -627,6 +701,7 @@ class ClientProfileStore {
       this.profiles[keyHash] = { keyHash, profileId: id, ...device, createdAt: now, lastUsedAt: now };
     } else {
       this._normalizeStoredProfile(this.profiles[keyHash]);
+      this._refreshStoredDevice(this.profiles[keyHash], accountKey);
       this.profiles[keyHash].lastUsedAt = now;
     }
     this._save();
@@ -905,9 +980,27 @@ class HumanBehaviorSimulator {
     this.profileStore._save();
   }
 
-  /** The time zone of the account's simulated device, or null if it has no device yet. */
+  /** Writes every account's rhythm now, so a clean shutdown loses none of the last 30 seconds. */
+  flushRhythms() {
+    let wrote = false;
+    for (const [key, state] of this.accountStates) {
+      const record = this.profileStore.profiles?.[key];
+      if (!record) continue;
+      state.savedAt = Date.now();
+      record.rhythm = { sessionStartedAt: state.sessionStartedAt, lastStepAt: state.lastStepAt };
+      wrote = true;
+    }
+    if (wrote) this.profileStore._save();
+  }
+
+  /**
+   * The time zone of the account's simulated device. An account without a device yet
+   * gets the zone its device would get, so it never follows the server's clock.
+   */
   _timeZoneFor(accountKey) {
-    return this.profileStore.profiles?.[accountStoreKey(accountKey)]?.timezone || null;
+    const saved = this.profileStore.profiles?.[accountStoreKey(accountKey)]?.timezone;
+    if (saved) return saved;
+    return pickCatalogEntry(this.profileStore.catalog || PROFILE_CATALOG, String(accountKey || '').trim() || DEFAULT_ACCOUNT_KEY).timezone || null;
   }
 
   renameAccount(oldAccountKey, newAccountKey) {
@@ -1018,6 +1111,9 @@ function createHumanBehaviorSuite(options = {}) {
     buildSecChUaHeaders,
     buildAcceptLanguage,
     cookiesFromResponse,
+    mergeCookieHeader,
+    catalogVersionAgeDays,
+    catalogVersionWarning,
   };
 }
 
@@ -1039,4 +1135,7 @@ module.exports = {
   buildSecChUaHeaders,
   buildAcceptLanguage,
   cookiesFromResponse,
+  mergeCookieHeader,
+  catalogVersionAgeDays,
+  catalogVersionWarning,
 };

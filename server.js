@@ -102,7 +102,7 @@ const MEDIA_RETRY_STATE_FILE = path.join(DATA_DIR, 'media-retry-state.json');
 const PORTABLE_BACKUP_FILE = path.join(DATA_DIR, 'voice-studio-portable-backup.json');
 const PORTABLE_BACKUP_MARKER = path.join(DATA_DIR, '.voice-studio-portable-backup-applied');
 fs.mkdirSync(DATA_DIR, { recursive: true });
-const { createHumanBehaviorSuite, cookiesFromResponse } = require('./humanBehaviorModule');
+const { createHumanBehaviorSuite, cookiesFromResponse, catalogVersionWarning } = require('./humanBehaviorModule');
 const humanSuite = createHumanBehaviorSuite({
   dataDir: DATA_DIR,
   filePath: path.join(DATA_DIR, 'discord-client-profiles.json'),
@@ -484,8 +484,16 @@ function removeAccountRecordByName(records, name) {
   }
   return removed;
 }
+/**
+ * A name of exactly 16 hex characters has the shape of a key the device store makes for an
+ * unnamed account. Such a name would share that key, so it gets a suffix instead.
+ */
+function safeAccountName(name) {
+  const text = String(name || '').trim().slice(0, 48);
+  return /^[a-f0-9]{16}$/i.test(text) ? `${text} account` : text;
+}
 function uniqueSavedAccountName(preferredName, token) {
-  const base = String(preferredName || 'account').trim().slice(0, 48) || 'account';
+  const base = safeAccountName(preferredName || 'account') || 'account';
   const tokenKey = String(token || '').trim().toLowerCase();
   const conflicts = (candidate) => {
     const key = findCaseInsensitiveKey(savedAccountRecords, candidate);
@@ -4628,6 +4636,34 @@ function requestTokenOwner(token, clientOptions) {
     signal: AbortSignal.timeout(DISCORD_PREFLIGHT_TIMEOUT_MS),
   });
 }
+const DISCORD_PAGE_TIMEOUT_MS = 8_000;
+/**
+ * Loads Discord's login page once, as a browser does before its first API call, and
+ * keeps the cookies Discord sets there with the account's device. If the page cannot
+ * be loaded the login goes on without them: the token check does not depend on them.
+ */
+async function warmUpDiscordCookies(accountName) {
+  const headers = humanSuite.profiles.makeClientOptions(accountName, {}).http?.headers || {};
+  const pageHeaders = {
+    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    ...(headers['User-Agent'] ? { 'User-Agent': headers['User-Agent'] } : {}),
+    ...(headers['accept-language'] ? { 'Accept-Language': headers['accept-language'] } : {}),
+    ...(headers.Cookie ? { Cookie: headers.Cookie } : {}),
+  };
+  try {
+    const response = await fetch('https://discord.com/login', {
+      headers: pageHeaders,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(DISCORD_PAGE_TIMEOUT_MS),
+    });
+    const fresh = cookiesFromResponse(response);
+    if (Object.keys(fresh).length > 0) humanSuite.profiles.updateAccountCookies(accountName, fresh);
+    await response.body?.cancel?.();
+    return fresh;
+  } catch {
+    return {};
+  }
+}
 const UNCONFIRMED_REFUSAL = 'رفض Discord التوكن مرة ولم يؤكد الرفض';
 /**
  * An account whose token Discord refuses is removed at once, and that cannot be
@@ -5657,7 +5693,7 @@ function normalizeConnectedAccountNames() {
   let changed = false;
   for (const [oldName, entry] of [...clients.entries()]) {
     if (!/^account-\d+$/i.test(oldName)) continue;
-    const preferred = String(entry.client?.user?.globalName || entry.client?.user?.username || entry.client?.user?.tag || entry.client?.user?.id || '').trim().slice(0, 48);
+    const preferred = safeAccountName(entry.client?.user?.globalName || entry.client?.user?.username || entry.client?.user?.tag || entry.client?.user?.id || '');
     if (!preferred || preferred === oldName || [...clients.keys()].some((name) => name !== oldName && name.toLocaleLowerCase() === preferred.toLocaleLowerCase())) continue;
     // The rename is cosmetic, so wait until nothing is running under the old name.
     if (accountHasWorkInProgress(oldName)) continue;
@@ -5683,7 +5719,8 @@ function connectionConflict(message) {
 }
 async function connectOne(token, name) {
   if (typeof token !== 'string' || !token.trim()) throw new Error('A Discord token is required');
-  let finalName = String(name || '').trim().slice(0, 48);
+  const rawName = String(name || '').trim().slice(0, 48);
+  let finalName = safeAccountName(rawName);
   const normalizedToken = token.trim();
   const tokenConnectionKey = connectionTokenKey(normalizedToken);
   const requestedNameKey = finalName.toLocaleLowerCase();
@@ -5700,7 +5737,9 @@ async function connectOne(token, name) {
   connectingTokens.add(tokenConnectionKey);
   if (requestedNameKey) connectingAccountNames.add(requestedNameKey);
   const profileAccountName = finalName || hashSecret(tokenConnectionKey).slice(0, 16);
-  const clientOptions = humanSuite.profiles.makeClientOptions(
+  // A saved name that had the key shape was stored under that key: move its device first, so the account keeps it.
+  if (rawName && rawName !== finalName) humanSuite.renameAccount(rawName, finalName);
+  const buildClientOptions = () => humanSuite.profiles.makeClientOptions(
     profileAccountName,
     {
       checkUpdate: false,
@@ -5715,10 +5754,16 @@ async function connectOne(token, name) {
       rejectOnRateLimit: ({ method, route }) => method === 'post' && route.startsWith('/invites/'),
     }
   );
-  const client = new Client(clientOptions);
+  let client = null;
+  let clientOptions = null;
   try {
     await humanSuite.loginQueue.enqueue(
       async () => {
+        // A browser loads Discord's page before any API call, and Discord sets its cookies there.
+        // They are stored first, so the client built below sends them too.
+        await warmUpDiscordCookies(profileAccountName);
+        clientOptions = buildClientOptions();
+        client = new Client(clientOptions);
         // Validate through REST first. Revoked tokens fail here without allocating
         // a Gateway/WebSocket session, which is much cheaper during bulk restore.
         const response = await requestTokenOwner(normalizedToken, clientOptions);
@@ -5735,9 +5780,9 @@ async function connectOne(token, name) {
     // login() can fail before the client reaches the ready state. Always
     // destroy that partially-created client so failed attempts do not retain
     // Gateway listeners, sockets, timers, or caches in memory.
-    try { await client.destroy?.(); } catch {}
+    try { await client?.destroy?.(); } catch {}
     const wouldBeRemoved = discordErrorKind(error) === 'invalid-credential' && offlineSavedAccountName(null, normalizedToken);
-    if (wouldBeRemoved && !await refusalIsConfirmed(normalizedToken, clientOptions)) throw Object.assign(new Error(UNCONFIRMED_REFUSAL), { status: 503 });
+    if (wouldBeRemoved && !await refusalIsConfirmed(normalizedToken, clientOptions || buildClientOptions())) throw Object.assign(new Error(UNCONFIRMED_REFUSAL), { status: 503 });
     throw error;
   } finally {
     connectingTokens.delete(tokenConnectionKey);
@@ -5762,7 +5807,7 @@ async function connectOne(token, name) {
   if (!finalName || generatedAlias) {
     const discordName = client.user?.globalName || client.user?.username || client.user?.tag || client.user?.id;
     const previousName = finalName;
-    const preferredName = String(discordName || `account-${clients.size + 1}`).trim().slice(0, 48);
+    const preferredName = safeAccountName(discordName || `account-${clients.size + 1}`);
     if (generatedAlias && !renamePersistedAccount(previousName, preferredName)) {
       finalName = uniqueSavedAccountName(preferredName, normalizedToken);
       renamePersistedAccount(previousName, finalName);
@@ -8500,8 +8545,8 @@ app.use('/api', (error, _req, res, next) => {
 });
 app.get('/{*splat}', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 if (require.main === module) {
-  app.listen(PORT, '0.0.0.0', () => { console.log(`Voice Studio listening on http://localhost:${PORT}`); console.log(`[storage] dataDir=${DATA_DIR}; accountFile=${resolveDataFile('accounts.enc')}; activeTokensFile=${ACTIVE_TOKENS_FILE}; failedTokensFile=${FAILED_TOKENS_FILE}`); persistAccountSnapshots(); setInterval(() => { try { reconcileVoiceSessions(); } catch (error) { console.warn('[voice] session reconciliation failed:', error.message); } }, VOICE_RECONCILE_INTERVAL_MS).unref?.(); startVoiceWatchdog(); startupRestorePromise = restoreStartupState(); startupRestorePromise.catch((error) => console.warn('[restore] restore failed:', redact(error?.message || error))); });
-  const persistBeforeExit = () => { try { persistConnectedAccounts(); persistAccountSnapshots(); persistSessions(); persistAutomationTasks(); persistPlayingSessions(); } catch (error) { console.warn('[storage] final persistence failed:', error.message); } };
+  app.listen(PORT, '0.0.0.0', () => { console.log(`Voice Studio listening on http://localhost:${PORT}`); console.log(`[storage] dataDir=${DATA_DIR}; accountFile=${resolveDataFile('accounts.enc')}; activeTokensFile=${ACTIVE_TOKENS_FILE}; failedTokensFile=${FAILED_TOKENS_FILE}`); const versionWarning = catalogVersionWarning(); if (versionWarning) console.warn(`[devices] ${versionWarning}`); persistAccountSnapshots(); setInterval(() => { try { reconcileVoiceSessions(); } catch (error) { console.warn('[voice] session reconciliation failed:', error.message); } }, VOICE_RECONCILE_INTERVAL_MS).unref?.(); startVoiceWatchdog(); startupRestorePromise = restoreStartupState(); startupRestorePromise.catch((error) => console.warn('[restore] restore failed:', redact(error?.message || error))); });
+  const persistBeforeExit = () => { try { humanSuite.behavior.flushRhythms(); } catch {} try { persistConnectedAccounts(); persistAccountSnapshots(); persistSessions(); persistAutomationTasks(); persistPlayingSessions(); } catch (error) { console.warn('[storage] final persistence failed:', error.message); } };
   process.once('SIGTERM', () => { persistBeforeExit(); process.exit(0); });
   process.once('SIGINT', () => { persistBeforeExit(); process.exit(0); });
 }
@@ -8525,3 +8570,5 @@ Object.assign(module.exports, { removeAccountsOfRefusedToken, restoreStartupStat
 Object.assign(module.exports, { normalizeDiscordTokenInput, connectionTokenKey, formatDiscordConnectionError });
 Object.assign(module.exports, { watchdogRotation, wakePlaying, loginLibrarySupportsDave, waitForMediaSource, createAccountStreamer, closeStreamer, keyBelongsToAccount });
 Object.assign(module.exports, { listDataFiles, renameAccountRecordMap, removeAccountRecordByName, uniqueSavedAccountName, renamePersistedAccount, forgetPersistedAccount, persistConnectedAccounts, retryOfflineAccounts });
+
+Object.assign(module.exports, { safeAccountName, warmUpDiscordCookies });
