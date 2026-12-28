@@ -101,6 +101,11 @@ const MEDIA_LOG_FILE = path.join(DATA_DIR, 'media-events.log');
 const MEDIA_RETRY_STATE_FILE = path.join(DATA_DIR, 'media-retry-state.json');
 const PORTABLE_BACKUP_FILE = path.join(DATA_DIR, 'voice-studio-portable-backup.json');
 const PORTABLE_BACKUP_MARKER = path.join(DATA_DIR, '.voice-studio-portable-backup-applied');
+const PROFILE_ASSETS_DIR = path.join(DATA_DIR, 'profile-assets');
+const PROFILE_AVATARS_DIR = path.join(PROFILE_ASSETS_DIR, 'avatars');
+const PROFILE_BANNERS_DIR = path.join(PROFILE_ASSETS_DIR, 'banners');
+const PROFILE_INDEX_FILE = path.join(PROFILE_ASSETS_DIR, 'index.json');
+const PROFILE_ROTATION_FILE = path.join(PROFILE_ASSETS_DIR, 'rotation-state.json');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const { createHumanBehaviorSuite, cookiesFromResponse, fetchDiscordWebCookies, isReservedAccountName, loadCatalogOverride, PROFILE_CATALOG } = require('./humanBehaviorModule');
 const humanSuite = createHumanBehaviorSuite({
@@ -179,12 +184,12 @@ function appendEventLog(file, record) {
   fs.appendFileSync(file, line, { mode: 0o600 });
 }
 // The last records, oldest first. A line cut off by a crash is skipped.
-function readEventLog(file, count) {
+function readEventLog(file, count, bytes = 1024 * 1024) {
   let handle;
   try { handle = fs.openSync(file, 'r'); } catch { return []; }
   try {
     const { size } = fs.fstatSync(handle);
-    const buffer = Buffer.alloc(Math.min(size, 1024 * 1024));
+    const buffer = Buffer.alloc(Math.min(size, bytes));
     fs.readSync(handle, buffer, 0, buffer.length, size - buffer.length);
     return buffer.toString('utf8').split('\n').filter(Boolean).flatMap((line) => {
       try { return [JSON.parse(line)]; } catch { return []; }
@@ -195,7 +200,48 @@ function logMediaEvent(level, event, details = {}) {
   const record = { time: new Date().toISOString(), level, event, ...details };
   try { appendEventLog(MEDIA_LOG_FILE, record); } catch (error) { console.warn('[media-log] write failed:', error.message); }
   if (level === 'error') console.warn(`[media:${event}]`, details.error || details.stage || 'operation failed');
+  if (noteMediaOutcome(record)) emitLive('media.outcome', { account: record.account });
 }
+// The log has a dozen lines for one camera or screen share. The page shows what
+// became of it: did it work, if not why, and what does the server do next.
+const MEDIA_OUTCOMES_KEPT = 300;
+const mediaOutcomes = []; // oldest first; `times` counts the same outcome again and again
+let mediaOutcomeSequence = 0;
+/** Returns whether the outcomes changed. */
+function noteMediaOutcome({ time, event, account, guildId, channelId, mediaKind, ...details }) {
+  const last = () => mediaOutcomes.findLast((entry) => entry.account === account);
+  const add = (outcome, more) => {
+    const previous = last();
+    const kind = mediaKind || previous?.mediaKind;
+    if (!account || !kind) return false;
+    const repeated = previous?.outcome === outcome && previous.mediaKind === kind && previous.error === more.error
+      && (outcome === 'started' || previous.channelId === channelId);
+    if (repeated) mediaOutcomes.splice(mediaOutcomes.indexOf(previous), 1);
+    mediaOutcomes.push({ id: ++mediaOutcomeSequence, time, account, guildId, channelId, mediaKind: kind, outcome, times: repeated ? previous.times + 1 : 1, ...more });
+    if (mediaOutcomes.length > MEDIA_OUTCOMES_KEPT) mediaOutcomes.shift();
+    return true;
+  };
+  const problem = (outcome, error = details.error) => add(outcome, { error: redact(error || 'Media transport failed').slice(0, 300) });
+  switch (event) {
+    case 'media.ready': return add('started', { durationMs: details.durationMs });
+    case 'media.queue_complete': return !details.ok && !details.cancelled && !details.notTried && problem('failed');
+    // One that ends before it was live is a failed start, which is logged as well.
+    case 'media.runtime_failed':
+    case 'stream.runtime_failed': return details.live !== false && problem('interrupted');
+    case 'watchdog.media_repair': return problem('interrupted', 'The regular check found that it had stopped');
+    // What the server does next is logged right after the problem.
+    case 'media.restart_scheduled':
+    case 'media.automatic_recovery_paused': {
+      const entry = last();
+      if (!entry?.error || !(Date.parse(time) - Date.parse(entry.time) < 5000)) return false;
+      if (event === 'media.restart_scheduled') entry.nextTryMs ??= details.delayMs;
+      else entry.paused = true;
+      return true;
+    }
+    default: return false;
+  }
+}
+for (const record of readEventLog(MEDIA_LOG_FILE, Infinity, MAX_EVENT_LOG_BYTES)) if (record?.event) noteMediaOutcome(record);
 function safeErrorSummary(error) {
   const source = error && typeof error === 'object' ? error : { message: String(error ?? 'Unknown error') };
   const summary = {
@@ -268,34 +314,82 @@ function decryptAccountPayload(contents) {
   } catch {}
   return false;
 }
+const sha256 = (contents) => crypto.createHash('sha256').update(contents).digest('hex');
+// Everything that a move to another server needs, also of accounts that are not
+// connected now. The page names what is not in it: the logs, the binding of the
+// client's device and the device data of the accounts.
 function portableBackupPayload() {
-  const accounts = cleanAccountRecords([...clients.entries()].map(([name, entry]) => ({ name, token: entry.token, savedAt: entry.savedAt })));
-  if (!accounts.length) throw new Error('Connect the accounts you want to migrate before creating a portable backup');
-  const activeNames = new Set(accounts.map((account) => account.name.toLocaleLowerCase()));
-  const data = new Map();
-  data.set('accounts.enc', Buffer.from(encryptedRecordsText(accounts)));
-  const savedVoiceSessions = [...voiceSessions.values()].filter((session) => activeNames.has(String(session.name || '').toLocaleLowerCase()));
-  data.set('voice-sessions.json', Buffer.from(JSON.stringify(savedVoiceSessions, null, 2)));
-  const savedTasks = loadAutomationTasks();
-  const retainTaskAccounts = (items) => items.flatMap((task) => {
-    const accountsForTask = (Array.isArray(task.accounts) ? task.accounts : []).filter((name) => activeNames.has(String(name).toLocaleLowerCase()));
-    return accountsForTask.length ? [{ ...task, accounts: accountsForTask }] : [];
+  const accounts = allAccountRecords();
+  if (!accounts.length) throw new Error('There are no saved accounts to back up yet');
+  // The task file is complete at any time, also while the app is still starting.
+  const tasks = loadAutomationTasks();
+  delete tasks.pendingVoiceLeaves; // On the new server every account starts outside its room.
+  const contents = {
+    'accounts.enc': encryptedRecordsText(accounts),
+    'voice-sessions.json': JSON.stringify(savedVoiceSessions(), null, 2),
+    'automation-tasks.json': JSON.stringify({ version: 1, ...tasks, savedAt: Date.now() }, null, 2),
+    'playing-sessions.json': JSON.stringify([...playingSessions.values()].map(({ timer, running, ...session }) => session), null, 2),
+  };
+  const files = Object.entries(contents).map(([name, text]) => {
+    const data = Buffer.from(text);
+    return { name, data: data.toString('base64'), sha256: sha256(data) };
   });
-  const rotationsBackup = retainTaskAccounts(savedTasks.rotations);
-  const stateCyclesBackup = retainTaskAccounts(savedTasks.stateCycles);
-  const retainedTaskIds = new Set([...rotationsBackup, ...stateCyclesBackup].map((task) => String(task.id)));
-  const timedOverrideBackup = savedTasks.timedRoomOverride ? {
-    ...savedTasks.timedRoomOverride,
-    accounts: (savedTasks.timedRoomOverride.accounts || []).filter((name) => activeNames.has(String(name).toLocaleLowerCase())),
-    tasks: (savedTasks.timedRoomOverride.tasks || []).filter((task) => activeNames.has(String(task.account).toLocaleLowerCase()) && retainedTaskIds.has(String(task.taskId))),
-  } : null;
-  const exportedUsers = new Set([...clients.values()].map((entry) => String(entry.client?.user?.id || '')));
-  const roomsBeforeOffBackup = savedTasks.roomsBeforeOff.filter((room) => exportedUsers.has(String(room.userId)));
-  data.set('automation-tasks.json', Buffer.from(JSON.stringify({ version: 1, rotations: rotationsBackup, stateCycles: stateCyclesBackup, roomsBeforeOff: roomsBeforeOffBackup, timedRoomOverride: timedOverrideBackup, savedAt: Date.now() }, null, 2)));
-  const savedPlayingSessions = [...playingSessions.values()].filter((session) => activeNames.has(String(session.account || '').toLocaleLowerCase())).map(({ timer, running, ...session }) => session);
-  data.set('playing-sessions.json', Buffer.from(JSON.stringify(savedPlayingSessions, null, 2)));
-  const files = [...data.entries()].map(([name, contents]) => ({ name, data: contents.toString('base64'), sha256: crypto.createHash('sha256').update(contents).digest('hex') }));
   return { format: 'voice-studio-portable-backup', version: 1, createdAt: new Date().toISOString(), files };
+}
+/** The profile images that can go into a backup, and how many files are gone from the disk. */
+function profileImagesForBackup() {
+  const index = loadProfileIndex();
+  const images = [];
+  let lost = 0;
+  for (const kind of ['avatars', 'banners']) {
+    for (const item of index[kind]) {
+      const file = path.basename(String(item?.filename || ''));
+      try { images.push({ kind, file, bytes: fs.statSync(path.join(PROFILE_ASSETS_DIR, kind, file)).size }); } catch { lost += 1; }
+    }
+  }
+  return { index, images, lost };
+}
+function portableBackupSummary() {
+  const accounts = allAccountRecords();
+  const tasks = loadAutomationTasks();
+  const { images, lost } = profileImagesForBackup();
+  return {
+    accounts: accounts.length,
+    offline: accounts.filter(({ name }) => !clients.has(name)).length,
+    tasks: tasks.rotations.length + tasks.stateCycles.length,
+    playing: playingSessions.size,
+    images: { count: images.length, bytes: images.reduce((sum, image) => sum + image.bytes, 0), lost },
+    accountsUnreadable: accountStoreUnreadable,
+    // The new server opens the accounts only with the same value.
+    key: process.env.DATA_ENCRYPTION_KEY ? 'DATA_ENCRYPTION_KEY' : process.env.APP_PASSWORD ? 'APP_PASSWORD' : null,
+  };
+}
+// The first line holds everything except the images. These follow one per line, so
+// that neither the export nor the import has all of them in memory.
+async function writePortableBackup(res, withImages) {
+  const backup = portableBackupPayload();
+  const { index, images } = withImages ? profileImagesForBackup() : { images: [] };
+  const stamp = backup.createdAt.replace(/[:.]/g, '-');
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="voice-studio-backup-${stamp}.json"`);
+  res.setHeader('Cache-Control', 'no-store');
+  if (!images.length) return res.end(JSON.stringify(backup));
+  const write = (text) => (res.write(text) || res.destroyed ? null : new Promise((resolve) => {
+    const go = () => { res.off('drain', go); res.off('close', go); resolve(); };
+    res.on('drain', go);
+    res.on('close', go);
+  }));
+  await write(`${JSON.stringify({ ...backup, profile: { index, rotation: profileRotationState } }).slice(0, -1)},"images":[`);
+  let first = true;
+  for (const { kind, file } of images) {
+    if (res.destroyed) return undefined;
+    // An image that is deleted during the download is left out.
+    const contents = await fs.promises.readFile(path.join(PROFILE_ASSETS_DIR, kind, file)).catch(() => null);
+    if (!contents) continue;
+    await write(`${first ? '' : ','}\n${JSON.stringify({ kind, file, data: contents.toString('base64'), sha256: sha256(contents) })}`);
+    first = false;
+  }
+  return res.end('\n]}\n');
 }
 function nextImportedDataName(name, reserved = new Set()) {
   if (!fs.existsSync(path.join(DATA_DIR, name)) && !reserved.has(name)) return name;
@@ -330,6 +424,75 @@ function findPortableBackupFile() {
     return null;
   }
 }
+function* fileLines(file) {
+  const handle = fs.openSync(file, 'r');
+  try {
+    const chunk = Buffer.allocUnsafe(1024 * 1024);
+    let parts = [];
+    for (let size = fs.readSync(handle, chunk); size > 0; size = fs.readSync(handle, chunk)) {
+      let start = 0;
+      for (let end = chunk.indexOf(10); end >= 0 && end < size; end = chunk.indexOf(10, start)) {
+        parts.push(Buffer.from(chunk.subarray(start, end)));
+        yield Buffer.concat(parts).toString('utf8').trim();
+        parts = [];
+        start = end + 1;
+      }
+      parts.push(Buffer.from(chunk.subarray(start, size)));
+    }
+    yield Buffer.concat(parts).toString('utf8').trim();
+  } finally { fs.closeSync(handle); }
+}
+function fileHash(file) {
+  const hash = crypto.createHash('sha256');
+  const handle = fs.openSync(file, 'r');
+  try {
+    const chunk = Buffer.allocUnsafe(1024 * 1024);
+    for (let size = fs.readSync(handle, chunk); size > 0; size = fs.readSync(handle, chunk)) hash.update(chunk.subarray(0, size));
+  } finally { fs.closeSync(handle); }
+  return hash.digest('hex');
+}
+function* backupImages(file) {
+  let isHead = true;
+  for (const line of fileLines(file)) {
+    if (!isHead && line && line !== ']}') yield JSON.parse(line.replace(/,$/, ''));
+    isHead = false;
+  }
+}
+function readPortableBackup(file) {
+  const lines = fileLines(file);
+  const head = String(lines.next().value || '').replace(/^\uFEFF/, '');
+  lines.return();
+  if (head.endsWith('"images":[')) return { backup: JSON.parse(`${head}]}`), images: backupImages(file) };
+  // Without images, or changed by an editor: the usual JSON.
+  const backup = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trim());
+  return { backup, images: Array.isArray(backup?.images) ? backup.images : [] };
+}
+// The accounts are in place by now. An image that is damaged is left out and does
+// not undo them.
+function importBackupImages(profile, images, recoveryDir) {
+  if (!profile?.index) return;
+  if (fs.existsSync(PROFILE_ASSETS_DIR)) {
+    fs.mkdirSync(recoveryDir, { recursive: true, mode: 0o700 });
+    fs.renameSync(PROFILE_ASSETS_DIR, path.join(recoveryDir, 'profile-assets'));
+  }
+  fs.mkdirSync(PROFILE_AVATARS_DIR, { recursive: true });
+  fs.mkdirSync(PROFILE_BANNERS_DIR, { recursive: true });
+  const imported = { avatars: new Set(), banners: new Set() };
+  try {
+    for (const { kind, file, data, sha256: hash } of images) {
+      const contents = Buffer.from(String(data || ''), 'base64');
+      if (!Object.hasOwn(imported, kind) || !/^[\w-]+\.(?:png|jpg|gif|webp)$/.test(String(file)) || sha256(contents) !== hash) continue;
+      fs.writeFileSync(path.join(PROFILE_ASSETS_DIR, kind, file), contents, { mode: 0o600 });
+      imported[kind].add(file);
+    }
+  } catch (error) { console.warn('[storage] the images of the backup could not be read to the end:', error.message); }
+  const wanted = Object.fromEntries(Object.keys(imported).map((kind) => [kind, Array.isArray(profile.index[kind]) ? profile.index[kind] : []]));
+  const index = Object.fromEntries(Object.entries(wanted).map(([kind, items]) => [kind, items.filter((item) => imported[kind].has(item?.filename))]));
+  fs.writeFileSync(PROFILE_INDEX_FILE, JSON.stringify({ version: 1, ...index, updatedAt: Date.now() }, null, 2), { mode: 0o600 });
+  if (profile.rotation) fs.writeFileSync(PROFILE_ROTATION_FILE, JSON.stringify(profile.rotation, null, 2), { mode: 0o600 });
+  const total = (lists) => lists.avatars.length + lists.banners.length;
+  console.log(`[storage] imported ${total(index)} of ${total(wanted)} profile images from the backup`);
+}
 function consumePortableBackup() {
   const importFile = findPortableBackupFile();
   if (!importFile) {
@@ -337,28 +500,27 @@ function consumePortableBackup() {
     return;
   }
   try {
-    const source = fs.readFileSync(importFile);
-    const sourceHash = crypto.createHash('sha256').update(source).digest('hex');
+    const sourceHash = fileHash(importFile);
     try { if (fs.readFileSync(PORTABLE_BACKUP_MARKER, 'utf8').trim() === sourceHash) return; } catch {}
-    const backup = JSON.parse(source.toString('utf8').replace(/^\uFEFF/, '').trim());
+    const { backup, images } = readPortableBackup(importFile);
     if (backup?.format !== 'voice-studio-portable-backup' || backup.version !== 1 || !Array.isArray(backup.files) || !backup.files.length || backup.files.length > 100) {
       throw new Error('Unsupported or invalid portable backup format');
     }
     const decoded = backup.files.map((item) => {
       const name = String(item?.name || '');
-      if (name !== path.basename(name) || name.includes('\\') || !isPortableDataName(name) || typeof item.data !== 'string' || item.data.length > 1_400_000) throw new Error('Backup contains an invalid file entry');
+      if (name !== path.basename(name) || name.includes('\\') || !isPortableDataName(name) || typeof item.data !== 'string' || item.data.length > 28_000_000) throw new Error('Backup contains an invalid file entry');
       const contents = Buffer.from(item.data, 'base64');
-      if (contents.toString('base64') !== item.data || crypto.createHash('sha256').update(contents).digest('hex') !== item.sha256) throw new Error(`Backup integrity check failed for ${name}`);
+      if (contents.toString('base64') !== item.data || sha256(contents) !== item.sha256) throw new Error(`Backup integrity check failed for ${name}`);
       if (name.toLowerCase().startsWith('accounts.enc') && !decryptAccountPayload(contents)) throw new Error('The backup account file cannot be decrypted with this deployment DATA_ENCRYPTION_KEY/APP_PASSWORD');
       if (!name.toLowerCase().startsWith('accounts.enc')) JSON.parse(contents.toString('utf8').replace(/^\uFEFF/, '').trim());
       return { name, contents };
     });
     const previousFiles = PORTABLE_DATA_NAMES.flatMap((fileName) => listDataFiles(fileName));
-    const recoveryDir = previousFiles.length ? path.join(DATA_DIR, `.pre-portable-import-${Date.now()}`) : null;
+    const recoveryDir = path.join(DATA_DIR, `.pre-portable-import-${Date.now()}`);
     const moved = [];
     const imported = [];
     try {
-      if (recoveryDir) {
+      if (previousFiles.length) {
         fs.mkdirSync(recoveryDir, { mode: 0o700 });
         for (const file of previousFiles) {
           const savedPath = path.join(recoveryDir, file.name);
@@ -386,6 +548,8 @@ function consumePortableBackup() {
       }
       throw error;
     }
+    try { importBackupImages(backup.profile, images, recoveryDir); }
+    catch (error) { console.warn('[storage] the profile images of the backup were not imported:', error.message); }
   } catch (error) {
     console.warn(`[storage] portable backup ${path.basename(importFile)} was not imported:`, error.message);
   }
@@ -570,19 +734,23 @@ function loadAccounts(dataDir = DATA_DIR) {
   console.warn(`[accounts] saved accounts could not be restored from ${candidates.map((file) => path.basename(file)).join(', ')}: ${lastError?.message || 'unknown encryption or JSON error'}`);
   return [];
 }
+/** Every saved account, with the current name and token of the connected ones. */
+function allAccountRecords() {
+  const merged = new Map(savedAccountRecords);
+  for (const [name, entry] of clients.entries()) {
+    const previousName = findCaseInsensitiveKey(merged, name);
+    if (previousName) merged.delete(previousName);
+    merged.set(name, { name, token: entry.token, savedAt: entry.savedAt || Date.now() });
+  }
+  return cleanAccountRecords([...merged.values()]);
+}
 function persistConnectedAccounts(dataDir = DATA_DIR) {
   if (accountStoreUnreadable) {
     console.warn('[accounts] refusing to overwrite encrypted account files that could not be read; correct the data directory or encryption key first');
     return false;
   }
   try {
-    const merged = new Map(savedAccountRecords);
-    for (const [name, entry] of clients.entries()) {
-      const previousName = findCaseInsensitiveKey(merged, name);
-      if (previousName) merged.delete(previousName);
-      merged.set(name, { name, token: entry.token, savedAt: entry.savedAt || Date.now() });
-    }
-    const records = cleanAccountRecords([...merged.values()]);
+    const records = allAccountRecords();
     savedAccountRecords = new Map(records.map((item) => [item.name, item]));
     const accountFile = dataDir === DATA_DIR ? ACCOUNT_FILE : path.join(dataDir, 'accounts.enc');
     const readableFile = dataDir === DATA_DIR ? ACCOUNT_JSON_FILE : path.join(dataDir, 'accounts.json');
@@ -1058,6 +1226,7 @@ function randomStateIndex(states, previous = -1) {
   const choices = Array.from({ length: count }, (_, index) => index).filter((index) => index !== previous);
   return choices[Math.floor(Math.random() * choices.length)];
 }
+const sameVoiceState = (a, b) => ['selfMute', 'selfDeaf', 'selfVideo', 'selfStream'].every((key) => !!a?.[key] === !!b?.[key]);
 function nextStateIndex(states, history = []) {
   const count = Array.isArray(states) ? states.length : 0;
   if (!count) return 0;
@@ -1330,7 +1499,20 @@ function cleanPlayingSteps(steps) {
   return steps.map((step) => { const button = String(step?.button || '').trim().slice(0, 80); return { button, buttons: button.split(/[|,]/).map((item) => item.trim()).filter(Boolean).slice(0, 10), messageId: String(step?.messageId || '').trim().slice(0, 40), customId: String(step?.customId || '').trim().slice(0, 100), phrase: String(step?.phrase || '').trim().slice(0, 500) }; }).filter((step) => step.button).slice(0, 30);
 }
 function playingKey(account) { return String(account || ''); }
-function playingIntervalMs(value) { return Math.max(1500, Math.min(24 * 60 * 60 * 1000, Number(value) || 5000)); }
+// New and edited messages wake a session at once (wakePlaying). The interval is only
+// the check for older messages, and each check is a request to Discord.
+const PLAYING_DEFAULT_INTERVAL_MS = 60_000;
+// Version 2: the check is made every minute; before it was every 5 seconds.
+const PLAYING_SETUP_VERSION = 2;
+// The wait before the next button that is already there, in the same message.
+const PLAYING_NEXT_BUTTON_MS = 5000;
+function playingIntervalMs(value) { return Math.max(1500, Math.min(24 * 60 * 60 * 1000, Number(value) || PLAYING_DEFAULT_INTERVAL_MS)); }
+// A setup that still has the old default gets the new one, once. Whoever chooses
+// 5 seconds after that keeps them.
+function savedPlayingIntervalMs(saved) {
+  const hasOldDefault = Number(saved.intervalMs) === 5000 && !(Number(saved.version) >= PLAYING_SETUP_VERSION);
+  return playingIntervalMs(hasOldDefault ? PLAYING_DEFAULT_INTERVAL_MS : saved.intervalMs);
+}
 function pickPlayingPhrase(value) {
   const choices = String(value || '').split('|').map((item) => item.trim()).filter(Boolean);
   return choices.length ? choices[Math.floor(Math.random() * choices.length)] : '';
@@ -1399,13 +1581,13 @@ async function dispatchPlayingButton(message, customId, details, canContinue = (
   if (response.error) { const error = response.error.message || String(response.error); const rateLimited = response.error.status === 429 || /429|rate.?limit|too many requests/i.test(error); logPlayingEvent(rateLimited ? 'safety.rate-limited' : 'button.click.failed', { ...details, error }); return { ok: false, skip: true, rateLimited, error }; }
   return { ok: true, responded: true };
 }
-// The first button of the message that the session has to press, if any.
-function matchPlayingButton(message, session) {
+// The buttons of the message that the session has to press.
+function matchPlayingButtons(message, session) {
+  const matches = [];
   for (const component of messageButtons(message)) {
     const customId = String(component.customId ?? component.custom_id ?? '').trim();
     if (component.disabled || !customId) continue;
     const key = `${message.id}:${customId}`;
-    if (key === session.lastActionKey) continue;
     const label = componentLabel(component);
     const rawLabel = component?.label || component?.data?.label || '';
     const normalizedLabel = normalizePlayingButton(label);
@@ -1418,10 +1600,12 @@ function matchPlayingButton(message, session) {
       const requested = (step.buttons || [step.button]).map(normalizePlayingButton).filter(Boolean);
       return requested.some((wanted) => normalizedRawLabel === wanted || normalizedLabel === wanted || labelWithoutLeadingEmoji === wanted);
     });
-    if (stepIndex >= 0) return { message, customId, key, label, step: session.steps[stepIndex], stepIndex };
+    if (stepIndex >= 0) matches.push({ message, customId, key, label, step: session.steps[stepIndex], stepIndex });
   }
-  return null;
+  return matches;
 }
+// The same button is never pressed twice in a row.
+const isNextPlayingButton = ({ key }, session) => key !== session.lastActionKey;
 async function findAnyPlayingButton(channel, session, canContinue = () => true) {
   if (!canContinue()) return null;
   await waitForDiscordRequestSlot();
@@ -1435,8 +1619,11 @@ async function findAnyPlayingButton(channel, session, canContinue = () => true) 
   const sameMessage = session.lastMessageId ? entries.filter((message) => String(message.id) === String(session.lastMessageId)) : [];
   const orderedMessages = [...candidates, ...sameMessage.filter((message) => !candidates.includes(message))];
   for (const message of orderedMessages) {
-    const found = matchPlayingButton(message, session);
-    if (found) return found;
+    const buttons = matchPlayingButtons(message, session).filter(({ key }) => !session.pressedKeys?.includes(key));
+    const next = buttons.find((button) => isNextPlayingButton(button, session));
+    if (!next) continue;
+    session.moreButtons = buttons.length > 1;
+    return next;
   }
   return null;
 }
@@ -1498,7 +1685,8 @@ async function sendPlayingPhrase(session, canContinue = () => true) {
 // Sessions with a new message to look at while they were still busy.
 const playingWakeups = new WeakSet();
 // Runs the session after delayMs, or after its start delay. From then on it runs
-// once per interval, and sooner when wakePlaying sees a button to press.
+// once per interval, and sooner when wakePlaying sees a button to press or the
+// message of the last button has another one for it.
 function schedulePlaying(session, delayMs = null) {
   const run = async () => {
     if (!session.active || !playingSessions.has(session.account)) return;
@@ -1510,9 +1698,10 @@ function schedulePlaying(session, delayMs = null) {
     // While the account is offline every interval fails the same way; the log has it once.
     const knownError = startedWith ? null : session.lastResult?.error;
     session.running = true;
+    session.moreButtons = false;
     try { session.status = 'running'; session.lastResult = await withAccountLock(session.account, () => sendPlayingPhrase(session, canContinue)); if (session.lastResult?.stopped || (knownError && session.lastResult?.error === knownError)) return; logPlayingEvent(session.lastResult.skipped ? 'action.skipped' : session.lastResult.ok ? 'action.completed' : session.lastResult.waiting ? 'action.waiting' : 'action.failed', { account: session.account, result: session.lastResult, step: session.steps[session.currentIndex % session.steps.length]?.button }); }
     catch (error) { session.lastResult = { ok: false, error: error.message || String(error) }; }
-    finally { session.running = false; if (session.lastResult?.fatal) { session.active = false; session.status = 'error'; logPlayingEvent('paused', { account: session.account, reason: session.lastResult.error }); } else if (session.lastResult?.waiting) session.status = 'waiting'; const cooldownMs = playingCooldownMs(session); if (session.active && Number(session.runToken || 0) === runToken) schedulePlaying(session, playingWakeups.delete(session) ? cooldownMs : Math.max(session.intervalMs, cooldownMs)); persistPlayingSessions(); }
+    finally { session.running = false; if (session.lastResult?.fatal) { session.active = false; session.status = 'error'; logPlayingEvent('paused', { account: session.account, reason: session.lastResult.error }); } else if (session.lastResult?.waiting) session.status = 'waiting'; schedulePlayingAfterRun(session, runToken); persistPlayingSessions(); }
   };
   clearTimeout(session.timer);
   session.runToken = Number(session.runToken || 0);
@@ -1521,6 +1710,16 @@ function schedulePlaying(session, delayMs = null) {
   session.nextAt = Date.now() + delay;
   session.timer = setTimeout(run, delay);
 }
+function schedulePlayingAfterRun(session, runToken) {
+  const goesOn = session.active && Number(session.runToken || 0) === runToken;
+  const more = goesOn && session.moreButtons;
+  // Each button of a message is pressed once before the first one gets its turn again.
+  session.pressedKeys = more ? [...(session.pressedKeys || []), session.lastActionKey] : [];
+  if (!goesOn) return;
+  const cooldownMs = playingCooldownMs(session);
+  const waitMs = more ? Math.min(PLAYING_NEXT_BUTTON_MS, session.intervalMs) : session.intervalMs;
+  schedulePlaying(session, playingWakeups.delete(session) ? cooldownMs : Math.max(waitMs, cooldownMs));
+}
 function playingCooldownMs(session) { return Math.max(0, (playingSafety.get(session.account) || 0) - Date.now()); }
 // Reacts to a new or edited message as soon as Discord sends it, so the interval
 // does not have to be short to be quick.
@@ -1528,16 +1727,25 @@ function wakePlaying(account, message) {
   const session = playingSessions.get(playingKey(account));
   // A session still waiting for its own start delay keeps it.
   if (!session?.active || session.startDelayMs > 0) return false;
-  if (String(message?.channelId || message?.channel?.id || '') !== String(session.channelId) || !matchPlayingButton(message, session)) return false;
+  if (String(message?.channelId || message?.channel?.id || '') !== String(session.channelId)) return false;
+  if (!matchPlayingButtons(message, session).some((button) => isNextPlayingButton(button, session))) return false;
+  runPlayingSoon(session);
+  return true;
+}
+function runPlayingSoon(session) {
   if (session.running) playingWakeups.add(session);
   else schedulePlaying(session, playingCooldownMs(session));
-  return true;
+}
+// Messages from the time without a connection do not come as events.
+function checkPlayingAfterConnect(account) {
+  const session = playingSessions.get(playingKey(account));
+  if (session?.active && !(session.startDelayMs > 0)) runPlayingSoon(session);
 }
 for (const saved of loadPlayingSessions()) {
   if (saved?.account && saved?.channelId && Array.isArray(saved.steps) && saved.steps.length) {
     // Restore the persisted state exactly. A manually stopped session must stay stopped
     // after a server restart; only an explicit Start/Restart action may activate it again.
-    const session = { ...saved, intervalMs: playingIntervalMs(saved.intervalMs), active: saved.active === true, running: false, timer: null, runToken: Number(saved.runToken || 0) };
+    const session = { ...saved, version: PLAYING_SETUP_VERSION, intervalMs: savedPlayingIntervalMs(saved), active: saved.active === true, running: false, timer: null, runToken: Number(saved.runToken || 0) };
     playingSessions.set(playingKey(session.account), session);
     if (session.active) {
       const savedNextAt = Number(session.nextAt);
@@ -1581,7 +1789,7 @@ async function addPlayingAccounts(sessionAccount, accounts) {
     // Copy the playbook, not the progress: which buttons were already used
     // belongs to the source account.
     const { scenarioName, guildId, channelId, channelName, steps, intervalMs } = source;
-    const session = { account, scenarioName, guildId, channelId, channelName, steps, intervalMs, active: !!source.active, status: source.active ? 'running' : 'saved', runToken: 1, currentIndex: 0, createdAt: Date.now(), updatedAt: Date.now(), timer: null, lastAction: null, lastResult: null };
+    const session = { version: PLAYING_SETUP_VERSION, account, scenarioName, guildId, channelId, channelName, steps, intervalMs, active: !!source.active, status: source.active ? 'running' : 'saved', runToken: 1, currentIndex: 0, createdAt: Date.now(), updatedAt: Date.now(), timer: null, lastAction: null, lastResult: null };
     playingSessions.set(account, session);
     if (session.active) schedulePlaying(session);
     results.push({ account, ok: true, active: session.active });
@@ -1659,6 +1867,7 @@ const channelMismatchLogs = new Map();
 const ownerMismatchLogs = new Map();
 const automationCommandLocks = new Map();
 const TIMED_ROOM_LIFECYCLE_LOCK = '__timed-room-lifecycle__';
+const MAX_TIMED_ROOM_MS = 24 * 60 * 60 * 1000;
 let timedRoomOverride = null;
 async function acquireAutomationCommandLock(name) {
   const key = String(name);
@@ -1677,6 +1886,11 @@ async function acquireAutomationCommandLocks(names) {
   for (const name of [...new Set(names.map(String))].sort()) releases.push(await acquireAutomationCommandLock(name));
   return () => { for (const release of releases.reverse()) release(); };
 }
+/** For starting and ending `time`: it concerns every account, so all of them must be known first. */
+async function acquireTimedRoomLocks() {
+  await startupRestorePromise?.catch(() => {});
+  return acquireAutomationCommandLocks([...clients.keys(), TIMED_ROOM_LIFECYCLE_LOCK]);
+}
 function rotationTasksForAccount(name) {
   return [...rotations.values()].filter((task) => task.active !== false && (task.accounts || []).includes(name));
 }
@@ -1685,12 +1899,12 @@ function timedRoomConflict(accounts, guildId, targetChannelId = null, allowSameR
   if (!session) return null;
   const blocked = [...new Set((accounts || []).map(String))].filter((name) => session.accounts.includes(name)
     && (session.finishing || !allowSameRoom || String(guildId || '') !== session.guildId || String(targetChannelId || '') !== session.channelId));
-  return blocked.length ? `الحسابات ${blocked.join(', ')} مقيدة بأمر time؛ استخدم time off أولًا` : null;
+  return blocked.length ? `الحسابات ${blocked.join(', ')} مقيدة بأمر time؛ أنهِ time أولًا` : null;
 }
 function timedRoomSnapshot() {
   if (!timedRoomOverride) return null;
-  const { guildId, channelId, accounts, endsAt } = timedRoomOverride;
-  return { guildId, channelId, accounts, endsAt };
+  const { guildId, channelId, accounts, endsAt, finishing } = timedRoomOverride;
+  return { guildId, channelId, accounts, endsAt, finishing: finishing === true };
 }
 function emitTimedRoom() { emitLive('timed-room.updated', { timedRoom: timedRoomSnapshot() }); }
 function timedRoomAccountLocked(name) {
@@ -1785,6 +1999,7 @@ function detachTimedRoomAccount(name) {
   emitTimedRoom();
   return true;
 }
+const timedRoomDurationError = (durationMs) => (durationMs >= 1000 && durationMs <= MAX_TIMED_ROOM_MS ? null : 'مدة time يجب أن تكون من ثانية إلى 24 ساعة');
 function parseTimedRoomCommand(command) {
   const value = String(command || '').trim().replace(/<#(\d{15,25})>/g, '$1');
   if (value.toLowerCase() === 'time off') return { ok: true, off: true };
@@ -1792,8 +2007,8 @@ function parseTimedRoomCommand(command) {
   if (!match) return { ok: false, error: 'استخدم: time 10m <room-id> أو time off' };
   const unitMs = { s: 1000, m: 60_000, h: 3_600_000 }[match[2].toLowerCase()];
   const durationMs = Number(match[1]) * unitMs;
-  if (durationMs < 1000 || durationMs > 24 * 60 * 60 * 1000) return { ok: false, error: 'مدة time يجب أن تكون من ثانية إلى 24 ساعة' };
-  return { ok: true, durationMs, channelId: match[3] };
+  const error = timedRoomDurationError(durationMs);
+  return error ? { ok: false, error } : { ok: true, durationMs, channelId: match[3] };
 }
 function resumeTimedRoomTasks(session, name = null) {
   for (const { task, account, wasPaused } of session.tasks) {
@@ -1864,6 +2079,7 @@ async function finishTimedRoomOverride(reason = 'expired') {
     // The timed room is over either way; `skipped` names who could not return.
     return { ok: true, skipped: failures, channelId: session.channelId };
   })();
+  emitTimedRoom();
   return session.finishPromise;
 }
 function scheduleTimedRoomEnd(session) {
@@ -1917,12 +2133,28 @@ function connectedTimedRoomAccounts() {
 async function startTimedRoomOverride(client, message, parsed) {
   if (!parsed.ok) return parsed;
   if (parsed.off) return finishTimedRoomOverride('manual-off');
-  // Whatever could not be restored at start-up shows below as a skipped account.
-  await startupRestorePromise?.catch(() => {});
-  if (timedRoomOverride) return { ok: false, error: 'يوجد مؤقت time نشط؛ استخدم time off أولًا' };
   const guildId = String(message.guild?.id || message.channel?.guild?.id || '');
   if (!guildId) return { ok: false, error: 'تعذر تحديد السيرفر من الرسالة' };
-  const { channelId, durationMs } = parsed;
+  return startTimedRoom(guildId, parsed.channelId, parsed.durationMs);
+}
+/** Adds this much to a running `time`. No more may be left than a new one could have. */
+function extendTimedRoom(durationMs) {
+  const session = timedRoomOverride;
+  if (!session || session.finishing) return { ok: false, error: 'لا يوجد مؤقت time نشط' };
+  const endsAt = session.endsAt + durationMs;
+  if (endsAt - Date.now() > MAX_TIMED_ROOM_MS) return { ok: false, error: 'لا يمكن أن يتجاوز المتبقي من time 24 ساعة' };
+  session.endsAt = endsAt;
+  scheduleTimedRoomEnd(session);
+  persistAutomationTasks();
+  emitTimedRoom();
+  logPlayingCommand('time_extended', { guildId: session.guildId, channelId: session.channelId, durationMs, endsAt });
+  return { ok: true, endsAt };
+}
+/** Gathers every account that can enter this room, and brings all of them back when the time is over. */
+async function startTimedRoom(guildId, channelId, durationMs) {
+  // Whatever could not be restored at start-up shows below as a skipped account.
+  await startupRestorePromise?.catch(() => {});
+  if (timedRoomOverride) return { ok: false, error: 'يوجد مؤقت time نشط؛ أنهِه أولًا' };
   // An account that cannot take part is left out and named; it does not stop the others.
   const skipped = [...savedAccountRecords.keys()].filter((name) => !getClient(name)).map((name) => ({ name, error: 'Account is not connected' }));
   const accounts = [];
@@ -2619,11 +2851,8 @@ async function handlePlayingDiscordCommand(client, message) {
   let releaseCommandLock = () => {};
   let result;
   try {
-    if (isTimedRoomCommand) {
-      // Every account must be known before the locks are taken.
-      await startupRestorePromise?.catch(() => {});
-      releaseCommandLock = await acquireAutomationCommandLocks([...clients.keys(), TIMED_ROOM_LIFECYCLE_LOCK]);
-    } else if (isSelfAutomationCommand) releaseCommandLock = await acquireAutomationCommandLock(rotationAccount);
+    if (isTimedRoomCommand) releaseCommandLock = await acquireTimedRoomLocks();
+    else if (isSelfAutomationCommand) releaseCommandLock = await acquireAutomationCommandLock(rotationAccount);
     logPlayingCommand('execution_started', { ...commandContext, account: rotationAccount, processingReactionAdded: !!processingReaction });
     try {
       // The account cannot react any more once it is disconnected.
@@ -2892,13 +3121,15 @@ function readPersistedSessions() {
   }
   return [...sessions.values()];
 }
-function persistSessions() {
-  const safe = [...voiceSessions.values()].map(({ name, guildId, channelId, selfMute, selfDeaf, selfVideo, selfStream }) => ({
+function savedVoiceSessions() {
+  return [...voiceSessions.values()].map(({ name, guildId, channelId, selfMute, selfDeaf, selfVideo, selfStream }) => ({
     name, guildId, channelId, selfMute: !!selfMute, selfDeaf: !!selfDeaf, selfVideo: !!selfVideo, selfStream: !!selfStream,
   }));
+}
+function persistSessions() {
   const temp = `${VOICE_STATE_FILE}.tmp`;
   try {
-    fs.writeFileSync(temp, JSON.stringify(safe, null, 2), { mode: 0o600 });
+    fs.writeFileSync(temp, JSON.stringify(savedVoiceSessions(), null, 2), { mode: 0o600 });
     fs.renameSync(temp, VOICE_STATE_FILE);
     return true;
   } catch (error) {
@@ -3062,8 +3293,7 @@ function scheduleMediaRecovery(name, target, reason) {
           persistSessions();
           if (liveCycle?.active) {
             const normalizedRequest = normalizeExclusiveVoiceState(requestedState);
-            const recoveredIndex = liveCycle.states?.findIndex((state) =>
-              ['selfMute', 'selfDeaf', 'selfVideo', 'selfStream'].every((key) => !!state?.[key] === !!normalizedRequest[key])) ?? -1;
+            const recoveredIndex = liveCycle.states?.findIndex((state) => sameVoiceState(state, normalizedRequest)) ?? -1;
             if (recoveredIndex >= 0) {
               recordSuccessfulCycleState(liveCycle, name, recoveredIndex, true);
               recordTaskResult(liveCycle, { name, ok: true, verifiedActive: true, recovered: true });
@@ -3873,7 +4103,7 @@ async function startBuiltInGoLive(name, guildId, session, mediaKind = 'go-live',
       const restartPrimaryMedia = (reason, error) => {
         if (syntheticStreams.get(name) !== active || active.restarting) return;
         active.restarting = true;
-        if (error) logMediaEvent('error', 'stream.runtime_failed', { account: name, guildId, channelId: session.channelId, error: error?.message || String(error) });
+        logMediaEvent('error', 'stream.runtime_failed', { account: name, guildId, channelId: session.channelId, mediaKind, live: active.live === true, error: error ? error.message || String(error) : 'It stopped by itself' });
         stopSyntheticStream(name, { silent: true, preserveRestartState: true });
         active.restarting = false;
         scheduleMediaRestart(name, active, reason, error || reason);
@@ -3885,6 +4115,7 @@ async function startBuiltInGoLive(name, guildId, session, mediaKind = 'go-live',
         : { selfMute: !!session.selfMute, selfDeaf: false, selfVideo: false, selfStream: true }, 3000);
       if (!confirmed.ok) throw new Error(confirmed.error || `Discord did not confirm ${mediaKind === 'camera' ? 'Camera' : 'Go Live'} state`);
       if (mediaKind === 'camera') await waitForPrimaryVideoReady(connection, dispatcher);
+      active.live = true;
       return { ok: true };
     } catch (error) {
       // Gateway confirmation may time out after Discord already accepted the
@@ -3892,6 +4123,7 @@ async function startBuiltInGoLive(name, guildId, session, mediaKind = 'go-live',
       // issuing another create/start that could stop the working stream.
       if (primaryMediaTransportIsActive(name, guildId, session.channelId, mediaKind)) {
         clearPrimaryMediaFailure(name);
+        if (active) active.live = true;
         logMediaEvent('warn', 'media.active_after_confirmation_timeout', { account: name, guildId, channelId: session.channelId, mediaKind, attempt, error: error?.message || String(error), transportVerified: true });
         return { ok: true, verifiedActive: true, stateConfirmed: false };
       }
@@ -4055,7 +4287,14 @@ async function processMediaStartQueue(name) {
       } catch (error) {
         result = failureResultFromError(error);
       } finally {
-        logMediaEvent(result?.ok ? 'info' : 'warn', 'media.queue_complete', { sequence: item.sequence, account: item.name, guildId: item.guildId, mediaKind: item.mediaKind, ok: result?.ok === true, cancelled: result?.cancelled === true, durationMs: Date.now() - startedAt, queueDepth: queue.items.length, error: result?.ok ? undefined : result?.error });
+        logMediaEvent(result?.ok ? 'info' : 'warn', 'media.queue_complete', {
+          sequence: item.sequence, account: item.name, guildId: item.guildId, mediaKind: item.mediaKind,
+          channelId: item.desiredState?.channelId || voiceSessions.get(sessionKey(item.name, item.guildId))?.channelId,
+          ok: result?.ok === true, cancelled: result?.cancelled === true,
+          // Refused in the pause after a failure that is in the log already.
+          notTried: result?.cooldown === true || result?.blocked === true,
+          durationMs: Date.now() - startedAt, queueDepth: queue.items.length, error: result?.ok ? undefined : result?.error,
+        });
         if (result?.ok) {
           clearPrimaryMediaFailure(item.name);
           mediaRestartAttempts.delete(item.name);
@@ -4312,7 +4551,7 @@ async function startSyntheticStreamUnqueued(name, guildId, mediaKind = 'go-live'
         active.completedAt = Date.now();
         // An intentional stop has already replaced or removed this transport.
         if (syntheticStreams.get(name) !== active || controller.signal.aborted) return;
-        if (error) logMediaEvent('error', 'media.runtime_failed', { account: name, guildId, channelId: session.channelId, mediaKind, error: error?.message || String(error) });
+        logMediaEvent('error', 'media.runtime_failed', { account: name, guildId, channelId: session.channelId, mediaKind, live: active.live === true, error: error ? error.message || String(error) : 'It stopped by itself' });
         // Runtime media failures must not turn into a voice-room leave: only the
         // transport ends, and a replacement is scheduled.
         stopSyntheticStream(name, { preserveRestartState: true });
@@ -4334,6 +4573,7 @@ async function startSyntheticStreamUnqueued(name, guildId, mediaKind = 'go-live'
       if (!confirmed.ok) throw new Error(confirmed.error || 'Discord did not accept media state');
       mediaDesired.set(name, { guildId, channelId: session.channelId, mediaKind });
       mediaRestartAttempts.delete(name);
+      active.live = true;
       logMediaEvent('info', 'media.ready', { account: name, guildId, channelId: session.channelId, mediaKind, durationMs: Date.now() - startedAt, attempt });
       return { ok: true };
     } catch (error) {
@@ -4458,6 +4698,52 @@ function removeAccountFromAutomationTasks(name, taskTypes = ['rotation', 'cycle'
   }
   if (changed) persistAutomationTasks();
   return changed;
+}
+// --- Changing a task that is running -------------------------------------------
+// The next step comes one new interval after the last one, and at once if that is over.
+function changeTaskInterval(task, intervalMs) {
+  const difference = intervalMs - task.intervalMs;
+  if (!difference) return;
+  const shifted = (at) => Math.max(Date.now() + 1000, Number(at) + difference);
+  if (task.type === 'cycle') task.nextAt = shifted(task.nextAt);
+  else for (const name of task.accounts) {
+    // A paused account has the rest of its interval instead of a time.
+    if (rotationAccountPaused(task, name)) task.pausedRemainingMs = { ...(task.pausedRemainingMs || {}), [name]: Math.max(1000, (Number(task.pausedRemainingMs?.[name]) || task.intervalMs) + difference) };
+    else task.accountNextAt = { ...(task.accountNextAt || {}), [name]: shifted(rotationAccountDeadline(task, name)) };
+  }
+  task.intervalMs = intervalMs;
+}
+// The state of every account is saved as its position in the list, so it moves with the states.
+function changeCycleStates(task, states) {
+  const positions = task.states.map((before) => states.findIndex((state) => sameVoiceState(state, before)));
+  const accountStateIdx = {};
+  for (const name of task.accounts) {
+    const position = positions[stateCycleIndexForAccount(task, name)] ?? -1;
+    if (position >= 0) { accountStateIdx[name] = position; continue; }
+    // The task has the state of this account no longer: it keeps it until the
+    // next step, but a camera or Go Live that is still being tried ends.
+    endMediaStartOfCycle(task, name);
+    holdForManualChange(task, name);
+  }
+  const moveHistory = (history) => compactStateHistory(states, (Array.isArray(history) ? history : []).map((index) => positions[index]));
+  task.stateHistory = Object.fromEntries(Object.entries(task.stateHistory || {}).map(([name, history]) => [name, moveHistory(history)]));
+  Object.assign(task, { states, accountStateIdx, accountPendingStateIdx: {} });
+  delete task.currentStateIdx;
+}
+/** Continues paused accounts. One that `off` took out of its room goes back there with all its tasks, as with `on`. */
+async function continueTaskAccounts(task, accounts) {
+  const isAway = (name) => {
+    const client = getClient(name);
+    return !!client && roomsBeforeOff.has(String(client.user?.id)) && !currentVoiceRoom(client);
+  };
+  const paused = accounts.filter((name) => rotationAccountPaused(task, name));
+  const away = paused.filter(isAway);
+  const results = paused.filter((name) => !away.includes(name)).map((name) => ({ name, ...setRotationAccountPaused(task, name, false) }));
+  for (const name of away) {
+    try { results.push({ name, ...await turnAccountOn(name, getClient(name)) }); }
+    catch (error) { results.push({ name, ok: false, error: redact(error?.message || error) }); }
+  }
+  return results;
 }
 function stopTasksForAccount(name) {
   stopPlayingSession(name);
@@ -5055,8 +5341,38 @@ function validateTarget(client, guildId, channelId, { ignoreCapacity = false } =
   const limit = Number(channel.userLimit || 0);
   const current = channel.members?.size || 0;
   const alreadyIn = guild.voiceStates?.cache?.get?.(client.user?.id)?.channelId === channelId;
-  if (!ignoreCapacity && !alreadyIn && limit > 0 && current >= limit && !canExceedRoomLimit(channel, me)) return { ok: false, error: 'Voice channel is full' };
-  return { ok: true, guild, channel };
+  const needsFreePlace = limit > 0 && !alreadyIn && !canExceedRoomLimit(channel, me);
+  if (!ignoreCapacity && needsFreePlace && current >= limit) return { ok: false, error: 'Voice channel is full' };
+  return { ok: true, guild, channel, alreadyIn, needsFreePlace };
+}
+/**
+ * Gives every account one of these rooms at random, and every room about as many
+ * accounts. An account only gets a room that it can enter and that has a place
+ * for it; otherwise its entry says why it has none.
+ */
+function spreadOverRooms(accounts, guildId, channelIds) {
+  const given = new Map(channelIds.map((channelId) => [channelId, 0]));
+  const inside = new Map(channelIds.map((channelId) => [channelId, 0])); // people there now, and accounts that will come
+  const waiting = accounts.map((name) => {
+    const client = getClient(name);
+    if (!client) return { name, rooms: [], error: 'Account is not connected' };
+    const targets = channelIds.map((channelId) => ({ channelId, ...validateTarget(client, guildId, channelId, { ignoreCapacity: true }) }));
+    const rooms = targets.filter((target) => target.ok);
+    for (const { channelId, channel } of rooms) inside.set(channelId, Math.max(inside.get(channelId), channel.members?.size || 0));
+    return { name, rooms, error: targets.find((target) => !target.ok)?.error, order: Math.random() };
+  });
+  // The accounts that can enter the fewest rooms choose first.
+  waiting.sort((a, b) => a.rooms.length - b.rooms.length || a.order - b.order);
+  return new Map(waiting.map(({ name, rooms, error }) => {
+    const free = rooms.filter(({ channelId, channel, needsFreePlace }) => !needsFreePlace || inside.get(channelId) < Number(channel.userLimit));
+    if (!free.length) return [name, { error: rooms.length ? 'Voice channel is full' : error }];
+    const fewest = Math.min(...free.map(({ channelId }) => given.get(channelId)));
+    const choices = free.filter(({ channelId }) => given.get(channelId) === fewest);
+    const { channelId, alreadyIn } = choices[Math.floor(Math.random() * choices.length)];
+    given.set(channelId, fewest + 1);
+    if (!alreadyIn) inside.set(channelId, inside.get(channelId) + 1);
+    return [name, { channelId }];
+  }));
 }
 // How full a room is changes from minute to minute, so it cannot disqualify a
 // rotation: a full room is skipped by the move itself when its turn comes.
@@ -5919,6 +6235,7 @@ async function connectOne(token, name) {
     try { await flushPendingVoiceLeavesForAccount(finalName); }
     catch (error) { logMediaEvent('warn', 'voice.leave_retry_failed', { account: finalName, error: error?.message || String(error) }); }
     if (!newSession || !isCurrentClient()) return;
+    checkPlayingAfterConnect(finalName);
     // A resumed session keeps its room; a new one starts outside every room.
     syncInitialGatewayVoiceState(finalName, entry);
     await restoreSavedVoiceRoom(entry, 'new-gateway-session');
@@ -5964,6 +6281,7 @@ async function connectOne(token, name) {
   setTimeout(() => {
     restoreSavedVoiceRoom(entry, 'login').catch((error) => logMediaEvent('warn', 'voice.restore.failed', { account: finalName, error: error?.message || String(error) }));
   }, 1200).unref?.();
+  checkPlayingAfterConnect(finalName);
 
   return {
     name: finalName,
@@ -6184,17 +6502,17 @@ app.get('/api/storage/status', (_req, res) => {
   });
   return ok(res, { dataDir: DATA_DIR, accountFile, savedAccounts: savedAccountRecords.size, connectedAccounts: clients.size, files });
 });
-app.get('/api/storage/portable-backup', (req, res) => {
-  if (req.authRole !== 'owner') return res.status(403).json({ success: false, error: 'Owner access required' });
-  try {
-    const backup = portableBackupPayload();
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="voice-studio-backup-${stamp}.json"`);
-    res.setHeader('Cache-Control', 'no-store');
-    return res.status(200).send(JSON.stringify(backup));
-  } catch (error) {
-    return res.status(400).json({ success: false, error: error.message });
+app.get('/api/storage/portable-backup/summary', (req, res) => {
+  if (req.authRole !== 'owner') return fail(res, new Error('Owner access required'), 403);
+  return ok(res, portableBackupSummary());
+});
+app.get('/api/storage/portable-backup', async (req, res) => {
+  if (req.authRole !== 'owner') return fail(res, new Error('Owner access required'), 403);
+  try { return await writePortableBackup(res, req.query?.images !== '0'); }
+  catch (error) {
+    if (!res.headersSent) return fail(res, error, 400);
+    console.warn('[storage] the download of a backup ended early:', error.message);
+    return res.destroy();
   }
 });
 function dashboardSnapshot() { return { clients: buildClientSnapshots(), sessions: buildVoiceSessionSnapshots(), refusedAccounts }; }
@@ -6974,7 +7292,7 @@ app.post('/api/ts/check-membership', async (req, res) => {
 
 app.post('/api/discord/connect', async (req, res) => {
   const release = await acquireAutomationCommandLock(TIMED_ROOM_LIFECYCLE_LOCK);
-  if (timedRoomOverride) { release(); return fail(res, new Error('الاتصال بحسابات جديدة متوقف أثناء أمر time؛ استخدم time off أولًا'), 409); }
+  if (timedRoomOverride) { release(); return fail(res, new Error('الاتصال بحسابات جديدة متوقف أثناء أمر time؛ أنهِه أولًا'), 409); }
   if (isReservedAccountName(req.body?.name)) { release(); return fail(res, new Error(RESERVED_ACCOUNT_NAME_MESSAGE), 400); }
   const reservation = reserveAccountConnectSlots(1);
   if (!reservation.accepted) { release(); return fail(res, new Error(reservation.message), 402, { accountLimit: limit, suggestedLimit: limit + 10 }); }
@@ -6990,7 +7308,7 @@ app.post('/api/discord/connect-bulk', async (req, res) => {
   const items = Array.isArray(req.body?.accounts) ? req.body.accounts.slice(0, 500) : [];
   if (!items.length) return fail(res, new Error('accounts must contain at least one token'), 400);
   const release = await acquireAutomationCommandLock(TIMED_ROOM_LIFECYCLE_LOCK);
-  if (timedRoomOverride) { release(); return fail(res, new Error('الاتصال بحسابات جديدة متوقف أثناء أمر time؛ استخدم time off أولًا'), 409); }
+  if (timedRoomOverride) { release(); return fail(res, new Error('الاتصال بحسابات جديدة متوقف أثناء أمر time؛ أنهِه أولًا'), 409); }
   const reservation = reserveAccountConnectSlots(items.length);
   const acceptedItems = items.slice(0, reservation.accepted);
   const blockedItems = items.slice(reservation.accepted);
@@ -7029,7 +7347,7 @@ app.post('/api/discord/reconnect', async (req, res) => {
     const name = findCaseInsensitiveKey(savedAccountRecords, String(req.body?.account || '').trim());
     if (!name) return fail(res, new Error('This account is not saved on the server'), 404);
     if (clients.has(name)) return ok(res, { name, alreadyConnected: true });
-    if (timedRoomOverride) return fail(res, new Error('الاتصال بحسابات جديدة متوقف أثناء أمر time؛ استخدم time off أولًا'), 409);
+    if (timedRoomOverride) return fail(res, new Error('الاتصال بحسابات جديدة متوقف أثناء أمر time؛ أنهِه أولًا'), 409);
     const limitLeftMs = loginLimitLeftMs(name);
     if (limitLeftMs > 0) return fail(res, new Error(connectionFailureMessage({ status: 429, retryAfterMs: limitLeftMs }, { saved: true })), 409);
     const reservation = reserveAccountConnectSlots(1);
@@ -7091,6 +7409,7 @@ app.get('/api/voice/media-logs', (_req, res) => {
     return ok(res, { logs: readEventLog(MEDIA_LOG_FILE, 200) });
   } catch (error) { return fail(res, new Error(`Unable to read media logs: ${error.message}`), 500); }
 });
+app.get('/api/voice/media-outcomes', (_req, res) => ok(res, { outcomes: mediaOutcomes.toReversed() }));
 app.get('/api/voice/media-queue', (_req, res) => ok(res, { queue: mediaQueueSnapshot() }));
 app.get('/api/voice/target-accounts', (req, res) => {
   const guildId = String(req.query?.guildId || '').trim();
@@ -7144,7 +7463,7 @@ app.post('/api/playing/save', async (req, res) => {
   const wasActive = !!existing?.active;
   const nextRunToken = Number(existing?.runToken || 0) + 1;
   if (existing) { existing.active = false; existing.runToken = nextRunToken; clearTimeout(existing.timer); existing.timer = null; }
-  const session = { account, scenarioName, guildId: guildId || existing?.guildId || '', channelId, channelName: channelName || channelId, steps, intervalMs, currentIndex: existing?.currentIndex || 0, active: wasActive, status: wasActive ? 'running' : (existing?.status || 'saved'), runToken: nextRunToken, createdAt: existing?.createdAt || Date.now(), updatedAt: Date.now() };
+  const session = { version: PLAYING_SETUP_VERSION, account, scenarioName, guildId: guildId || existing?.guildId || '', channelId, channelName: channelName || channelId, steps, intervalMs, currentIndex: existing?.currentIndex || 0, active: wasActive, status: wasActive ? 'running' : (existing?.status || 'saved'), runToken: nextRunToken, createdAt: existing?.createdAt || Date.now(), updatedAt: Date.now() };
   if (existing) session.lastAction = existing.lastAction;
   // With the same buttons (another phrase or interval) it goes on after the last one
   // that was pressed. Otherwise saving would press that button a second time.
@@ -7365,18 +7684,61 @@ app.post('/api/voice/join-all', async (req, res) => {
   } finally { release(); }
 });
 app.post('/api/voice/distribute-random', async (req, res) => {
-  const accounts = cleanAccounts(req.body?.accounts).length ? cleanAccounts(req.body.accounts) : [...clients.keys()];
-  const { guildId } = req.body || {};
+  const requested = cleanAccounts(req.body?.accounts);
+  const accounts = requested.length ? requested : [...clients.keys()];
+  const guildId = String(req.body?.guildId || '').trim();
   const channelIds = cleanChannelIds(req.body?.channelIds);
   if (!guildId || !channelIds.length) return fail(res, new Error('guildId and channelIds are required'), 400);
   const release = await acquireAutomationCommandLocks(accounts);
   try {
     const conflict = timedRoomConflict(accounts, guildId);
     if (conflict) return fail(res, new Error(conflict), 409);
-    const shuffled = [...channelIds].sort(() => Math.random() - 0.5);
-    const results = await mapWithConcurrency(accounts, 8, (name, index) => joinRoomByHand(name, guildId, shuffled[index % shuffled.length]));
+    const rooms = spreadOverRooms(accounts, guildId, channelIds);
+    const results = await mapWithConcurrency(accounts, 8, async (name) => {
+      const { channelId, error } = rooms.get(name);
+      return channelId ? joinRoomByHand(name, guildId, channelId) : { name, ok: false, error };
+    });
     emitLive('operation.completed', { operation: 'distribute-random', results, summary: summary(results) });
     return ok(res, { results, summary: summary(results) });
+  } finally { release(); }
+});
+
+// `time` from the dashboard, with the rules and locks of the Discord command. An
+// account that was left out, or could not return, has a result that says why.
+app.post('/api/voice/time/start', async (req, res) => {
+  const guildId = String(req.body?.guildId || '').trim();
+  const channelId = String(req.body?.channelId || '').trim();
+  const durationMs = Number(req.body?.durationMs);
+  if (!guildId || !channelId) return fail(res, new Error('guildId and channelId are required'), 400);
+  const durationError = timedRoomDurationError(durationMs);
+  if (durationError) return fail(res, new Error(durationError), 400);
+  const release = await acquireTimedRoomLocks();
+  try {
+    const { accounts = [], skipped = [], ...result } = await startTimedRoom(guildId, channelId, durationMs);
+    const leftOut = skipped.map(({ name, error }) => ({ name, ok: false, error }));
+    if (!result.ok) return fail(res, new Error(result.error), 409, { results: leftOut });
+    return ok(res, { endsAt: result.endsAt, results: [...accounts.map((name) => ({ name, ok: true, channelId })), ...leftOut] });
+  } finally { release(); }
+});
+app.post('/api/voice/time/extend', async (req, res) => {
+  const durationMs = Number(req.body?.durationMs);
+  const durationError = timedRoomDurationError(durationMs);
+  if (durationError) return fail(res, new Error(durationError), 400);
+  // One that is still gathering the accounts sets its end when all of them are there.
+  const release = await acquireAutomationCommandLock(TIMED_ROOM_LIFECYCLE_LOCK);
+  try {
+    const result = extendTimedRoom(durationMs);
+    return result.ok ? ok(res, { endsAt: result.endsAt }) : fail(res, new Error(result.error), 409);
+  } finally { release(); }
+});
+app.post('/api/voice/time/stop', async (_req, res) => {
+  const release = await acquireTimedRoomLocks();
+  try {
+    const accounts = [...(timedRoomOverride?.accounts || [])];
+    const { skipped = [], ...result } = await finishTimedRoomOverride('dashboard');
+    if (!result.ok) return fail(res, new Error(result.error), 409);
+    const failures = new Map(skipped.map(({ name, error }) => [name, { name, ok: false, error }]));
+    return ok(res, { results: accounts.map((name) => failures.get(name) || { name, ok: true }) });
   } finally { release(); }
 });
 
@@ -7534,15 +7896,93 @@ app.post('/api/voice/task/add-accounts', async (req, res) => {
     }
   }
 });
+function requestedTask(req) {
+  const type = String(req.body?.type || '');
+  return ['rotation', 'cycle'].includes(type) ? findAutomationTask(type, req.body?.id) : null;
+}
+const taskIsGone = (task) => findAutomationTask(task.type, task.id) !== task;
+// Every value is optional, and what is missing stays as it is. The next step is
+// the first one with the new values; no account moves or changes its state now.
+app.post('/api/voice/task/update', async (req, res) => {
+  const { intervalMs, randomOrder, states, channelIds } = req.body || {};
+  const task = requestedTask(req);
+  if (!task) return fail(res, new Error('Task not found'), 404);
+  const isRotation = task.type === 'rotation';
+  const channels = isRotation && channelIds !== undefined ? cleanChannelIds(channelIds) : null;
+  if (channels) {
+    if (channels.length < 2) return fail(res, new Error('At least two channels are required'), 400);
+    // A room that the task has already may stay, even if an account cannot enter it right now.
+    const added = channels.filter((channelId) => !task.channels.includes(channelId));
+    const connected = task.accounts.filter((name) => getClient(name));
+    if (added.length && !connected.length) return fail(res, new Error('New rooms can only be added while an account of the task is connected'), 409);
+    const failures = validateRotationTargetsForAccounts(connected, task.guildId, added);
+    if (failures.length) {
+      const details = failures.map((item) => `${item.name} (${item.channelId}): ${item.error}`).join(' | ');
+      return fail(res, new Error(`The task was not changed because some accounts cannot enter the new rooms: ${details}`), 400, { results: failures });
+    }
+  }
+  if (!isRotation && states !== undefined) {
+    if (!Array.isArray(states) || states.length < 2 || !validCycleStates(states)) return fail(res, new Error('State cycle contains an invalid voice state'), 400);
+    // A step that is under way still uses the old list.
+    const isIdle = await waitForRotationIdle(task, 10_000);
+    if (taskIsGone(task)) return fail(res, new Error('Task not found'), 404);
+    if (!isIdle || task.addingAccounts) return fail(res, new Error('Task is changing accounts or voice state; try again after the current operation finishes'), 409);
+    changeCycleStates(task, states);
+  }
+  if (channels) task.channels = channels;
+  if (isRotation && typeof randomOrder === 'boolean') task.randomOrder = randomOrder;
+  if (intervalMs !== undefined) changeTaskInterval(task, taskIntervalMs(intervalMs, task.intervalMs));
+  task.scheduleNext?.();
+  persistAutomationTasks();
+  emitLive('task.updated', { id: task.id, taskType: task.type, nextAt: task.nextAt });
+  return ok(res, { id: task.id, nextAt: task.nextAt });
+});
+// Unlike `off`, the accounts stay in their rooms with their voice state. Without
+// names the request is for the whole task.
+app.post('/api/voice/task/pause', async (req, res) => {
+  const { paused } = req.body || {};
+  if (typeof paused !== 'boolean') return fail(res, new Error('paused must be boolean'), 400);
+  const task = requestedTask(req);
+  if (!task) return fail(res, new Error('Task not found'), 404);
+  const named = cleanAccounts(req.body?.accounts);
+  const accounts = task.accounts.filter((name) => !named.length || named.includes(name));
+  const release = await acquireAutomationCommandLocks(accounts);
+  try {
+    if (taskIsGone(task)) return fail(res, new Error('Task not found'), 404);
+    const conflict = timedRoomConflict(accounts, task.guildId);
+    if (conflict) return fail(res, new Error(conflict), 409);
+    const results = paused
+      ? accounts.filter((name) => !rotationAccountPaused(task, name)).map((name) => ({ name, ...setRotationAccountPaused(task, name, true) }))
+      : await continueTaskAccounts(task, accounts);
+    return ok(res, { results, summary: summary(results) });
+  } finally { release(); }
+});
+// The accounts stay in their rooms. A task without accounts ends.
+app.post('/api/voice/task/remove-accounts', async (req, res) => {
+  const accounts = cleanAccounts(req.body?.accounts);
+  const task = requestedTask(req);
+  if (!task) return fail(res, new Error('Task not found'), 404);
+  if (!accounts.length) return fail(res, new Error('accounts are required'), 400);
+  const release = await acquireAutomationCommandLocks(accounts);
+  try {
+    if (taskIsGone(task)) return fail(res, new Error('Task not found'), 404);
+    const conflict = timedRoomConflict(accounts, task.guildId);
+    if (conflict) return fail(res, new Error(conflict), 409);
+    const removed = accounts.filter((name) => removeAccountFromAutomationTasks(name, [task.type], [task.id]));
+    return ok(res, { removed, stopped: taskIsGone(task) });
+  } finally { release(); }
+});
+function validCycleStates(states) {
+  return states.every((item) => item && typeof item === 'object'
+    && ['selfMute', 'selfDeaf', 'selfVideo', 'selfStream'].every((key) => item[key] === undefined || typeof item[key] === 'boolean')
+    && !(item.selfDeaf === true && (item.selfVideo === true || item.selfStream === true)));
+}
 app.post('/api/voice/state-cycle/start', async (req, res) => {
   const accounts = cleanAccounts(req.body?.accounts);
   const guildId = String(req.body?.guildId || '').trim();
   const { states } = req.body || {};
   if (!accounts.length || !guildId || !Array.isArray(states) || states.length < 2) return fail(res, new Error('At least two states and one account are required'), 400);
-  const validStates = states.every((item) => item && typeof item === 'object'
-    && ['selfMute', 'selfDeaf', 'selfVideo', 'selfStream'].every((key) => item[key] === undefined || typeof item[key] === 'boolean')
-    && !(item.selfDeaf === true && (item.selfVideo === true || item.selfStream === true)));
-  if (!validStates) return fail(res, new Error('State cycle contains an invalid voice state'), 400);
+  if (!validCycleStates(states)) return fail(res, new Error('State cycle contains an invalid voice state'), 400);
   const releaseCommandLocks = await acquireAutomationCommandLocks(accounts);
   try {
     const conflict = timedRoomConflict(accounts, guildId) || otherServerTaskConflict(accounts, guildId, 'cycle');
@@ -7689,11 +8129,6 @@ async function restoreStartupState() {
 // ============================================================================
 // Profile Section: Shared Guild Tags, Local Avatars/Banners, Nitro Check & Rotation
 // ============================================================================
-const PROFILE_ASSETS_DIR = path.join(DATA_DIR, 'profile-assets');
-const PROFILE_AVATARS_DIR = path.join(PROFILE_ASSETS_DIR, 'avatars');
-const PROFILE_BANNERS_DIR = path.join(PROFILE_ASSETS_DIR, 'banners');
-const PROFILE_INDEX_FILE = path.join(PROFILE_ASSETS_DIR, 'index.json');
-const PROFILE_ROTATION_FILE = path.join(PROFILE_ASSETS_DIR, 'rotation-state.json');
 const PROFILE_ALLOWED_MIMES = new Map([
   ['image/png', '.png'],
   ['image/jpeg', '.jpg'],

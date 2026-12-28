@@ -78,6 +78,7 @@ export const loadJoins = loader(async () => {
   store.joinRun = run;
   store.joins = new Map(processes.map((join) => [join.account, join]));
 });
+export const loadMediaLog = loader(async () => { store.mediaLog = (await api('/api/voice/media-outcomes')).outcomes || []; });
 export const loadMedia = loader(async () => {
   const { avatars = [], banners = [], counts } = await api('/api/profile/media?limit=60');
   store.media = { avatars, banners, counts: counts || { avatars: avatars.length, banners: banners.length } };
@@ -89,9 +90,10 @@ const catalogSoon = soon(loadCatalog, 800);
 const playingSoon = soon(loadPlaying, 400);
 const commandsSoon = soon(loadCommands, 100);
 const joinsSoon = soon(loadJoins, 100);
+const mediaLogSoon = soon(loadMediaLog, 1000);
 
 export async function loadAll() {
-  const results = await Promise.allSettled([loadLogin(), loadSnapshot(), loadTasks(), loadCatalog(), loadPlaying(), loadCommands(), loadProfile(), loadJoins()]);
+  const results = await Promise.allSettled([loadLogin(), loadSnapshot(), loadTasks(), loadCatalog(), loadPlaying(), loadCommands(), loadProfile(), loadJoins(), store.mediaLog && loadMediaLog()]);
   const failure = results.find((result) => result.status === 'rejected');
   if (failure) throw failure.reason;
 }
@@ -131,6 +133,7 @@ const handlers = {
   'operation.completed': (event) => { if (event.operationId) emit('state-completed', event); snapshotSoon(); tasksSoon(); },
   'command.finished': (event) => { commandsSoon(); emit('command', event.record); },
   'timed-room.updated': commandsSoon,
+  'media.outcome': () => { if (store.mediaLog) mediaLogSoon(); },
   'watchdog.repair': noteRepair,
   'join.process': (event) => { store.joins.set(event.account, event); refresh(); },
   'join.post_steps': (event) => {

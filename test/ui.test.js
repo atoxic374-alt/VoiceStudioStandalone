@@ -88,6 +88,7 @@ test('every text of the page exists in Arabic and English', async () => {
     'images.clear': ['avatars', 'banners'],
     'images.none': ['avatars', 'banners'],
     'rotation.order': ['sequential', 'random'],
+    mediaLog: ['started', 'failed', 'interrupted'],
   };
   const wanted = [...written, ...Object.entries(built).flatMap(([family, names]) => names.map((name) => `${family}.${name}`))];
   assert.deepEqual(missingFrom(known, wanted), []);

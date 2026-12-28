@@ -3,7 +3,8 @@
 import { logActivity } from '../activity-log.js';
 import { findClient, on, onlineClients, store, titleOf } from '../core.js';
 import { count, formatDateTime, serverText, t } from '../i18n.js';
-import { avatar, byId, chip, empty, h, icon, renderList, setText } from '../ui.js';
+import { canGather, openTimedRoom } from '../timed-room.js';
+import { avatar, byId, chip, empty, h, icon, renderList, setDisabled, setText } from '../ui.js';
 
 const TONES = { done: 'success', partly: 'warn', failed: 'error', ignored: '' };
 function outcomeOf({ ok, ignored, skipped }) {
@@ -26,6 +27,7 @@ function commandRow(record) {
 
 export const commands = {
   init() {
+    byId('commandTimed').addEventListener('click', () => openTimedRoom());
     on('command', (record) => logActivity({
       title: t('commands.logged', { command: record.command }),
       detail: record.error ? serverText(record.error) : outcomeText(record),
@@ -45,6 +47,7 @@ export const commands = {
     byId('commandChannelProblem').hidden = !unseen;
     setText(byId('commandChannelProblem'), unseen ? t('commands.unseenChannel', { channel: settings.channelId }) : '');
     byId('commandOwnerProblem').hidden = !settings || settings.owners > 0;
+    setDisabled(byId('commandTimed'), !canGather());
     renderList(byId('commandList'), recent, {
       key: (record) => record.id,
       signature: (record) => JSON.stringify([record, record.account && titleOf(record.account), record.skipped.map(({ name }) => titleOf(name))]),

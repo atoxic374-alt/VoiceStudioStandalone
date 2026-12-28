@@ -1,13 +1,17 @@
-// One window for "which accounts?", used wherever an action needs that answer.
+// One window for "which accounts?" and "which rooms?", used wherever an action
+// needs that answer.
 import { feedback, byId, errorText, openDialog, setDisabled, withBusy } from './ui.js';
 import { t } from './i18n.js';
 import { createPicker } from './picker.js';
 
+const KINDS = {
+  accounts: { label: 'voice.accounts', emptyText: 'choose.nobody' },
+  rooms: { noun: 'room', label: 'task.rooms', searchText: 'voice.searchRooms', emptyText: 'voice.noRooms' },
+};
 let picker = null;
 let request = null;
 
 export function initChooser() {
-  picker = createPicker(byId('chooserList'), { label: 'voice.accounts', emptyText: 'choose.nobody', onChange: draw });
   byId('chooserConfirm').addEventListener('click', (event) => withBusy(event.currentTarget, async () => {
     const current = request;
     try {
@@ -16,19 +20,19 @@ export function initChooser() {
     } catch (error) { feedback(byId('chooserFeedback'), errorText(error), 'error'); }
   }).then(draw));
 }
-function draw() { setDisabled(byId('chooserConfirm'), !picker.value().length); }
+function draw() { setDisabled(byId('chooserConfirm'), picker.value().length < request.atLeast); }
 
-// `load` returns the choices; `confirm(names)` does the work. An error keeps
-// the window open with the reason.
-export async function chooseAccounts({ title, text = '', action, danger = false, chooseAll = false, load, confirm }) {
-  const current = { confirm };
+// `load` returns the choices; `confirm(ids)` does the work. An error keeps the
+// window open with the reason.
+async function choose(kind, { title, text = '', action, danger = false, chooseAll = false, atLeast = 1, load, confirm }) {
+  const current = { confirm, atLeast };
   request = current;
+  picker = createPicker(byId('chooserList'), { ...KINDS[kind], onChange: draw });
   byId('chooserTitle').textContent = title;
   byId('chooserText').textContent = text;
   byId('chooserText').hidden = !text;
   byId('chooserConfirm').textContent = action;
   byId('chooserConfirm').className = `button ${danger ? 'danger' : 'primary'}`;
-  picker.set([]);
   picker.setItems([]);
   draw();
   feedback(byId('chooserFeedback'), t('common.loading'), 'pending');
@@ -44,3 +48,5 @@ export async function chooseAccounts({ title, text = '', action, danger = false,
   }
   draw();
 }
+export const chooseAccounts = (options) => choose('accounts', options);
+export const chooseRooms = (options) => choose('rooms', options);

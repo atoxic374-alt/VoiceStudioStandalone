@@ -12,7 +12,8 @@ export function createPicker(root, { multiple = true, noun = 'account', label, e
   const selected = new Set();
   let items = [];
 
-  const search = h('input', { type: 'search', class: 'input', autocomplete: 'off', oninput: () => draw() });
+  // Enter belongs to the search and must not send the form around the picker.
+  const search = h('input', { type: 'search', class: 'input', autocomplete: 'off', oninput: () => draw(), onkeydown: (event) => { if (event.key === 'Enter') event.preventDefault(); } });
   const searchBox = h('label', { class: 'search' }, icon('search'), search);
   const total = h('span', { class: 'picker-total', 'aria-live': 'polite' });
   const all = button('', { tone: 'ghost small', onclick: () => { visible().filter((item) => !item.disabled).forEach((item) => selected.add(item.id)); changed(); } });

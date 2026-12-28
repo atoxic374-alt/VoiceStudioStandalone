@@ -34,6 +34,9 @@ export function button(label, { icon: iconName, tone = '', ...props } = {}) {
   return h('button', { type: 'button', class: `button ${tone}`.trim(), ...props }, iconName && icon(iconName), h('span', {}, label));
 }
 
+// Only an icon; the label is read aloud and shown on hover.
+export const iconButton = (label, iconName, props = {}) => h('button', { type: 'button', class: 'icon-button', 'aria-label': label, title: label, ...props }, icon(iconName));
+
 function image(url, fallback) {
   if (!url) return fallback;
   const node = h('img', { src: url, alt: '', loading: 'lazy' });
@@ -130,6 +133,14 @@ export async function withBusy(node, action) {
     node.removeAttribute('aria-busy');
   }
 }
+// A number field with its unit beside it, as milliseconds.
+const UNIT_MS = { minutes: 60_000, hours: 3_600_000 };
+export const readInterval = (field, unit) => Math.round(Math.max(1, Number(field.value) || 0) * UNIT_MS[unit.value]);
+export function showInterval(field, unit, ms) {
+  unit.value = ms % UNIT_MS.hours ? 'minutes' : 'hours';
+  field.value = ms / UNIT_MS[unit.value];
+}
+
 export function setDisabled(node, disabled) {
   node.disabled = !!disabled || !!node.dataset.busy;
 }

@@ -1,7 +1,7 @@
 // Starts the page: login, sections, theme and language.
 import { initChooser } from './js/choose.js';
-import { emit, on, onlineClients, post, refresh, roomName, setLoginHandler, store } from './js/core.js';
-import { applyTranslations, count, getLanguage, ltr, serverText, setLanguage, t } from './js/i18n.js';
+import { emit, on, onlineClients, post, refresh, setLoginHandler, store } from './js/core.js';
+import { applyTranslations, getLanguage, ltr, serverText, setLanguage, t } from './js/i18n.js';
 import { connectLive, keepFresh, loadAll } from './js/live.js';
 import { accounts } from './js/sections/accounts.js';
 import { activity } from './js/sections/activity.js';
@@ -12,7 +12,8 @@ import { playing } from './js/sections/playing.js';
 import { profile } from './js/sections/profile.js';
 import { resources } from './js/sections/resources.js';
 import { voice } from './js/sections/voice.js';
-import { byId, countdown, errorText, feedback, forgetDrawn, h, icon, initDialogs, renderList, setText, startCountdowns, toast, withBusy } from './js/ui.js';
+import { drawTimedRoom, initTimedRoom } from './js/timed-room.js';
+import { byId, errorText, feedback, forgetDrawn, icon, initDialogs, setText, startCountdowns, toast, withBusy } from './js/ui.js';
 
 const sections = { dashboard, accounts, profile, voice, automation, playing, commands, activity, resources };
 let current = '';
@@ -33,19 +34,6 @@ function openSection() {
   window.scrollTo(0, 0);
   sections[next].show?.();
   emit('render');
-}
-
-// While the `time` command holds the accounts in one room, the server refuses
-// to move them. That has to be known in every section, before trying it.
-function drawTimedRoom() {
-  const { timedRoom } = store.commands;
-  const notices = timedRoom ? [{ accounts: timedRoom.accounts.length, room: roomName(timedRoom.guildId, timedRoom.channelId), endsAt: timedRoom.endsAt }] : [];
-  renderList(byId('notices'), notices, {
-    key: () => 'time',
-    render: ({ accounts: held, room, endsAt }) => h('div', { class: 'notice' }, icon('clock'),
-      h('p', {}, t('timed.notice', { count: count(held, 'account'), room })),
-      h('span', { class: 'notice-time' }, t('timed.left'), ' ', countdown(endsAt))),
-  });
 }
 
 function drawShell() {
@@ -159,6 +147,7 @@ async function start() {
   showLanguage();
   initDialogs();
   initChooser();
+  initTimedRoom();
   for (const section of Object.values(sections)) section.init();
   on('render', () => { drawShell(); sections[current].render(); });
   byId('themeButton').addEventListener('click', toggleTheme);

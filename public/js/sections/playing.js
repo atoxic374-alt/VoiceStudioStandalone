@@ -14,6 +14,8 @@ const DRAFT_KEY = 'playing-draft';
 const CHOSEN_KEY = 'playing-restart-accounts';
 const EVENTS_PAGE = 40;
 const MAX_STEPS = 30;
+const DEFAULT_INTERVAL = 60; // seconds
+const DRAFT_VERSION = 2; // 2: the check is made every minute; before it was every 5 seconds
 let tab = null;
 let accounts = null;
 let rooms = null;
@@ -28,16 +30,18 @@ const chosenSessions = new Set();
 
 // --- The form --------------------------------------------------------------
 const newStep = ({ button: name = '', phrase = '' } = {}) => ({ id: stepIds += 1, button: name, phrase });
-const emptyDraft = () => ({ scenarioName: '', guildId: '', channelId: '', interval: 5, accountDelay: 0, steps: [newStep()] });
+const emptyDraft = () => ({ scenarioName: '', guildId: '', channelId: '', interval: DEFAULT_INTERVAL, accountDelay: 0, steps: [newStep()] });
 let draft = emptyDraft();
 
 function loadDraft() {
   const saved = readStorage(DRAFT_KEY, null);
   if (!saved || typeof saved !== 'object') return;
   const steps = Array.isArray(saved.steps) && saved.steps.length ? saved.steps.map(newStep) : [newStep()];
-  draft = { ...emptyDraft(), scenarioName: saved.scenarioName || '', guildId: saved.guildId || '', channelId: saved.channelId || '', interval: Number(saved.interval) || 5, accountDelay: Number(saved.accountDelay) || 0, steps };
+  const hasOldDefault = Number(saved.interval) === 5 && saved.version !== DRAFT_VERSION;
+  const interval = (!hasOldDefault && Number(saved.interval)) || DEFAULT_INTERVAL;
+  draft = { ...emptyDraft(), scenarioName: saved.scenarioName || '', guildId: saved.guildId || '', channelId: saved.channelId || '', interval, accountDelay: Number(saved.accountDelay) || 0, steps };
 }
-const saveDraft = () => writeStorage(DRAFT_KEY, { ...draft, steps: draft.steps.map(({ button: name, phrase }) => ({ button: name, phrase })) });
+const saveDraft = () => writeStorage(DRAFT_KEY, { ...draft, version: DRAFT_VERSION, steps: draft.steps.map(({ button: name, phrase }) => ({ button: name, phrase })) });
 const readySteps = () => draft.steps.filter((step) => step.button.trim());
 const channel = () => channels.list.find((item) => item.id === draft.channelId);
 
@@ -130,7 +134,7 @@ async function saveSetup(run) {
   const setup = {
     scenarioName: draft.scenarioName.trim() || t('playing.defaultName'),
     guildId: draft.guildId, channelId: draft.channelId, channelName: channel()?.name || '',
-    intervalMs: Math.max(1.5, Number(draft.interval) || 5) * 1000,
+    intervalMs: Math.max(1.5, Number(draft.interval) || DEFAULT_INTERVAL) * 1000,
   };
   await runOperation({
     title: t(run ? 'playing.savingAndRunning' : 'playing.saving'),
@@ -211,7 +215,7 @@ function editSession(session) {
   editing = session.account;
   draft = {
     ...draft, scenarioName: session.scenarioName || '', guildId: session.guildId || '', channelId: session.channelId || '',
-    interval: Math.max(1.5, Number(session.intervalMs || 5000) / 1000), steps: (session.steps || []).map(newStep),
+    interval: Math.max(1.5, Number(session.intervalMs || DEFAULT_INTERVAL * 1000) / 1000), steps: (session.steps || []).map(newStep),
   };
   if (!draft.steps.length) draft.steps.push(newStep());
   phrases.clear();

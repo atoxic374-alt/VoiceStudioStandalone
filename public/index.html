@@ -17,9 +17,11 @@
     <symbol id="i-tag" viewBox="0 0 24 24"><path d="M3.5 11.5V5a1.5 1.5 0 0 1 1.5-1.5h6.5a2 2 0 0 1 1.4.6l7 7a2 2 0 0 1 0 2.8l-6 6a2 2 0 0 1-2.8 0l-7-7a2 2 0 0 1-.6-1.4Z"/><circle cx="8" cy="8" r="1.3"/></symbol>
     <symbol id="i-volume" viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4Z"/><path d="M15.5 9a4.2 4.2 0 0 1 0 6M18.2 6.3a8 8 0 0 1 0 11.4"/></symbol>
     <symbol id="i-rotate" viewBox="0 0 24 24"><path d="M4 9h13.5M14 5.5 17.5 9 14 12.5M20 15H6.5M10 11.5 6.5 15l3.5 3.5"/></symbol>
+    <symbol id="i-shuffle" viewBox="0 0 24 24"><path d="M4 17h2.5c1.7 0 3.2-.9 4-2.4l3-5.2c.8-1.5 2.3-2.4 4-2.4H20M4 7h2.5c1.7 0 3.2.9 4 2.4l.5.9M13 13.7l.5.9c.8 1.5 2.3 2.4 4 2.4H20M17.5 4.5 20 7l-2.5 2.5M17.5 14.5 20 17l-2.5 2.5"/></symbol>
     <symbol id="i-cycle" viewBox="0 0 24 24"><path d="M20 12a8 8 0 0 1-14.3 4.9M4 12a8 8 0 0 1 14.3-4.9"/><path d="M18.5 3v4.2h-4.2M5.5 21v-4.2h4.2"/></symbol>
     <symbol id="i-play" viewBox="0 0 24 24"><path d="M7.5 5v14l11-7Z"/></symbol>
     <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><rect x="6.5" y="5.5" width="4" height="13" rx="1.2"/><rect x="13.5" y="5.5" width="4" height="13" rx="1.2"/></symbol>
     <symbol id="i-list" viewBox="0 0 24 24"><path d="M8.5 6.5H20M8.5 12H20M8.5 17.5H20"/><path d="M4 6.5h.01M4 12h.01M4 17.5h.01"/></symbol>
     <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="m7.5 9.5 3 2.5-3 2.5M12.5 15H17"/></symbol>
     <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M4.5 17.5a8.5 8.5 0 1 1 15 0"/><path d="m12 14 3.5-4.5"/><circle cx="12" cy="14.5" r="1.2"/></symbol>
@@ -114,7 +116,7 @@
           </div>
           <div class="card card-line" id="backupCard">
             <div><h2 data-i18n="backup.title"></h2><p class="note" data-i18n="backup.note"></p></div>
-            <button class="button" type="button" id="backupButton"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="backup.download"></span></button>
+            <button class="button" type="button" id="backupButton"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="backup.open"></span></button>
           </div>
         </section>
 
@@ -268,6 +270,8 @@
             <div class="actions actions-split">
               <button class="button primary" type="button" id="voiceJoin"><svg class="icon" aria-hidden="true"><use href="#i-enter"/></svg><span></span></button>
               <button class="button" type="button" id="voiceJoinAll"><svg class="icon" aria-hidden="true"><use href="#i-users"/></svg><span></span></button>
+              <button class="button" type="button" id="voiceSpread"><svg class="icon" aria-hidden="true"><use href="#i-shuffle"/></svg><span data-i18n="voice.spread"></span></button>
+              <button class="button" type="button" id="voiceTimed"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg><span data-i18n="timed.open"></span></button>
               <button class="button danger" type="button" id="voiceLeave"><svg class="icon" aria-hidden="true"><use href="#i-leave"/></svg><span data-i18n="voice.leaveSelected"></span></button>
               <button class="button ghost" type="button" id="voiceLeaveAll"><svg class="icon" aria-hidden="true"><use href="#i-leave"/></svg><span data-i18n="voice.leaveAll"></span></button>
             </div>
@@ -280,6 +284,15 @@
               <button type="button" class="mode" data-voice-mode="cam"><svg class="icon" aria-hidden="true"><use href="#i-camera"/></svg><strong data-i18n="mode.cam"></strong><small data-i18n="mode.cam.note"></small><span class="mode-count"></span></button>
               <button type="button" class="mode" data-voice-mode="stream"><svg class="icon" aria-hidden="true"><use href="#i-screen"/></svg><strong data-i18n="mode.stream"></strong><small data-i18n="mode.stream.note"></small><span class="mode-count"></span></button>
             </div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2 data-i18n="mediaLog.title"></h2></div>
+            <div class="toolbar">
+              <select class="input" id="mediaLogAccount" data-i18n-label="common.account"></select>
+              <label class="check"><input type="checkbox" id="mediaLogProblems" checked><span data-i18n="mediaLog.problems"></span></label>
+            </div>
+            <div class="rows rows-compact" id="mediaLogList"></div>
+            <button class="button ghost more" type="button" id="mediaLogMore" hidden data-i18n="common.more"></button>
           </div>
         </section>
 
@@ -410,6 +423,8 @@
                 <div><dt><code dir="ltr">stop</code></dt><dd data-i18n="commands.stop"></dd></div>
               </dl>
               <p class="note" data-i18n="commands.roomId"></p>
+              <p class="note" data-i18n="timed.alsoHere"></p>
+              <div class="actions"><button class="button small" type="button" id="commandTimed"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg><span data-i18n="timed.open"></span></button></div>
             </div>
             <div class="card">
               <h2 data-i18n="commands.recent"></h2>
@@ -485,7 +500,62 @@
         <h3 data-i18n="voice.accounts"></h3>
         <div class="rows rows-compact" id="taskMembers"></div>
       </div>
-      <div class="actions"><button class="button" type="button" id="taskDialogAdd"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span data-i18n="task.add"></span></button><button class="button danger" type="button" id="taskDialogStop"><svg class="icon" aria-hidden="true"><use href="#i-stop"/></svg><span data-i18n="task.stop"></span></button></div>
+      <div class="actions"><button class="button" type="button" id="taskDialogEdit"><svg class="icon" aria-hidden="true"><use href="#i-edit"/></svg><span data-i18n="task.edit"></span></button><button class="button" type="button" id="taskDialogPause"></button><button class="button" type="button" id="taskDialogAdd"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span data-i18n="task.add"></span></button><button class="button danger" type="button" id="taskDialogStop"><svg class="icon" aria-hidden="true"><use href="#i-stop"/></svg><span data-i18n="task.stop"></span></button></div>
+    </div>
+  </dialog>
+
+  <dialog id="taskEditDialog" aria-labelledby="taskEditTitle">
+    <form class="dialog-body" id="taskEditForm" autocomplete="off">
+      <div class="dialog-head"><h2 id="taskEditTitle"></h2><button class="icon-button" type="button" data-close data-i18n-label="common.close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+      <div class="field"><label for="taskEditInterval" data-i18n="task.interval"></label>
+        <span class="joined"><input class="input" type="number" id="taskEditInterval" min="1" max="1440" step="any" inputmode="decimal" required><select class="input" id="taskEditUnit" data-i18n-label="common.unit"><option value="minutes" data-i18n="common.minutes"></option><option value="hours" data-i18n="common.hours"></option></select></span>
+      </div>
+      <div class="field" data-edit="rotation"><span data-i18n="task.rooms"></span><div id="taskEditRooms"></div></div>
+      <label class="check" data-edit="rotation"><input type="checkbox" id="taskEditRandom"><span data-i18n="task.randomLabel"></span></label>
+      <div class="field" data-edit="cycle"><span data-i18n="task.states"></span>
+        <div class="checks checks-column" id="taskEditStates" role="group" data-i18n-label="task.states">
+          <label class="check"><input type="checkbox" value="unmute"><strong data-i18n="mode.unmute"></strong><small data-i18n="mode.unmute.note"></small></label>
+          <label class="check"><input type="checkbox" value="mute"><strong data-i18n="mode.mute"></strong><small data-i18n="mode.mute.note"></small></label>
+          <label class="check"><input type="checkbox" value="deaf"><strong data-i18n="mode.deaf"></strong><small data-i18n="mode.deaf.note"></small></label>
+          <label class="check"><input type="checkbox" value="cam"><strong data-i18n="mode.cam"></strong><small data-i18n="mode.cam.note"></small></label>
+          <label class="check"><input type="checkbox" value="stream"><strong data-i18n="mode.stream"></strong><small data-i18n="mode.stream.note"></small></label>
+        </div>
+      </div>
+      <p class="hint" id="taskEditHint"></p>
+      <p class="feedback" id="taskEditFeedback" role="status" hidden></p>
+      <div class="actions"><button class="button primary" type="submit" id="taskEditSave" data-i18n="task.save"></button><button class="button ghost" type="button" data-close data-i18n="common.cancel"></button></div>
+    </form>
+  </dialog>
+
+  <dialog id="timedDialog" aria-labelledby="timedTitle">
+    <form class="dialog-body" id="timedForm" autocomplete="off">
+      <div class="dialog-head"><h2 id="timedTitle"></h2><button class="icon-button" type="button" data-close data-i18n-label="common.close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+      <p class="note" id="timedNote"></p>
+      <label class="field" data-timed-start><span data-i18n="voice.server"></span><select class="input" id="timedGuild"></select></label>
+      <label class="field" data-timed-start><span data-i18n="voice.room"></span><select class="input" id="timedRoom"></select></label>
+      <div class="field"><label for="timedLength" data-i18n="timed.length"></label>
+        <span class="joined"><input class="input" type="number" id="timedLength" min="1" max="1440" step="1" value="10" inputmode="numeric" required><select class="input" id="timedUnit" data-i18n-label="common.unit"><option value="minutes" data-i18n="common.minutes"></option><option value="hours" data-i18n="common.hours"></option></select></span>
+      </div>
+      <p class="hint" id="timedHint"></p>
+      <p class="feedback" id="timedFeedback" role="status" hidden></p>
+      <div class="actions"><button class="button primary" type="submit" id="timedConfirm"></button><button class="button ghost" type="button" data-close data-i18n="common.cancel"></button></div>
+    </form>
+  </dialog>
+
+  <dialog id="backupDialog" aria-labelledby="backupDialogTitle">
+    <div class="dialog-body">
+      <div class="dialog-head"><h2 id="backupDialogTitle" data-i18n="backup.title"></h2><button class="icon-button" type="button" data-close data-i18n-label="common.close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+      <p class="feedback" id="backupFeedback" role="status" hidden></p>
+      <div class="stack" id="backupContents">
+        <dl class="facts" id="backupFacts"></dl>
+        <label class="check"><input type="checkbox" id="backupImages" checked><span id="backupImagesText"></span></label>
+        <div class="stack" id="backupProblems"></div>
+        <details class="more-info"><summary data-i18n="backup.restore"></summary>
+          <ol id="backupSteps"></ol>
+        </details>
+        <p class="note" data-i18n="backup.missing"></p>
+      </div>
+      <div class="actions"><button class="button primary" type="button" id="backupDownload"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="backup.download"></span></button><button class="button ghost" type="button" data-close data-i18n="common.cancel"></button></div>
     </div>
   </dialog>
 

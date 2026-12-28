@@ -1,10 +1,12 @@
 // Overview: every account, where it is, and what needs attention.
-import { accountStatus, accountTitle, isOnline, modeOf, onlineClients, post, store } from '../core.js';
-import { count, formatDateTime, ltr, serverText, t } from '../i18n.js';
+import { accountStatus, accountTitle, api, isOnline, modeOf, onlineClients, post, store } from '../core.js';
+import { count, formatBytes, formatDateTime, ltr, serverText, t } from '../i18n.js';
 import { loadSnapshot } from '../live.js';
 import { runOperation } from '../operations.js';
 import { allTasks, tasksOf } from '../tasks.js';
-import { avatar, button, byId, chip, countdown, empty, errorText, fillSelect, h, icon, nameLine, renderList, setText, toast, withBusy } from '../ui.js';
+import {
+  avatar, button, byId, chip, countdown, empty, errorText, feedback, fillSelect, h, icon, nameLine, openDialog, renderList, setDisabled, setText, toast,
+} from '../ui.js';
 
 const PAGE = 20;
 const STATUS_TONES = { room: 'success', ready: '', reconnecting: 'warn', offline: 'error', verification: 'error' };
@@ -97,16 +99,46 @@ function matches(client, query) {
     .some((value) => String(value || '').toLocaleLowerCase().includes(query));
 }
 
-async function downloadBackup() {
+// What a backup would hold now, before it is downloaded.
+async function openBackup() {
+  const note = byId('backupFeedback');
+  const contents = byId('backupContents');
+  contents.hidden = true;
+  setDisabled(byId('backupDownload'), true);
+  feedback(note, t('common.loading'), 'pending');
+  openDialog(byId('backupDialog'));
   try {
-    const response = await fetch('/api/storage/portable-backup', { credentials: 'same-origin' });
-    if (!response.ok) throw new Error((await response.json().catch(() => null))?.error || t('error.http', { status: response.status }));
-    const name = /filename="([^"]+)"/.exec(response.headers.get('content-disposition') || '')?.[1] || 'voice-studio-backup.json';
-    const url = URL.createObjectURL(await response.blob());
-    h('a', { href: url, download: name }).click();
-    setTimeout(() => URL.revokeObjectURL(url), 10_000);
-    toast(t('backup.done'), 'success');
-  } catch (error) { toast(errorText(error), 'error'); }
+    drawBackup(await api('/api/storage/portable-backup/summary'));
+    feedback(note);
+    contents.hidden = false;
+  } catch (error) { feedback(note, errorText(error), 'error'); }
+}
+function drawBackup({ accounts, offline, tasks, playing, images, accountsUnreadable, key }) {
+  const fact = (label, value, more) => h('div', {}, h('dt', {}, t(label)), h('dd', {}, value), more && h('small', {}, more));
+  byId('backupFacts').replaceChildren(
+    fact('backup.accounts', count(accounts, 'account'), offline > 0 && t('backup.offline', { count: count(offline, 'account') })),
+    fact('backup.tasks', ltr(tasks)),
+    fact('backup.playing', ltr(playing)));
+  const withImages = byId('backupImages');
+  withImages.checked = images.count > 0;
+  withImages.disabled = !images.count;
+  setText(byId('backupImagesText'), images.count ? t('backup.images', { count: count(images.count, 'image'), size: formatBytes(images.bytes) }) : t('backup.noImages'));
+  const problems = [
+    accountsUnreadable && t('backup.unreadable'),
+    images.lost > 0 && t('backup.lost', { count: count(images.lost, 'image') }),
+    !key && t('backup.noKey'),
+  ].filter(Boolean);
+  byId('backupProblems').replaceChildren(...problems.map((text) => h('p', { class: 'hint is-warn' }, text)));
+  const steps = [key && t('backup.step.key', { key }), t('backup.step.file'), t('backup.step.start')].filter(Boolean);
+  byId('backupSteps').replaceChildren(...steps.map((text) => h('li', {}, text)));
+  setDisabled(byId('backupDownload'), !accounts);
+}
+// The browser saves the file while it arrives, so its size does not matter.
+function downloadBackup() {
+  const images = byId('backupImages').checked ? 1 : 0;
+  h('a', { href: `/api/storage/portable-backup?images=${images}`, download: '' }).click();
+  byId('backupDialog').close();
+  toast(t('backup.started'), 'success');
 }
 
 function renderStats() {
@@ -130,7 +162,8 @@ export const dashboard = {
     for (const tab of document.querySelectorAll('[data-filter]')) {
       tab.addEventListener('click', () => { filter = tab.dataset.filter; shown = PAGE; this.render(); });
     }
-    byId('backupButton').addEventListener('click', (event) => withBusy(event.currentTarget, downloadBackup));
+    byId('backupButton').addEventListener('click', openBackup);
+    byId('backupDownload').addEventListener('click', downloadBackup);
   },
   render() {
     renderStats();

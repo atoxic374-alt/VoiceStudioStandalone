@@ -13,6 +13,7 @@ export const store = {
   profile: null,
   media: { avatars: [], banners: [], counts: { avatars: 0, banners: 0 } },
   nitro: new Map(), // lower-case account name → Nitro and tag details
+  mediaLog: null, // what became of every Video and Stream; loaded with the Voice section
   joins: new Map(), // account → how joining a server went, or is going
   joinRun: null, // the accounts that join one after another
   login: {}, // who uses this page: `role` is owner or client

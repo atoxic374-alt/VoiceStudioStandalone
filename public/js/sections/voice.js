@@ -1,11 +1,13 @@
 // Rooms and voice states, for exactly the accounts that are ticked.
-import { accountTitle, findClient, guildList, modeOf, onlineClients, post, refresh, roomList, store, VOICE_MODES } from '../core.js';
-import { chooseAccounts } from '../choose.js';
+import { accountTitle, findClient, guildList, modeOf, onlineClients, post, refresh, roomList, roomName, store, VOICE_MODES } from '../core.js';
+import { chooseAccounts, chooseRooms } from '../choose.js';
 import { count, isolate, list, ltr, t } from '../i18n.js';
-import { loadSnapshot } from '../live.js';
-import { applyVoiceState, runOperation } from '../operations.js';
+import { loadMediaLog, loadSnapshot } from '../live.js';
+import { drawMediaLog, initMediaLog } from '../media-log.js';
+import { applyVoiceState, describeResult, runOperation } from '../operations.js';
 import { accountItems, createPicker } from '../picker.js';
-import { byId, fillSelect, setDisabled, setText, withBusy } from '../ui.js';
+import { canGather, openTimedRoom } from '../timed-room.js';
+import { byId, errorText, fillSelect, setDisabled, setText, toast, withBusy } from '../ui.js';
 import { leaveRoom } from './dashboard.js';
 
 let accounts = null;
@@ -39,6 +41,7 @@ export function roomItems(guild, chosen) {
     const reach = chosen.length > room.accounts.length;
     return {
       id: room.id,
+      accounts: room.accounts, // who of the chosen ones may enter
       icon: 'volume',
       title: room.name,
       subtitle: inside.length ? t('voice.accountsInside', { accounts: list(inside.slice(0, 3)) + (inside.length > 3 ? ` +${inside.length - 3}` : '') }) : '',
@@ -78,6 +81,27 @@ const chooseLeavers = () => chooseAccounts({
   // The window with the results takes over from here.
   confirm: (chosen) => { leaveRoom(chosen).finally(refresh); },
 });
+const spread = (chosen, channelIds) => runOperation({
+  title: t('voice.spreading', { count: count(channelIds.length, 'room') }),
+  accounts: chosen,
+  run: () => post('/api/voice/distribute-random', { accounts: chosen, guildId, channelIds }),
+  // The one answer that is not the same for every account: its room.
+  describe: (result) => {
+    const row = describeResult(result);
+    return row.tone === 'success' ? { ...row, text: roomName(guildId, result.channelId) } : row;
+  },
+});
+function chooseSpread() {
+  const chosen = accounts.value();
+  chooseRooms({
+    title: t('voice.spreadTitle'),
+    text: t('voice.spreadText', { count: count(chosen.length, 'account') }),
+    action: t('voice.spreadConfirm'),
+    atLeast: 2,
+    load: async () => roomItems(guildId, chosen),
+    confirm: (channelIds) => { spread(chosen, channelIds).finally(refresh); },
+  });
+}
 
 export const voice = {
   init() {
@@ -89,10 +113,14 @@ export const voice = {
     press('voiceJoinAll', () => join(onlineClients().map((client) => client.name), rooms.value()[0], '/api/voice/join-all'));
     press('voiceLeave', () => leaveRoom(accounts.value()));
     byId('voiceLeaveAll').addEventListener('click', chooseLeavers);
+    byId('voiceSpread').addEventListener('click', chooseSpread);
+    byId('voiceTimed').addEventListener('click', () => openTimedRoom({ guildId, channelId: rooms.value()[0] }));
     for (const node of document.querySelectorAll('[data-voice-mode]')) {
       node.addEventListener('click', () => withBusy(node, () => applyMode(node.dataset.voiceMode)).finally(refresh));
     }
+    initMediaLog();
   },
+  show() { loadMediaLog().catch((error) => toast(errorText(error), 'error')); },
   render() {
     accounts.setItems(accountItems(store.clients, { subtitle: whereabouts, tags: (client) => (client.voice ? [{ text: t(`mode.${modeOf(client.voice)}`), tone: `mode-${modeOf(client.voice)}` }] : []) }));
     const chosen = accounts.value();
@@ -110,8 +138,10 @@ export const voice = {
     const online = onlineClients().length;
     setDisabled(byId('voiceJoin'), !chosen.length || !channelId);
     setDisabled(byId('voiceJoinAll'), !channelId || !online);
+    setDisabled(byId('voiceSpread'), !chosen.length || !guildId);
     setDisabled(byId('voiceLeave'), !inRooms.some((client) => chosen.includes(client.name)));
     setDisabled(byId('voiceLeaveAll'), !inRooms.length);
+    setDisabled(byId('voiceTimed'), !canGather());
     setText(byId('voiceJoin').lastElementChild, chosen.length > 1 ? t('voice.joinCount', { count: count(chosen.length, 'account') }) : t('voice.join'));
     setText(byId('voiceJoinAll').lastElementChild, t('voice.joinAll', { count: count(online, 'account') }));
     const hint = !chosen.length ? t('voice.needAccounts') : !channelId ? t('voice.needRoom') : '';
@@ -126,5 +156,6 @@ export const voice = {
       setText(node.querySelector('.mode-count'), using && using < modes.length ? ltr(using) : '');
     }
     setText(byId('modeHint'), modes.length ? t('voice.modeFor', { count: count(modes.length, 'account') }) : t('voice.modeNeedsRoom'));
+    drawMediaLog();
   },
 };

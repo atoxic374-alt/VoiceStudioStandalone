@@ -333,7 +333,7 @@ a.stat:hover { border-color: var(--gold-line); }
 .more-info { padding: 10px 14px; border: 1px solid var(--line); border-radius: var(--radius-small); }
 .more-info summary, .own-phrases summary { cursor: pointer; font-weight: 600; font-size: 14px; }
 .more-info[open] summary { margin-bottom: 8px; }
-.more-info ul { display: grid; gap: 4px; padding-inline-start: 20px; color: var(--muted); font-size: 14px; }
+.more-info :is(ul, ol) { display: grid; gap: 4px; margin: 0; padding-inline-start: 20px; color: var(--muted); font-size: 14px; }
 .commands { display: grid; gap: 8px; font-size: 14px; }
 .commands > div { display: grid; grid-template-columns: 104px minmax(0, 1fr); gap: 12px; }
 code { color: var(--gold); font-family: ui-monospace, Consolas, monospace; font-size: 13.5px; }
