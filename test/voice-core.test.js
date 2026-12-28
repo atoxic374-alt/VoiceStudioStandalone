@@ -3112,6 +3112,11 @@ test('server client device binding validates records, enforces bound device, and
       out.rebindAfterRotateStatus = (await login('client-pass-2')).status;
       out.finalStatus = await status();
 
+      delete process.env.APP_PASSWORD;
+      delete process.env.CLIENT_PASSWORD;
+      const locked = await login('anything');
+      out.withoutPasswords = { status: locked.status, error: (await locked.json()).error };
+
       fs.writeFileSync(path.join(process.env.DATA_DIR, 'out.json'), JSON.stringify(out));
       server.close();
       process.exit(0);
@@ -3146,6 +3151,8 @@ test('server client device binding validates records, enforces bound device, and
   assert.equal(out.afterRotateStatus.clientBound, false, 'rotated CLIENT_PASSWORD must clear clientBound');
   assert.equal(out.rebindAfterRotateStatus, 200);
   assert.equal(out.finalStatus.clientBound, true);
+  assert.equal(out.withoutPasswords.status, 503);
+  assert.match(out.withoutPasswords.error, /No access password is set/, 'a missing setting is not called a wrong password');
 });
 
 test('browser and device profile data stays consistent across ws.properties, HTTP headers, and Client options', (t) => {

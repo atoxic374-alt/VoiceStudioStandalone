@@ -5813,6 +5813,8 @@ async function connectOne(token, name) {
 
 app.post('/api/auth', (req, res) => {
   if (!AUTH_ENABLED) return ok(res, { authenticated: true, required: false, role: 'owner' });
+  // Otherwise every password would be called wrong, and nobody could find out why.
+  if (!process.env.APP_PASSWORD && !process.env.CLIENT_PASSWORD) return fail(res, new Error('No access password is set on this server'), 503);
   const supplied = String(req.body?.password || '');
   const ip = req.ip || req.socket.remoteAddress || 'unknown'; const now = Date.now(); const attempt = getRateLimitBucket(authAttempts, ip, now);
   if (now - attempt.start > 15 * 60 * 1000) { attempt.start = now; attempt.count = 0; }

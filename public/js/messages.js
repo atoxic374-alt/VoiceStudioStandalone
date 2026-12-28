@@ -594,6 +594,7 @@ export const SERVER_MESSAGES = {
     [/^An account named (.+?) is already connected/, 'يوجد حساب آخر مربوط بالاسم $1'],
     [/^A Discord token is required$/, 'أدخل التوكن'],
     [/^Invalid access password$/, 'كلمة المرور غير صحيحة.'],
+    [/^No access password is set on this server$/, 'لم تُضبط كلمة مرور على هذا الخادم. أضف المتغير APP_PASSWORD إلى إعداداته، ثم أعد تشغيله.'],
     [/^This client password is already bound to another device$/, 'كلمة مرور العميل مرتبطة بجهاز آخر. اطلب من المالك تغييرها.'],
     [/^Too many authentication attempts/, 'محاولات كثيرة. أعد المحاولة بعد 15 دقيقة.'],
     [/^Too many requests/, 'طلبات كثيرة؛ أعد المحاولة بعد قليل'],
