@@ -326,6 +326,7 @@
                 <span class="joined"><input class="input" type="number" id="taskInterval" min="1" max="1440" step="1" value="5" inputmode="numeric"><select class="input" id="taskUnit" data-i18n-label="common.unit"><option value="minutes" data-i18n="common.minutes"></option><option value="hours" data-i18n="common.hours"></option></select></span>
               </div>
               <label class="check" data-only="rotation"><input type="checkbox" id="taskRandom"><span data-i18n="task.randomLabel"></span></label>
+              <label class="check" data-only="cycle" hidden><input type="checkbox" id="taskRandomStates" checked><span data-i18n="task.randomLabel"></span></label>
             </div>
             <p class="hint" id="taskHint"></p>
             <div class="actions"><button class="button primary" type="submit" id="taskStart"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="task.start"></span></button></div>
@@ -519,7 +520,6 @@
         <span class="joined"><input class="input" type="number" id="taskEditInterval" min="1" max="1440" step="any" inputmode="decimal" required><select class="input" id="taskEditUnit" data-i18n-label="common.unit"><option value="minutes" data-i18n="common.minutes"></option><option value="hours" data-i18n="common.hours"></option></select></span>
       </div>
       <div class="field" data-edit="rotation"><span data-i18n="task.rooms"></span><div id="taskEditRooms"></div></div>
-      <label class="check" data-edit="rotation"><input type="checkbox" id="taskEditRandom"><span data-i18n="task.randomLabel"></span></label>
       <div class="field" data-edit="cycle"><span data-i18n="task.states"></span>
         <div class="checks checks-column" id="taskEditStates" role="group" data-i18n-label="task.states">
           <label class="check"><input type="checkbox" value="unmute"><strong data-i18n="mode.unmute"></strong><small data-i18n="mode.unmute.note"></small></label>
@@ -529,6 +529,7 @@
           <label class="check"><input type="checkbox" value="stream"><strong data-i18n="mode.stream"></strong><small data-i18n="mode.stream.note"></small></label>
         </div>
       </div>
+      <label class="check"><input type="checkbox" id="taskEditRandom"><span data-i18n="task.randomLabel"></span></label>
       <p class="hint" id="taskEditHint"></p>
       <p class="feedback" id="taskEditFeedback" role="status" hidden></p>
       <div class="actions"><button class="button primary" type="submit" id="taskEditSave" data-i18n="task.save"></button><button class="button ghost" type="button" data-close data-i18n="common.cancel"></button></div>

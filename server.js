@@ -2297,8 +2297,8 @@ function createRotationTask({ channels, randomOrder = false, ...options }) {
   task.accountNextAt = Object.fromEntries(task.accounts.map((name) => [name, task.nextAt]));
   return task;
 }
-function createStateCycleTask({ states, ...options }) {
-  return createTask('cycle', { ...options, states, accountStateIdx: {}, accountPendingStateIdx: {}, stateHistory: {} });
+function createStateCycleTask({ states, randomOrder = true, ...options }) {
+  return createTask('cycle', { ...options, states, randomOrder: randomOrder !== false, accountStateIdx: {}, accountPendingStateIdx: {}, stateHistory: {} });
 }
 // beforeStep(name, isStillValid) may delay a scheduled step or, by resolving to
 // false, skip it. It never runs before the first step of a task.
@@ -2394,7 +2394,11 @@ async function runStateCycleStep(task, { beforeStep = null, worker = advanceStat
 }
 async function advanceStateCycleAccount(task, name, runToken = Number(task.runToken || 0), { byHand = false } = {}) {
   // The state is chosen once: a retry repeats it instead of jumping to another.
-  const index = nextStateIndex(task.states, task.stateHistory?.[name] || []);
+  const history = task.stateHistory?.[name] || [];
+  // In order, the first step is the first state of the list.
+  const index = task.randomOrder === false
+    ? (history.length ? history.at(-1) + 1 : 0) % task.states.length
+    : nextStateIndex(task.states, history);
   task.accountPendingStateIdx = { ...(task.accountPendingStateIdx || {}), [name]: index };
   const result = await withResultRetry(async () => {
     await waitForRoomMoves(name);
@@ -8013,7 +8017,7 @@ app.post('/api/voice/task/update', async (req, res) => {
     changeCycleStates(task, states);
   }
   if (channels) task.channels = channels;
-  if (isRotation && typeof randomOrder === 'boolean') task.randomOrder = randomOrder;
+  if (typeof randomOrder === 'boolean') task.randomOrder = randomOrder;
   if (intervalMs !== undefined) changeTaskInterval(task, taskIntervalMs(intervalMs, task.intervalMs));
   task.scheduleNext?.();
   persistAutomationTasks();
@@ -8073,7 +8077,7 @@ app.post('/api/voice/state-cycle/start', async (req, res) => {
     // Same-kind replacement, as for rotations and `rot`. The previous cycle stays
     // until the new request is known to be valid.
     for (const name of accounts) removeAccountFromAutomationTasks(name, ['cycle']);
-    const task = createStateCycleTask({ accounts, guildId, guildName: req.body?.guildName, states, intervalMs: taskIntervalMs(req.body?.intervalMs, 300_000) });
+    const task = createStateCycleTask({ accounts, guildId, guildName: req.body?.guildName, states, randomOrder: req.body?.randomOrder, intervalMs: taskIntervalMs(req.body?.intervalMs, 300_000) });
     attachStateCycleRunner(task);
     stateCycles.set(task.id, task);
     persistAutomationTasks();
@@ -8143,6 +8147,8 @@ async function restoreAutomationTasks(saved = loadAutomationTasks()) {
       const legacyIndex = Number(item.accountStateIdx?.[firstAccount] ?? (Array.isArray(firstHistory) ? firstHistory.at(-1) : NaN));
       return {
         intervalMs, nextAt: Number(item.nextAt) || Date.now() + intervalMs, accountStateIdx: { ...(item.accountStateIdx || {}) }, stateHistory: { ...(item.stateHistory || {}) },
+        // Tasks saved before there was a choice changed their states at random.
+        randomOrder: item.randomOrder !== false,
         currentStateIdx: isStateIndex(Number(item.currentStateIdx ?? NaN)) ? Number(item.currentStateIdx) : isStateIndex(legacyIndex) ? legacyIndex : 0,
       };
     });

@@ -44,8 +44,9 @@ function taskSteps(task) {
 }
 function taskSummary(task) {
   const parts = [t('task.every', { interval: formatInterval(task.intervalMs) })];
-  if (task.type === 'rotation') parts.push(count(task.channels?.length || 0, 'room'), t(task.randomOrder ? 'task.random' : 'task.inOrder'));
-  else parts.push(taskSteps(task).join(` ${t('common.arrow')} `));
+  if (task.type === 'rotation') parts.push(count(task.channels?.length || 0, 'room'));
+  else parts.push(task.randomOrder ? list(taskSteps(task)) : taskSteps(task).join(` ${t('common.arrow')} `));
+  parts.push(t(task.randomOrder ? 'task.random' : 'task.inOrder'));
   return parts.join(' · ');
 }
 const taskData = (task) => ({
@@ -143,7 +144,7 @@ function drawDetails() {
     { id: 'since', label: t('task.since'), value: formatDateTime(task.startedAt) },
     { id: 'next', label: t('task.next'), value: data.paused ? '—' : formatDateTime(task.nextAt) },
     { id: 'steps', label: t(task.type === 'rotation' ? 'task.rooms' : 'task.states'), value: list(taskSteps(task)) },
-    ...(task.type === 'rotation' ? [{ id: 'order', label: t('task.order'), value: t(task.randomOrder ? 'task.random' : 'task.inOrder') }] : []),
+    { id: 'order', label: t('task.order'), value: t(task.randomOrder ? 'task.random' : 'task.inOrder') },
   ];
   renderList(byId('taskFacts'), facts, { key: (item) => item.id, render: (item) => fact(item.label, item.value) });
   renderList(byId('taskMembers'), data.accounts, { key: (member) => member.name, render: memberRow });
@@ -201,11 +202,11 @@ function taskChanges(task) {
   const changes = {};
   const wanted = readInterval(byId('taskEditInterval'), byId('taskEditUnit'));
   if (wanted !== task.intervalMs) changes.intervalMs = wanted;
+  if (byId('taskEditRandom').checked !== !!task.randomOrder) changes.randomOrder = byId('taskEditRandom').checked;
   const inOrder = (before, chosen) => [...before.filter((item) => chosen.includes(item)), ...chosen.filter((item) => !before.includes(item))];
   if (task.type === 'rotation') {
     const channelIds = inOrder(task.channels, editRooms.value());
     if (String(channelIds) !== String(task.channels)) changes.channelIds = channelIds;
-    if (byId('taskEditRandom').checked !== !!task.randomOrder) changes.randomOrder = byId('taskEditRandom').checked;
   } else {
     const before = task.states.map(modeOf);
     const modes = inOrder(before, checkedStates(byId('taskEditStates')));
@@ -279,7 +280,7 @@ async function startTask() {
   feedback(note);
   try {
     if (type === 'rotation') await post('/api/voice/rotation/start', { ...base, channelIds: rooms.value(), randomOrder: byId('taskRandom').checked });
-    else await post('/api/voice/state-cycle/start', { ...base, states: chosenStates().map((mode) => VOICE_MODES[mode]) });
+    else await post('/api/voice/state-cycle/start', { ...base, states: chosenStates().map((mode) => VOICE_MODES[mode]), randomOrder: byId('taskRandomStates').checked });
     const title = t(type === 'rotation' ? 'task.rotation' : 'task.cycle');
     toast(t('task.startedToast'), 'success');
     chosen.forEach((account) => logActivity({ title: t('task.startedToast'), detail: `${title} — ${isolate(guildName)}`, tone: 'success', account }));
