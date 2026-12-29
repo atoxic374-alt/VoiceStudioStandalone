@@ -2973,7 +2973,7 @@ test('an account keeps its identity when it is renamed or replaced mid-operation
   assert.equal(currentIdentityName({ ...identity, name: preferred }), preferred, 'the same user may reconnect');
 });
 
-test('humanBehaviorSuite honors dataDir, contextFilePath, queue options, and migration labels', (t) => {
+test('humanBehaviorSuite honors dataDir, contextFilePath, queue options, and migration labels', async (t) => {
   const { createHumanBehaviorSuite, HumanBehaviorSimulator, StaggeredLoginQueue } = require('../humanBehaviorModule');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-suite-'));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
@@ -3012,7 +3012,7 @@ test('humanBehaviorSuite honors dataDir, contextFilePath, queue options, and mig
   suite.contextStore.getOrCreateContext('', null, { sessionId: 'default-sess' });
   assert.equal(suite.profileStore.migrateAccountName('missing-a', 'missing-b'), false);
   assert.equal(suite.contextStore.migrate('', 'alice'), null);
-  assert.equal(suite.contextStore.contexts['default-account'].sessionId, 'default-sess');
+  assert.equal(suite.contextStore.liveState('').sessionId, 'default-sess');
 
   // Pre-login hashed key matches between stores without double hashing and migrates with readable labels.
   const tempHash = '0123456789abcdef';
@@ -3026,7 +3026,7 @@ test('humanBehaviorSuite honors dataDir, contextFilePath, queue options, and mig
   assert.equal(suite.profileStore.profiles[aliceKey].accountKey, 'alice');
   assert.equal(suite.contextStore.contexts[tempHash], undefined);
   assert.equal(suite.contextStore.contexts[aliceKey].accountLabel, 'alice');
-  assert.equal(suite.contextStore.contexts[aliceKey].sessionId, 'sess-1');
+  assert.equal(suite.contextStore.liveState('alice').sessionId, 'sess-1');
 
   // Migrating to a hash string must keep the previous readable label.
   const nextHash = 'fedcba9876543210';
@@ -3034,6 +3034,8 @@ test('humanBehaviorSuite honors dataDir, contextFilePath, queue options, and mig
   assert.equal(suite.profileStore.profiles[nextHash].accountKey, 'alice');
   assert.equal(suite.contextStore.contexts[nextHash].accountLabel, 'alice');
 
+  // Session contexts are written in the background: wait until they are on disk.
+  await suite.contextStore.flush();
   assert.ok(fs.existsSync(path.join(tmpDir, 'discord-client-profiles.json')));
   assert.ok(fs.existsSync(path.join(tmpDir, 'account-session-contexts.json')));
 });
