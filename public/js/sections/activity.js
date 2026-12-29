@@ -2,7 +2,8 @@
 import { clearActivity, readActivity } from '../activity-log.js';
 import { findClient, on, refresh, titleOf } from '../core.js';
 import { formatDateTime, serverText, t } from '../i18n.js';
-import { avatar, byId, chip, confirmAction, empty, fillSelect, h, icon, renderList } from '../ui.js';
+import { fillAccounts, fillFilter } from '../menu.js';
+import { avatar, byId, chip, confirmAction, empty, h, icon, renderList, withAccount } from '../ui.js';
 
 const PAGE = 40;
 const TONES = ['success', 'warn', 'error'];
@@ -28,9 +29,8 @@ export const activity = {
   },
   render() {
     const entries = readActivity();
-    const names = [...new Set(entries.map((entry) => entry.account).filter(Boolean))].sort();
-    fillSelect(byId('activityAccount'), [{ value: '', label: t('common.allAccounts') }, ...names.map((name) => ({ value: name, label: titleOf(name) }))], byId('activityAccount').value);
-    fillSelect(byId('activityTone'), ['', ...TONES].map((tone) => ({ value: tone, label: t(`activity.tone.${tone || 'all'}`) })), byId('activityTone').value);
+    fillAccounts(byId('activityAccount'), entries);
+    fillFilter(byId('activityTone'), t('activity.tone.all'), TONES.map((tone) => ({ value: tone, label: t(`activity.tone.${tone}`) })));
     const query = byId('activitySearch').value.trim().toLocaleLowerCase();
     const account = byId('activityAccount').value;
     const tone = byId('activityTone').value;
@@ -38,7 +38,7 @@ export const activity = {
       .map((entry, index) => ({ ...entry, id: `${entry.time}-${entries.length - index}` }))
       .filter((entry) => (!account || entry.account === account) && (!tone || entry.tone === tone)
         && (!query || `${entry.title} ${entry.detail} ${titleOf(entry.account || '')}`.toLocaleLowerCase().includes(query)));
-    renderList(byId('activityList'), rows.slice(0, shown), { key: (row) => row.id, render: logRow, emptyNode: empty(t(entries.length ? 'common.noMatch' : 'activity.none'), 'list') });
+    renderList(byId('activityList'), rows.slice(0, shown), { key: (row) => row.id, signature: withAccount, render: logRow, emptyNode: empty(t(entries.length ? 'common.noMatch' : 'activity.none'), 'list') });
     byId('activityMore').hidden = rows.length <= shown;
     byId('activityClear').hidden = !entries.length;
   },

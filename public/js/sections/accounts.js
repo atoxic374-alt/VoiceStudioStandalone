@@ -4,7 +4,7 @@ import { findClient, on, onlineClients, post, refresh, store, titleOf } from '..
 import { count, isolate, list, serverText, t } from '../i18n.js';
 import { loadCatalog, loadJoins, loadSnapshot } from '../live.js';
 import { accountItems, createPicker } from '../picker.js';
-import { avatar, byId, chip, countdown, empty, errorText, feedback, h, icon, nameLine, renderList, setDisabled, setText, showFailure, showMessage, toast, withBusy } from '../ui.js';
+import { avatar, byId, chip, countdown, empty, errorText, feedback, h, icon, nameLine, renderList, setDisabled, setText, showFailure, showMessage, toast, withAccount, withBusy } from '../ui.js';
 
 const RESULTS_STAY_S = 180; // long enough to correct the tokens with the reasons in view
 let mode = 'one';
@@ -244,7 +244,7 @@ export const accounts = {
     drawRun();
     renderList(byId('joinList'), [...store.joins.values()], {
       key: (join) => join.account,
-      signature: (join) => JSON.stringify([join, titleOf(join.account), findClient(join.account)?.avatar]),
+      signature: withAccount,
       render: joinRow,
       emptyNode: empty(t('join.empty')),
     });

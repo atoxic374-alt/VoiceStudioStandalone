@@ -4,10 +4,11 @@ import { chooseAccounts, chooseRooms } from '../choose.js';
 import { count, isolate, list, ltr, t } from '../i18n.js';
 import { loadMediaLog, loadSnapshot } from '../live.js';
 import { drawMediaLog, initMediaLog } from '../media-log.js';
+import { fillMenu } from '../menu.js';
 import { applyVoiceState, describeResult, runOperation } from '../operations.js';
 import { accountItems, createPicker } from '../picker.js';
 import { canGather, openTimedRoom } from '../timed-room.js';
-import { byId, errorText, fillSelect, setDisabled, setText, toast, withBusy } from '../ui.js';
+import { byId, errorText, setDisabled, setText, toast, withBusy } from '../ui.js';
 import { leaveRoom } from './dashboard.js';
 
 let accounts = null;
@@ -27,9 +28,9 @@ export function guildOptions(guilds, chosen, placeholder) {
   const mine = guilds.filter((guild) => !chosen.length || chosen.some((name) => guild.accounts.has(name)));
   const others = guilds.filter((guild) => !mine.includes(guild));
   return [
-    { value: '', label: placeholder },
+    { value: '', label: placeholder, placeholder: true },
     ...mine.map(option),
-    ...(others.length ? [{ label: t('voice.otherServers'), options: others.map(option) }] : []),
+    ...(others.length ? [{ heading: t('voice.otherServers') }, ...others.map(option)] : []),
   ];
 }
 
@@ -130,7 +131,7 @@ export const voice = {
       const current = store.clients.find((client) => chosen.includes(client.name) && client.voice)?.voice.guildId;
       guildId = guilds.length === 1 ? guilds[0].id : current || '';
     }
-    fillSelect(byId('voiceGuild'), guildOptions(guilds, chosen, t(guilds.length ? 'voice.pickServer' : 'voice.noServers')), guildId);
+    fillMenu(byId('voiceGuild'), guildOptions(guilds, chosen, t(guilds.length ? 'voice.pickServer' : 'voice.noServers')), guildId);
     rooms.setItems(guildId ? roomItems(guildId, chosen) : []);
 
     const [channelId] = rooms.value();

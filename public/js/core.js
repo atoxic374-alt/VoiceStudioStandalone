@@ -1,5 +1,5 @@
 // Shared state, the change bus and server calls. Nothing here touches the page.
-import { t } from './i18n.js';
+import { alphabetical, t } from './i18n.js';
 
 export const store = {
   clients: [], // every saved account; `id` is null while it is not connected
@@ -123,7 +123,7 @@ export function guildList() {
     if (!guilds.has(entry.guildId)) guilds.set(entry.guildId, { id: entry.guildId, name: entry.guildName, icon: entry.guildIcon, accounts: new Map() });
     guilds.get(entry.guildId).accounts.set(entry.account, entry.voiceChannels || []);
   }
-  return [...guilds.values()].sort((a, b) => a.name.localeCompare(b.name));
+  return alphabetical(guilds.values());
 }
 
 // The rooms of one server, with the accounts that may enter each of them.
@@ -138,7 +138,7 @@ export function roomList(guildId, accounts = null) {
       room.accounts.push(entry.account);
     }
   }
-  return [...rooms.values()].sort((a, b) => a.name.localeCompare(b.name));
+  return alphabetical(rooms.values());
 }
 
 // Without a server, every server is searched.

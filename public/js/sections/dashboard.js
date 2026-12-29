@@ -1,11 +1,12 @@
 // Overview: every account, where it is, and what needs attention.
 import { accountStatus, accountTitle, isOnline, modeOf, onlineClients, post, store } from '../core.js';
-import { count, formatDateTime, ltr, serverText, t } from '../i18n.js';
+import { alphabetical, count, formatDateTime, ltr, serverText, t } from '../i18n.js';
 import { loadSnapshot } from '../live.js';
+import { fillMenu } from '../menu.js';
 import { runOperation } from '../operations.js';
 import { allTasks, tasksOf } from '../tasks.js';
 import {
-  avatar, button, byId, chip, countdown, empty, errorText, feedback, fillSelect, h, icon, nameLine, openDialog, renderList, setDisabled, setText, toast, withBusy,
+  avatar, button, byId, chip, countdown, empty, errorText, feedback, h, icon, nameLine, openDialog, renderList, setDisabled, setText, toast, withBusy,
 } from '../ui.js';
 
 const PAGE = 20;
@@ -94,10 +95,11 @@ function accountRow({ client, title, status, members, tasks }) {
     connections && h('p', { class: 'row-info' }, connections));
 }
 
+// The rows are in the order of their accounts already, and those that are alike stay in it.
 const sorters = {
-  account: (a, b) => a.title.localeCompare(b.title),
-  server: (a, b) => (a.client.voice?.guildName || '\uffff').localeCompare(b.client.voice?.guildName || '\uffff') || a.title.localeCompare(b.title),
-  members: (a, b) => b.members - a.members || a.title.localeCompare(b.title),
+  account: (rows) => rows,
+  server: (rows) => alphabetical(rows, ({ client }) => client.voice?.guildName),
+  members: (rows) => rows.sort((a, b) => b.members - a.members),
 };
 
 function matches(client, query) {
@@ -184,13 +186,14 @@ export const dashboard = {
     renderStats();
     byId('backupCard').hidden = store.login.role === 'client'; // It holds every account.
     const sort = byId('dashboardSort');
-    fillSelect(sort, ['account', 'server', 'members'].map((value) => ({ value, label: t(`dashboard.sort.${value}`) })), sort.value || 'account');
+    fillMenu(sort, alphabetical(Object.keys(sorters).map((value) => ({ value, label: t(`dashboard.sort.${value}`) })), ({ label }) => label), sort.value || 'account');
     for (const tab of document.querySelectorAll('[data-filter]')) {
       tab.setAttribute('aria-pressed', String(tab.dataset.filter === filter));
       setText(tab.querySelector('.tab-count'), ltr(store.clients.filter(filters[tab.dataset.filter]).length));
     }
     const query = byId('dashboardSearch').value.trim().toLocaleLowerCase();
-    const rows = store.clients.filter((client) => filters[filter](client) && matches(client, query)).map(rowData).sort(sorters[sort.value]);
+    const found = store.clients.filter((client) => filters[filter](client) && matches(client, query)).map(rowData);
+    const rows = sorters[sort.value](alphabetical(found, ({ title }) => title));
     renderList(byId('dashboardList'), rows.slice(0, shown), {
       key: (row) => row.client.name,
       render: accountRow,

@@ -108,7 +108,7 @@
             </div>
             <div class="toolbar">
               <label class="search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input class="input" type="search" id="dashboardSearch" autocomplete="off" data-i18n-placeholder="dashboard.search"></label>
-              <label class="field field-inline"><span data-i18n="dashboard.sort"></span><select class="input" id="dashboardSort"></select></label>
+              <label class="field field-inline"><span data-i18n="dashboard.sort"></span><button class="input menu" type="button" id="dashboardSort"></button></label>
             </div>
             <div class="rows" id="dashboardList"></div>
             <button class="button ghost more" type="button" id="dashboardMore" hidden data-i18n="common.more"></button>
@@ -200,7 +200,7 @@
             </div>
             <div class="card">
               <div class="card-head"><h2 data-i18n="voice.room"></h2></div>
-              <label class="field"><span data-i18n="voice.server"></span><select class="input" id="voiceGuild"></select></label>
+              <label class="field"><span data-i18n="voice.server"></span><button class="input menu" type="button" id="voiceGuild"></button></label>
               <div id="voiceRooms"></div>
             </div>
           </div>
@@ -228,7 +228,7 @@
           <div class="card">
             <div class="card-head"><h2 data-i18n="mediaLog.title"></h2></div>
             <div class="toolbar">
-              <select class="input" id="mediaLogAccount" data-i18n-label="common.account"></select>
+              <button class="input menu" type="button" id="mediaLogAccount" data-i18n-label="common.account"></button>
               <label class="check"><input type="checkbox" id="mediaLogProblems" checked><span data-i18n="mediaLog.problems"></span></label>
             </div>
             <div class="rows rows-compact" id="mediaLogList"></div>
@@ -247,7 +247,7 @@
               <button type="button" class="choice" data-task-type="rotation"><svg class="icon" aria-hidden="true"><use href="#i-rotate"/></svg><span><strong data-i18n="task.rotation"></strong><small data-i18n="task.rotation.note"></small></span></button>
               <button type="button" class="choice" data-task-type="cycle"><svg class="icon" aria-hidden="true"><use href="#i-cycle"/></svg><span><strong data-i18n="task.cycle"></strong><small data-i18n="task.cycle.note"></small></span></button>
             </div>
-            <label class="field"><span data-i18n="voice.server"></span><select class="input" id="taskGuild"></select></label>
+            <label class="field"><span data-i18n="voice.server"></span><button class="input menu" type="button" id="taskGuild"></button></label>
             <div class="columns">
               <div class="field"><span data-i18n="voice.accounts"></span><div id="taskAccounts"></div></div>
               <div class="field" data-only="rotation"><span data-i18n="task.rooms"></span><div id="taskRooms"></div></div>
@@ -263,7 +263,7 @@
             </div>
             <div class="field-row">
               <div class="field"><label for="taskInterval" data-i18n="task.interval"></label>
-                <span class="joined"><input class="input" type="number" id="taskInterval" min="1" max="1440" step="1" value="5" inputmode="numeric"><select class="input" id="taskUnit" data-i18n-label="common.unit"><option value="minutes" data-i18n="common.minutes"></option><option value="hours" data-i18n="common.hours"></option></select></span>
+                <span class="joined"><input class="input" type="number" id="taskInterval" min="1" max="1440" step="1" value="5" inputmode="numeric"><button class="input menu" type="button" id="taskUnit" data-i18n-label="common.unit"></button></span>
               </div>
               <label class="check" data-only="rotation"><input type="checkbox" id="taskRandom"><span data-i18n="task.randomLabel"></span></label>
               <label class="check" data-only="cycle" hidden><input type="checkbox" id="taskRandomStates" checked><span data-i18n="task.randomLabel"></span></label>
@@ -296,7 +296,7 @@
             <div class="columns">
               <div class="card">
                 <div class="card-head"><h2 data-i18n="playing.room"></h2></div>
-                <label class="field"><span data-i18n="voice.server"></span><select class="input" id="playingGuild"></select></label>
+                <label class="field"><span data-i18n="voice.server"></span><button class="input menu" type="button" id="playingGuild"></button></label>
                 <p class="feedback" id="playingGuildFeedback" role="status" hidden></p>
                 <div id="playingRooms"></div>
                 <p class="feedback" id="playingRoomsFeedback" role="status" hidden></p>
@@ -335,8 +335,8 @@
           <div class="card" data-playing-panel="log" hidden>
             <div class="toolbar">
               <label class="search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input class="input" type="search" id="eventSearch" autocomplete="off" data-i18n-placeholder="playing.searchEvents"></label>
-              <select class="input" id="eventAccount" data-i18n-label="common.account"></select>
-              <select class="input" id="eventKind" data-i18n-label="playing.kind"></select>
+              <button class="input menu" type="button" id="eventAccount" data-i18n-label="common.account"></button>
+              <button class="input menu" type="button" id="eventKind" data-i18n-label="playing.kind"></button>
             </div>
             <div class="rows rows-compact" id="eventsList"></div>
             <button class="button ghost more" type="button" id="eventsMore" hidden data-i18n="common.more"></button>
@@ -389,8 +389,8 @@
             <p class="note" data-i18n="activity.note"></p>
             <div class="toolbar">
               <label class="search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input class="input" type="search" id="activitySearch" autocomplete="off" data-i18n-placeholder="activity.search"></label>
-              <select class="input" id="activityAccount" data-i18n-label="common.account"></select>
-              <select class="input" id="activityTone" data-i18n-label="activity.tone"></select>
+              <button class="input menu" type="button" id="activityAccount" data-i18n-label="common.account"></button>
+              <button class="input menu" type="button" id="activityTone" data-i18n-label="activity.tone"></button>
             </div>
             <div class="rows rows-compact" id="activityList"></div>
             <button class="button ghost more" type="button" id="activityMore" hidden data-i18n="common.more"></button>
@@ -458,7 +458,7 @@
     <form class="dialog-body" id="taskEditForm" autocomplete="off">
       <div class="dialog-head"><h2 id="taskEditTitle"></h2><button class="icon-button" type="button" data-close data-i18n-label="common.close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
       <div class="field"><label for="taskEditInterval" data-i18n="task.interval"></label>
-        <span class="joined"><input class="input" type="number" id="taskEditInterval" min="1" max="1440" step="any" inputmode="decimal" required><select class="input" id="taskEditUnit" data-i18n-label="common.unit"><option value="minutes" data-i18n="common.minutes"></option><option value="hours" data-i18n="common.hours"></option></select></span>
+        <span class="joined"><input class="input" type="number" id="taskEditInterval" min="1" max="1440" step="any" inputmode="decimal" required><button class="input menu" type="button" id="taskEditUnit" data-i18n-label="common.unit"></button></span>
       </div>
       <div class="field" data-edit="rotation"><span data-i18n="task.rooms"></span><div id="taskEditRooms"></div></div>
       <div class="field" data-edit="cycle"><span data-i18n="task.states"></span>
@@ -481,10 +481,10 @@
     <form class="dialog-body" id="timedForm" autocomplete="off">
       <div class="dialog-head"><h2 id="timedTitle"></h2><button class="icon-button" type="button" data-close data-i18n-label="common.close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
       <p class="note" id="timedNote"></p>
-      <label class="field" data-timed-start><span data-i18n="voice.server"></span><select class="input" id="timedGuild"></select></label>
-      <label class="field" data-timed-start><span data-i18n="voice.room"></span><select class="input" id="timedRoom"></select></label>
+      <label class="field" data-timed-start><span data-i18n="voice.server"></span><button class="input menu" type="button" id="timedGuild"></button></label>
+      <label class="field" data-timed-start><span data-i18n="voice.room"></span><button class="input menu" type="button" id="timedRoom"></button></label>
       <div class="field"><label for="timedLength" data-i18n="timed.length"></label>
-        <span class="joined"><input class="input" type="number" id="timedLength" min="1" max="1440" step="1" value="10" inputmode="numeric" required><select class="input" id="timedUnit" data-i18n-label="common.unit"><option value="minutes" data-i18n="common.minutes"></option><option value="hours" data-i18n="common.hours"></option></select></span>
+        <span class="joined"><input class="input" type="number" id="timedLength" min="1" max="1440" step="1" value="10" inputmode="numeric" required><button class="input menu" type="button" id="timedUnit" data-i18n-label="common.unit"></button></span>
       </div>
       <p class="hint" id="timedHint"></p>
       <p class="feedback" id="timedFeedback" role="status" hidden></p>
@@ -520,6 +520,7 @@
     </div>
   </dialog>
 
+  <div class="menu-list" id="menuList" role="listbox" popover></div>
   <div class="toasts" id="toasts" popover="manual"></div>
 </body>
 </html>

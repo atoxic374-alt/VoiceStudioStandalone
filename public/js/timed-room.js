@@ -4,9 +4,10 @@ import { logActivity } from './activity-log.js';
 import { guildList, onlineClients, post, roomList, roomName, store } from './core.js';
 import { count, formatDateTime, formatInterval, isolate, ltr, t } from './i18n.js';
 import { loadCommands } from './live.js';
+import { fillMenu, fillUnits, readInterval } from './menu.js';
 import { runOperation } from './operations.js';
 import {
-  button, byId, confirmAction, countdown, errorText, feedback, fillSelect, h, icon, openDialog, readInterval, renderList, setDisabled, setText, toast, withBusy,
+  button, byId, confirmAction, countdown, errorText, feedback, h, icon, openDialog, renderList, setDisabled, setText, toast, withBusy,
 } from './ui.js';
 
 const MAX_MS = 24 * 60 * 60 * 1000;
@@ -51,6 +52,7 @@ function windowFits() {
 function drawWindow() {
   if (!windowFits()) { byId('timedDialog').close(); return; }
   const { timedRoom } = store.commands;
+  fillUnits(byId('timedUnit'));
   const length = lengthMs();
   let hint;
   let problem = '';
@@ -64,8 +66,8 @@ function drawWindow() {
     const rooms = guildId ? roomList(guildId) : [];
     const room = rooms.find(({ id }) => id === channelId);
     const label = ({ name, members, userLimit }) => (userLimit ? `${isolate(name)} — ${ltr(`${members} / ${userLimit}`)}` : name);
-    fillSelect(byId('timedGuild'), [{ value: '', label: t(guilds.length ? 'voice.pickServer' : 'voice.noServers') }, ...guilds.map(({ id, name }) => ({ value: id, label: name }))], guildId);
-    fillSelect(byId('timedRoom'), [{ value: '', label: t('voice.pickRoom') }, ...rooms.map((item) => ({ value: item.id, label: label(item) }))], room ? channelId : '');
+    fillMenu(byId('timedGuild'), [{ value: '', label: t(guilds.length ? 'voice.pickServer' : 'voice.noServers'), placeholder: true }, ...guilds.map(({ id, name }) => ({ value: id, label: name }))], guildId);
+    fillMenu(byId('timedRoom'), [{ value: '', label: t('voice.pickRoom'), placeholder: true }, ...rooms.map((item) => ({ value: item.id, label: label(item) }))], room ? channelId : '');
     if (!room) problem = t('voice.needRoom');
     else if (length > MAX_MS) problem = t('timed.max');
     else hint = t('timed.summary', { count: count(room.accounts.length, 'account'), length: formatInterval(length) });

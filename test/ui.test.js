@@ -155,6 +155,12 @@ test('names from Discord can never become markup', () => {
   assert.doesNotMatch(html, /\son\w+="/, 'inline handlers are blocked by the security policy');
 });
 
+test('names are in the order of the alphabet, whatever stands before their first letter', () => {
+  const inOrder = () => i18n.alphabetical(['Room 10', '★★★', 'مجلس', '🎮・ألعاب', 'Room 2', 'إبداع', 'مـجـتـمـع', '│ Boost', 'اخبار', '7up'], (name) => name);
+  assert.deepEqual(inOrder(), ['7up', 'إبداع', 'اخبار', '🎮・ألعاب', 'مـجـتـمـع', 'مجلس', '│ Boost', 'Room 2', 'Room 10', '★★★']);
+  assert.deepEqual(inEnglish(inOrder), ['7up', '│ Boost', 'Room 2', 'Room 10', 'إبداع', 'اخبار', '🎮・ألعاب', 'مـجـتـمـع', 'مجلس', '★★★']);
+});
+
 test('a voice button sets one state and never the opposite one', () => {
   const { VOICE_MODES, modeOf } = core;
   assert.deepEqual(VOICE_MODES.unmute, { selfMute: false, selfDeaf: false, selfVideo: false, selfStream: false });
