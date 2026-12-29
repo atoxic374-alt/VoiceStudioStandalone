@@ -3,7 +3,7 @@
 // backup and the Video and Stream log, against the simulated Discord.
 const { after, before, describe, test } = require('node:test');
 const assert = require('node:assert/strict');
-const { execFile } = require('node:child_process');
+const { execFile, spawn } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -271,6 +271,23 @@ test('the backup holds what is offline as well, and another server opens it', as
     assert.deepEqual(answer.tasks.find(([id]) => id === task.id), [task.id, ['at-home', 'saved-only']]);
     assert.deepEqual(answer.playing.find(([account]) => account === 'saved-only'), ['saved-only', 5000], 'an interval that was chosen stays');
   }
+});
+
+test('a server that is asked to stop saves everything first', async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-studio-stopping-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  // Without the internet, so that nothing is asked from Discord.
+  const offline = 'data:text/javascript,globalThis.fetch=async()=>{throw new Error("offline")}';
+  const child = spawn(process.execPath, ['--import', offline, 'server.js'], { cwd: path.join(__dirname, '..'), env: { ...process.env, DATA_DIR: dataDir, PORT: '0' } });
+  t.after(() => child.kill('SIGKILL'));
+  let said = '';
+  for (const stream of [child.stdout, child.stderr]) stream.on('data', (text) => { said += text; });
+  await until(() => said.includes('Voice Studio listening'), 'the server to start', 20_000);
+  child.kill('SIGTERM');
+  const code = await new Promise((resolve) => { child.on('exit', resolve); });
+  assert.equal(code, 0, said);
+  assert.doesNotMatch(said, /persistence failed/);
+  for (const name of ['voice-sessions.json', 'automation-tasks.json', 'playing-sessions.json']) assert.ok(fs.existsSync(path.join(dataDir, name)), name);
 });
 
 test('the media log tells what became of every camera and stream, also before the restart', async (t) => {
