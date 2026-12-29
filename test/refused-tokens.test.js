@@ -1,6 +1,7 @@
 'use strict';
 // An account whose token Discord refuses for good is removed at once, with its
-// rooms, tasks and settings. Everything else that can go wrong removes nobody.
+// rooms, tasks and settings. Everything else that can go wrong removes nobody, least
+// of all an account that is connected: its open Gateway counts more than a 401.
 process.env.Limit = '100'; // accounts, read when the server starts
 const { after, before, describe, test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -28,7 +29,12 @@ async function linkNew(...names) {
 }
 /** The person changes the password: Discord accepts the token no longer. */
 const killToken = (name) => { discord.users.get(name).token = `fake.token.${name}.${Date.now()}`; };
-const closeWith4004 = (name) => clients.get(name).client.emit('shardDisconnect', { code: 4004 }, 0);
+/** As the library does it: only the shard is closed then, `client.ws.status` stays "ready". */
+function closeWith4004(name) {
+  const { client } = clients.get(name);
+  client.ws.shards.get(0).status = 5;
+  client.emit('shardDisconnect', { code: 4004 }, 0);
+}
 const removed = (name) => until(() => !clients.has(name) && !isSaved(name), `${name} to be removed`);
 async function startRotation(...accounts) {
   const { id } = await post('/api/voice/rotation/start', { accounts, guildId: HUB, channelIds: [LOUNGE, GAMING], intervalMs: HOUR });
@@ -76,16 +82,83 @@ describe('accounts and their tokens', { concurrency: 32 }, () => {
     assert.equal(rotation.accountStatus.stays.ok, true, 'the others go on');
   });
 
-  test('a refused request shows the dead token while the Gateway is still open', async () => {
-    await linkNew('by-library', 'by-profile');
-    killToken('by-library');
-    await assert.rejects(clients.get('by-library').client.fetchInvite('anything'), { httpStatus: 401 });
-    await removed('by-library');
+  /** How often the app asked Discord whose token this is. */
+  const questions = (name) => discord.requests.filter(({ user, endpoint, method }) => user === name && endpoint === '/users/@me' && method === 'GET').length;
+  /** Discord refuses every request of the account, but its Gateway stays open. */
+  function refuseRequests(name) {
+    discord.answers.push(({ user }) => (user === name && refusing.has(name) ? json(401, { message: '401: Unauthorized', code: 0 }) : undefined));
+    refusing.add(name);
+  }
+  const refusing = new Set();
+  /** The 401 was seen and asked about again, and time enough went by to act on it. */
+  async function afterTheSecondQuestion(name, before) {
+    await until(() => questions(name) > before, 'the second question');
+    await sleep(100);
+  }
 
-    killToken('by-profile');
-    const [result] = (await post('/api/profile/tags/apply', { accounts: ['by-profile'], guildId: HUB })).results;
-    assert.equal(result.ok, false);
-    await removed('by-profile');
+  test('a connected account stays with its room and tasks when Discord refuses its requests again and again', async () => {
+    await linkNew('works');
+    await startPlaying('works');
+    const rotation = await startRotation('works');
+    const { client } = clients.get('works');
+    const before = questions('works');
+    refuseRequests('works');
+
+    // By the library, by the profile and by a command, as it happened on the server.
+    await assert.rejects(client.fetchInvite('anything'), { httpStatus: 401 });
+    assert.equal((await post('/api/profile/tags/apply', { accounts: ['works'], guildId: HUB })).results[0].ok, false);
+    await afterTheSecondQuestion('works', before);
+    await assert.rejects(client.fetchInvite('anything'), { httpStatus: 401 });
+    await sleep(1200);
+    client.emit('error', Object.assign(new Error('401: Unauthorized'), { status: 401 }));
+    await sleep(1200);
+
+    assert.equal(clients.get('works')?.client, client, 'the same connection goes on');
+    assert.equal(isSaved('works'), true);
+    assert.notEqual((await shown('works')).status, 'offline');
+    assert.deepEqual(eventsOf('account.disconnected').concat(eventsOf('account.offline')).filter(({ name }) => name === 'works'), []);
+    assert.deepEqual(rotation.accounts, ['works']);
+    assert.equal(playingSessions.get('works').active, true);
+    await nextStep(rotation);
+    assert.equal(rotation.accountStatus.works.ok, true, 'and it still changes rooms');
+
+    // Discord also closes the Gateway: now the token is dead.
+    closeWith4004('works');
+    await removed('works');
+  });
+
+  test('a lost connection that comes back removes nobody, also while requests are refused', async () => {
+    await linkNew('blips');
+    const { client } = clients.get('blips');
+    const before = questions('blips');
+    refuseRequests('blips');
+    client.ws.shards.get(0).status = 5;
+    client.emit('shardReconnecting', 0);
+    await assert.rejects(client.fetchInvite('anything'), { httpStatus: 401 });
+    await afterTheSecondQuestion('blips', before);
+    client.ws.shards.get(0).status = 0;
+    client.emit('shardResume', 0, 0);
+    assert.equal(clients.get('blips')?.client, client);
+    assert.equal(isSaved('blips'), true);
+  });
+
+  test('a Gateway that closes while the refused request is being asked about removes the account', async () => {
+    await linkNew('both');
+    killToken('both');
+    await assert.rejects(clients.get('both').client.fetchInvite('anything'), { httpStatus: 401 });
+    closeWith4004('both');
+    await removed('both');
+  });
+
+  test('a mistyped token does not remove the saved account that it resembles', async () => {
+    await linkNew('Typed');
+    closeWith4004('Typed'); // the token is still good
+    await until(() => !clients.has('Typed'), 'the account to go offline');
+    const { token } = discord.users.get('Typed');
+    assert.equal((await post('/api/discord/connect', { token: token.toUpperCase() })).success, false);
+    assert.equal(isSaved('Typed'), true);
+    assert.equal(server.loadAccounts().find(({ name }) => name === 'Typed').token, token);
+    assert.equal((await link('Typed')).success, true);
   });
 
   test('a page that was closed meanwhile still learns which accounts were removed, but never a token', async () => {
@@ -113,6 +186,7 @@ describe('accounts and their tokens', { concurrency: 32 }, () => {
     closeWith4004('dies-waiting');
     const joins = () => get('/api/ts/joins');
     await until(async () => !(await joins()).run.active, 'the end of the run', 15_000);
+    closeWith4004('dies-first'); // Discord closes the Gateway a little later than it refuses requests
     await Promise.all(['dies-first', 'dies-waiting'].map(removed));
     assert.deepEqual((await joins()).processes.map(({ account, status }) => [account, status]), [['joins-a', 'done'], ['joins-b', 'done']]);
 
@@ -122,6 +196,7 @@ describe('accounts and their tokens', { concurrency: 32 }, () => {
     killToken('dies-asking');
     const checked = await post('/api/ts/check-membership', { inviteUrl: 'https://discord.gg/owls-again', accounts: ['dies-asking', 'joins-a'] });
     assert.deepEqual(checked.results?.map(({ name, ok, member }) => [name, ok, member]), [['dies-asking', false, undefined], ['joins-a', true, true]], checked.error);
+    closeWith4004('dies-asking');
     await removed('dies-asking');
   });
 

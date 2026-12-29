@@ -4932,24 +4932,23 @@ async function refusalIsConfirmed(token, clientOptions) {
 // no page is open, so the page also shows it later.
 const REFUSED_ACCOUNTS_KEPT = 50;
 const refusedAccounts = readEventLog(REFUSED_ACCOUNTS_FILE, REFUSED_ACCOUNTS_KEPT);
-const REFUSED_TOKEN_REASON = 'رفض Discord التوكن. الحساب محفوظ مع مهامه وإعداداته؛ الصق توكنًا جديدًا في قسم الحسابات لإعادة اتصاله.';
 /**
- * Keeps the accounts with this token saved and offline, with their rooms, tasks and
- * settings. Nothing is deleted here: a refused token is replaced by pasting a new one,
- * and a dead token is never retried on its own. Another token of the same account is not touched.
+ * Removes the accounts with exactly this token. Another token of the same account is not
+ * touched, nor one that differs only in upper and lower case: a mistyped token is refused
+ * too, and that says nothing about the saved one.
  */
-function keepAccountsOfRefusedToken(token) {
-  const key = connectionTokenKey(token);
-  const names = new Set([...savedAccountRecords, ...clients].filter(([, account]) => connectionTokenKey(account.token) === key).map(([name]) => name));
+function removeAccountsOfRefusedToken(token) {
+  const refused = normalizeDiscordTokenInput(token);
+  const names = new Set([...savedAccountRecords, ...clients].filter(([, account]) => normalizeDiscordTokenInput(account.token) === refused).map(([name]) => name));
   for (const name of names) {
-    // A Gateway that is still ready is proof that the token works: a refused request
-    // alone never takes a working, connected account offline.
-    if (clients.get(name)?.client?.ws?.status === 0) continue;
-    console.warn(`[accounts] ${name}: Discord refused its token; the account stays saved and offline`);
-    if (clients.has(name)) takeAccountOffline(name, REFUSED_TOKEN_REASON);
-    const saved = savedAccountRecords.get(name);
-    if (saved) recordFailedAccount(name, saved.token, new Error(REFUSED_TOKEN_REASON), 'connection-refused');
-    emitLive('account.offline', { name, error: REFUSED_TOKEN_REASON });
+    const record = { name, at: Date.now() };
+    refusedAccounts.push(record);
+    refusedAccounts.splice(0, refusedAccounts.length - REFUSED_ACCOUNTS_KEPT);
+    try { appendEventLog(REFUSED_ACCOUNTS_FILE, record); } catch (error) { console.warn('[accounts] unable to record a refused account:', error.message); }
+    console.warn(`[accounts] removed ${name}: Discord refused its token`);
+    const client = clients.get(name)?.client;
+    removeAccount(name, 'token-refused');
+    try { client?.destroy?.(); } catch {}
   }
   return [...names];
 }
@@ -5046,9 +5045,9 @@ async function connectOneWithRetry(token, name) {
   }
   const kind = discordErrorKind(lastError);
   if (kind === 'invalid-credential') {
-    const kept = keepAccountsOfRefusedToken(normalizedToken);
-    throw new Error(kept.length
-      ? `رفض Discord التوكن أو أُبطل، والحساب محفوظ دون اتصال مع مهامه وإعداداته: ${kept.join('، ')}`
+    const removed = removeAccountsOfRefusedToken(normalizedToken);
+    throw new Error(removed.length
+      ? `رفض Discord التوكن أو أُبطل، فحُذف من اللوحة مع مهامه وإعداداته: ${removed.join('، ')}`
       : 'رفض Discord التوكن أو أُبطل');
   }
   const finalName = offlineSavedAccountName(null, normalizedToken) || String(name || '').trim().slice(0, 48) || `account-${clients.size + 1}`;
@@ -6190,22 +6189,30 @@ async function connectOne(token, name) {
   clients.set(finalName, entry);
   removeAccountRecordByName(failedAccountRecords, finalName);
   persistConnectedAccounts();
-  // Discord refused something of this account: is it the token itself?
+  // Discord refused something of this account: is it the token itself? Refused requests
+  // alone remove nobody: Discord can answer them with 401 while the Gateway stays open and
+  // the account keeps its room. Only when Discord also closes the Gateway for good is the
+  // token dead. `client.ws.status` cannot tell: it stays "ready" after that close.
   let closedForGood = false;
   let checkingToken = false;
+  let refusedWhileOpen = false;
   entry.checkToken = async () => {
-    if (checkingToken || !isCurrentClient()) return;
+    if (checkingToken || !isCurrentClient() || (refusedWhileOpen && !closedForGood)) return;
     checkingToken = true;
     const confirmed = await refusalIsConfirmed(normalizedToken, clientOptions);
     checkingToken = false;
-    if (confirmed) keepAccountsOfRefusedToken(normalizedToken);
-    else if (closedForGood && isCurrentClient()) takeAccountOffline(finalName, UNCONFIRMED_REFUSAL);
+    if (!isCurrentClient()) return;
+    if (!closedForGood) {
+      if (!confirmed) return;
+      refusedWhileOpen = true; // said once for each connection
+      console.warn(`[accounts] ${finalName}: Discord refuses its requests (401), but its connection is open; the account is kept`);
+    } else if (confirmed) removeAccountsOfRefusedToken(normalizedToken);
+    else takeAccountOffline(finalName, UNCONFIRMED_REFUSAL);
   };
-  // A refused request can show a dead token while the Gateway is still open.
   const sendRequest = client.rest.request;
   client.rest.request = async (...args) => {
     try { return await sendRequest.apply(client.rest, args); }
-    catch (error) { if (error?.httpStatus === 401 && client.ws?.status !== 0) entry.checkToken(); throw error; }
+    catch (error) { if (error?.httpStatus === 401) entry.checkToken(); throw error; }
   };
   const markError = (error) => {
     if (!isCurrentClient()) return;
@@ -9029,7 +9036,7 @@ Object.assign(module.exports, { parseTimedRoomCommand, startTimedRoomOverride, f
 Object.assign(module.exports, { timedRoomConflict, restoreTimedRoomOverride, classifyTimedRoomDeparture });
 Object.assign(module.exports, { connectedTimedRoomAccounts });
 Object.assign(module.exports, { isInvalidCredentialError, isInvalidCredentialClose });
-Object.assign(module.exports, { keepAccountsOfRefusedToken, restoreStartupState });
+Object.assign(module.exports, { removeAccountsOfRefusedToken, restoreStartupState });
 Object.assign(module.exports, { normalizeDiscordTokenInput, connectionTokenKey, formatDiscordConnectionError });
 Object.assign(module.exports, { watchdogRotation, wakePlaying, loginLibrarySupportsDave, createAccountStreamer, closeStreamer, keyBelongsToAccount });
 Object.assign(module.exports, { listDataFiles, renameAccountRecordMap, removeAccountRecordByName, uniqueSavedAccountName, renamePersistedAccount, forgetPersistedAccount, persistConnectedAccounts, retryOfflineAccounts });
