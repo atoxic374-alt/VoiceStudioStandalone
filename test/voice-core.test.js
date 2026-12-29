@@ -927,7 +927,10 @@ test('cancels a queued leave when the account has moved to another room before r
 test('an event that the login library cannot handle does not end the server', () => {
   const client = new Client({ checkUpdate: false });
   client.ws.status = Constants.Status.READY;
-  assert.doesNotThrow(() => client.ws.handlePacket({ op: 0, t: 'MESSAGE_CREATE', d: null }));
+  const unreadable = [];
+  client.on('sessionUnreadable', () => unreadable.push('READY'));
+  for (const t of ['MESSAGE_CREATE', 'READY']) assert.doesNotThrow(() => client.ws.handlePacket({ op: 0, t, d: null }));
+  assert.deepEqual(unreadable, ['READY'], 'an account cannot do without the first event of its session');
   client.destroy();
 });
 

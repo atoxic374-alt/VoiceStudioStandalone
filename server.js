@@ -236,7 +236,11 @@ function logEventProblemOnce(text) {
 const { handlePacket } = WebSocketManager.prototype;
 WebSocketManager.prototype.handlePacket = function handlePacketOrLeaveItOut(packet, shard) {
   try { return handlePacket.call(this, packet, shard); }
-  catch (error) { logEventProblemOnce(`[discord] left out an event (${packet?.t}) that could not be handled: ${JSON.stringify(safeErrorSummary(error))}`); }
+  catch (error) {
+    logEventProblemOnce(`[discord] left out an event (${packet?.t}) that could not be handled: ${JSON.stringify(safeErrorSummary(error))}`);
+    // This one holds the account with its servers and rooms; without it nothing works.
+    if (packet?.t === 'READY') this.client.emit('sessionUnreadable');
+  }
   return true;
 };
 // Discord adds new types of message components, such as buttons. The library throws at one
@@ -4958,6 +4962,7 @@ function requestTokenOwner(client, token) {
   return sendThroughLibrary(client, token, 'GET', '/users/@me', { timeoutMs: DISCORD_PREFLIGHT_TIMEOUT_MS });
 }
 const UNCONFIRMED_REFUSAL = 'رفض Discord التوكن مرة ولم يؤكد الرفض';
+const UNREADABLE_SESSION = 'لم تستطع المكتبة قراءة بيانات الحساب التي أرسلها Discord عند الدخول';
 // A connected account whose token is refused is kept, but its requests are not sent for
 // a while: Playing and the page would repeat them for hours, and Discord blocks the
 // address of a server that sends many refused requests, with all its accounts. The first
@@ -6141,6 +6146,7 @@ async function connectOne(token, name) {
   // number. The page shows it, so that the account does not fail in silence.
   let requiredAction = null;
   let onRequiredAction = () => {};
+  let sessionUnreadable = false;
   try {
     client = new Client({
         checkUpdate: false,
@@ -6167,12 +6173,14 @@ async function connectOne(token, name) {
       console.warn(`[accounts] ${finalName || knownSavedName || 'a new account'}: ${next ? `Discord requires an action on this account (${next})` : 'Discord requires no action on this account any more'}`);
       onRequiredAction();
     });
+    client.once('sessionUnreadable', () => { sessionUnreadable = true; });
     await queueLogin(async () => {
       // Validate through REST first. Revoked tokens fail here without allocating
       // a Gateway/WebSocket session, which is much cheaper during bulk restore.
       const response = await requestTokenOwner(client, normalizedToken);
       if (!response.ok) throw await discordPreflightError(response);
       await client.login(normalizedToken);
+      if (sessionUnreadable) throw new Error(UNREADABLE_SESSION);
     });
   } catch (error) {
     // login() can fail before the client reaches the ready state. Always
@@ -6309,6 +6317,7 @@ async function connectOne(token, name) {
     if (isInvalidCredentialClose(event)) { closedForGood = true; entry.checkToken(); }
   };
   client.on?.('shardDisconnect', onShardDisconnect);
+  client.on?.('sessionUnreadable', () => { if (isCurrentClient()) takeAccountOffline(finalName, UNREADABLE_SESSION); });
   for (const event of ['shardReconnecting', 'shardError']) client.on?.(event, reportGatewayHealth);
   watchGuildCatalogEvents(() => finalName, entry);
   if (!client.__voiceStudioHandlersInstalled) {
