@@ -53,7 +53,7 @@ class FakeDiscord {
   addUser(name, { guilds, premiumType = 0 }) {
     const user = {
       id: String(800000000000000000n + BigInt(this.users.size + 1)), token: `fake.token.${name}`, username: name, guilds: new Set(guilds),
-      premiumType, avatar: null, banner: null, primaryGuild: null, ignoreVoice: false, refuseServerJump: false,
+      premiumType, primaryGuild: null, ignoreVoice: false, refuseServerJump: false,
     };
     this.users.set(name, user);
     return user;
@@ -63,7 +63,7 @@ class FakeDiscord {
   // ------------------------------------------------------------ payloads
   userPayload(user) {
     return {
-      id: user.id, username: user.username, global_name: user.username, discriminator: '0', avatar: user.avatar, banner: user.banner,
+      id: user.id, username: user.username, global_name: user.username, discriminator: '0', avatar: null, banner: null,
       premium_type: user.premiumType, primary_guild: user.primaryGuild, bot: false, verified: true,
     };
   }
@@ -302,11 +302,6 @@ class FakeDiscord {
     for (const answer of this.answers) { const response = answer(request); if (response) return response; }
     if (!user) return json(401, { message: '401: Unauthorized', code: 0 });
     if (endpoint === '/users/@me' && method === 'GET') return json(200, this.userPayload(user));
-    if (endpoint === '/users/@me' && method === 'PATCH') {
-      if ('avatar' in request.body) user.avatar = request.body.avatar && `avatar${++this.counter}`;
-      if ('banner' in request.body) user.banner = request.body.banner && `banner${++this.counter}`;
-      return json(200, this.userPayload(user));
-    }
     if (endpoint === '/users/@me/guilds') return json(200, [...user.guilds].map((id) => { const { name, features } = this.guilds.get(id); return { id, name, features, icon: null, owner: false, permissions: '0' }; }));
     if (endpoint === '/users/@me/clan' && method === 'PUT') {
       const guild = request.body.identity_enabled && this.guilds.get(request.body.identity_guild_id);

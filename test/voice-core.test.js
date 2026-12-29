@@ -2897,9 +2897,8 @@ test('post-join steps tag confirmed members only and never throw', async (t) => 
   assert.equal((await runPostJoinSteps(name, joined('901'), { applyTag: true })).tag.status, 'skipped');
   assert.equal(calls.length, 0);
 
-  const done = await runPostJoinSteps(name, joined('900'), { applyTag: true, addToRotation: true });
+  const done = await runPostJoinSteps(name, joined('900'), { applyTag: true });
   assert.equal(done.tag.status, 'done');
-  assert.equal(done.rotation.status, 'skipped', 'an inactive rotation is not started');
   assert.deepEqual(calls, [['PUT', 'https://discord.com/api/v9/users/@me/clan']]);
 
   status = 403;
@@ -2972,25 +2971,6 @@ test('an account keeps its identity when it is renamed or replaced mid-operation
   clients.set(preferred, makeEntry('user-1', 'token-three'));
   assert.equal(currentIdentityName(identity), null, 'an identity captured under an old name does not match by name alone');
   assert.equal(currentIdentityName({ ...identity, name: preferred }), preferred, 'the same user may reconnect');
-});
-
-test('profile rotation retries when its accounts are offline instead of stopping', async (t) => {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rotation-'));
-  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
-  fs.mkdirSync(path.join(dataDir, 'profile-assets'), { recursive: true });
-  fs.writeFileSync(path.join(dataDir, 'profile-assets', 'rotation-state.json'), JSON.stringify({ active: true, accounts: ['offline'], nextAt: 1 }));
-  const script = `
-    const server = require('./server');
-    server.runProfileRotationTick({ manual: false }).then((result) => {
-      require('fs').writeFileSync(process.env.DATA_DIR + '/result.json', JSON.stringify({ ok: result.ok, waitMs: server.getProfileSnapshot().rotation.nextAt - Date.now() }));
-      process.exit(0);
-    });`;
-  await require('node:util').promisify(require('node:child_process').execFile)(process.execPath, ['-e', script], {
-    cwd: path.join(__dirname, '..'), env: { ...process.env, DATA_DIR: dataDir }, timeout: 20_000,
-  });
-  const result = JSON.parse(fs.readFileSync(path.join(dataDir, 'result.json'), 'utf8'));
-  assert.equal(result.ok, false);
-  assert.ok(result.waitMs > 50_000 && result.waitMs <= 60_000, `unexpected retry delay ${result.waitMs}`);
 });
 
 test('humanBehaviorSuite honors dataDir, contextFilePath, queue options, and migration labels', (t) => {

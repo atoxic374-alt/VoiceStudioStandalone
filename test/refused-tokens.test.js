@@ -13,7 +13,6 @@ const { HUB, FRIENDS, OWLS, LOUNGE, GAMING, MUSIC, CHAT } = app.places;
 const { clients, playingSessions, rotations, stateCycles, voiceSessions } = server;
 
 const HOUR = 3_600_000;
-const PIXEL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 const { json } = FakeDiscord;
 const dataFile = (name) => fs.readFileSync(path.join(app.DATA_DIR, name), 'utf8');
 const snapshot = () => get('/api/dashboard/snapshot');
@@ -240,23 +239,6 @@ describe('the whole server', () => {
     await server.retryOfflineAccounts();
     assert.equal(await shown('asleep'), undefined);
     assert.equal(isSaved('asleep') || isSaved('pasted'), false);
-  });
-
-  test('the image rotation goes on without a removed account, and ends with the last one', async () => {
-    await only('image-a', 'image-b');
-    await post('/api/profile/media/upload', { kind: 'avatar', files: [{ name: '1.png', dataUrl: PIXEL }] });
-    const rotation = async () => (await get('/api/profile/status')).rotation;
-    await post('/api/profile/rotation/start', { accounts: ['image-a', 'image-b'], intervalMs: HOUR, applyBanner: false });
-    await until(async () => (await rotation()).nextAt, 'the first images', 15_000);
-    killToken('image-a');
-    closeWith4004('image-a');
-    await removed('image-a');
-    assert.deepEqual([(await rotation()).active, (await rotation()).accounts], [true, ['image-b']]);
-    killToken('image-b');
-    closeWith4004('image-b');
-    await removed('image-b');
-    const { active, accounts, nextAt } = await rotation();
-    assert.deepEqual([active, accounts, nextAt], [false, [], null]);
   });
 
   test('the time command goes on for the others', async () => {

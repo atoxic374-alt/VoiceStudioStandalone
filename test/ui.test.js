@@ -79,15 +79,12 @@ test('every text of the page exists in Arabic and English', async () => {
     'playing.status': ['running', 'starting', 'waiting', 'stopped', 'error'],
     'playing.kind': ['all', 'clicks', 'messages', 'waiting', 'problems'],
     'join.status': ['waiting', 'running', 'done', 'already', 'guest', 'unfinished', 'pending', 'outside', 'failed', 'stopped'],
-    'join.step': ['invite', 'join', 'member', 'tag', 'rotation'],
+    'join.step': ['invite', 'join', 'member', 'tag'],
     'join.state': ['idle', 'running', 'waiting', 'done', 'failed', 'skipped'],
     'join.total': ['done', 'guest', 'already', 'unfinished', 'pending', 'failed'], 'join.problem': ['questions', 'rules'],
     commands: ['running', 'done', 'partly', 'failed', 'ignored'],
     'activity.tone': ['all', 'success', 'warn', 'error'],
     'dashboard.sort': ['account', 'server', 'members'],
-    'images.clear': ['avatars', 'banners'],
-    'images.none': ['avatars', 'banners'],
-    'rotation.order': ['sequential', 'random'],
     mediaLog: ['started', 'failed', 'interrupted'],
   };
   const wanted = [...written, ...Object.entries(built).flatMap(([family, names]) => names.map((name) => `${family}.${name}`))];

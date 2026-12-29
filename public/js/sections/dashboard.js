@@ -1,6 +1,6 @@
 // Overview: every account, where it is, and what needs attention.
 import { accountStatus, accountTitle, isOnline, modeOf, onlineClients, post, store } from '../core.js';
-import { count, formatBytes, formatDateTime, ltr, serverText, t } from '../i18n.js';
+import { count, formatDateTime, ltr, serverText, t } from '../i18n.js';
 import { loadSnapshot } from '../live.js';
 import { runOperation } from '../operations.js';
 import { allTasks, tasksOf } from '../tasks.js';
@@ -133,19 +133,14 @@ async function unlockBackup() {
     field.select();
   }
 }
-function drawBackup({ accounts, offline, tasks, playing, images, accountsUnreadable, key }) {
+function drawBackup({ accounts, offline, tasks, playing, accountsUnreadable, key }) {
   const fact = (label, value, more) => h('div', {}, h('dt', {}, t(label)), h('dd', {}, value), more && h('small', {}, more));
   byId('backupFacts').replaceChildren(
     fact('backup.accounts', count(accounts, 'account'), offline > 0 && t('backup.offline', { count: count(offline, 'account') })),
     fact('backup.tasks', ltr(tasks)),
     fact('backup.playing', ltr(playing)));
-  const withImages = byId('backupImages');
-  withImages.checked = images.count > 0;
-  withImages.disabled = !images.count;
-  setText(byId('backupImagesText'), images.count ? t('backup.images', { count: count(images.count, 'image'), size: formatBytes(images.bytes) }) : t('backup.noImages'));
   const problems = [
     accountsUnreadable ? t('backup.unreadable') : !accounts && t('backup.empty'),
-    images.lost > 0 && t('backup.lost', { count: count(images.lost, 'image') }),
     !key && t('backup.noKey'),
   ].filter(Boolean);
   byId('backupProblems').replaceChildren(...problems.map((text) => h('p', { class: 'hint is-warn' }, text)));
@@ -153,11 +148,9 @@ function drawBackup({ accounts, offline, tasks, playing, images, accountsUnreada
   byId('backupSteps').replaceChildren(...steps.map((text) => h('li', {}, text)));
   setDisabled(byId('backupDownload'), !accounts);
 }
-// The browser saves the file while it arrives, so its size does not matter.
 function downloadBackup() {
   if (Date.now() >= backupOpenUntil) { lockBackup(t('backup.expired')); byId('backupPassword').focus(); return; }
-  const images = byId('backupImages').checked ? 1 : 0;
-  h('a', { href: `/api/storage/portable-backup?images=${images}`, download: '' }).click();
+  h('a', { href: '/api/storage/portable-backup', download: '' }).click();
   byId('backupDialog').close();
   toast(t('backup.started'), 'success');
 }

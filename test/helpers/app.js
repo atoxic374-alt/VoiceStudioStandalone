@@ -110,7 +110,6 @@ async function stop() {
   server.stopAllPlayingSessions('test');
   for (const task of rotations.values()) await post('/api/voice/rotation/stop', { id: task.id });
   for (const task of stateCycles.values()) await post('/api/voice/state-cycle/stop', { id: task.id });
-  await post('/api/profile/rotation/stop');
   for (const { client } of clients.values()) client.destroy();
   httpServer.closeAllConnections();
   httpServer.close();

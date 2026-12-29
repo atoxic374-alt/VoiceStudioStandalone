@@ -101,11 +101,6 @@ const MEDIA_LOG_FILE = path.join(DATA_DIR, 'media-events.log');
 const MEDIA_RETRY_STATE_FILE = path.join(DATA_DIR, 'media-retry-state.json');
 const PORTABLE_BACKUP_FILE = path.join(DATA_DIR, 'voice-studio-portable-backup.json');
 const PORTABLE_BACKUP_MARKER = path.join(DATA_DIR, '.voice-studio-portable-backup-applied');
-const PROFILE_ASSETS_DIR = path.join(DATA_DIR, 'profile-assets');
-const PROFILE_AVATARS_DIR = path.join(PROFILE_ASSETS_DIR, 'avatars');
-const PROFILE_BANNERS_DIR = path.join(PROFILE_ASSETS_DIR, 'banners');
-const PROFILE_INDEX_FILE = path.join(PROFILE_ASSETS_DIR, 'index.json');
-const PROFILE_ROTATION_FILE = path.join(PROFILE_ASSETS_DIR, 'rotation-state.json');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const { createHumanBehaviorSuite, cookiesFromResponse, fetchDiscordWebCookies, isReservedAccountName, loadCatalogOverride, PROFILE_CATALOG } = require('./humanBehaviorModule');
 const { loadStreamingLibrary, transportProblem, openGoLive, PictureSender } = require('./mediaTransport');
@@ -339,60 +334,18 @@ function portableBackupPayload() {
   });
   return { format: 'voice-studio-portable-backup', version: 1, createdAt: new Date().toISOString(), files };
 }
-/** The profile images that can go into a backup, and how many files are gone from the disk. */
-function profileImagesForBackup() {
-  const index = loadProfileIndex();
-  const images = [];
-  let lost = 0;
-  for (const kind of ['avatars', 'banners']) {
-    for (const item of index[kind]) {
-      const file = path.basename(String(item?.filename || ''));
-      try { images.push({ kind, file, bytes: fs.statSync(path.join(PROFILE_ASSETS_DIR, kind, file)).size }); } catch { lost += 1; }
-    }
-  }
-  return { index, images, lost };
-}
 function portableBackupSummary() {
   const accounts = allAccountRecords();
   const tasks = loadAutomationTasks();
-  const { images, lost } = profileImagesForBackup();
   return {
     accounts: accounts.length,
     offline: accounts.filter(({ name }) => !clients.has(name)).length,
     tasks: tasks.rotations.length + tasks.stateCycles.length,
     playing: playingSessions.size,
-    images: { count: images.length, bytes: images.reduce((sum, image) => sum + image.bytes, 0), lost },
     accountsUnreadable: accountStoreUnreadable,
     // The new server opens the accounts only with the same value.
     key: process.env.DATA_ENCRYPTION_KEY ? 'DATA_ENCRYPTION_KEY' : process.env.APP_PASSWORD ? 'APP_PASSWORD' : null,
   };
-}
-// The first line holds everything except the images. These follow one per line, so
-// that neither the export nor the import has all of them in memory.
-async function writePortableBackup(res, withImages) {
-  const backup = portableBackupPayload();
-  const { index, images } = withImages ? profileImagesForBackup() : { images: [] };
-  const stamp = backup.createdAt.replace(/[:.]/g, '-');
-  res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Content-Disposition', `attachment; filename="voice-studio-backup-${stamp}.json"`);
-  res.setHeader('Cache-Control', 'no-store');
-  if (!images.length) return res.end(JSON.stringify(backup));
-  const write = (text) => (res.write(text) || res.destroyed ? null : new Promise((resolve) => {
-    const go = () => { res.off('drain', go); res.off('close', go); resolve(); };
-    res.on('drain', go);
-    res.on('close', go);
-  }));
-  await write(`${JSON.stringify({ ...backup, profile: { index, rotation: profileRotationState } }).slice(0, -1)},"images":[`);
-  let first = true;
-  for (const { kind, file } of images) {
-    if (res.destroyed) return undefined;
-    // An image that is deleted during the download is left out.
-    const contents = await fs.promises.readFile(path.join(PROFILE_ASSETS_DIR, kind, file)).catch(() => null);
-    if (!contents) continue;
-    await write(`${first ? '' : ','}\n${JSON.stringify({ kind, file, data: contents.toString('base64'), sha256: sha256(contents) })}`);
-    first = false;
-  }
-  return res.end('\n]}\n');
 }
 function nextImportedDataName(name, reserved = new Set()) {
   if (!fs.existsSync(path.join(DATA_DIR, name)) && !reserved.has(name)) return name;
@@ -427,24 +380,6 @@ function findPortableBackupFile() {
     return null;
   }
 }
-function* fileLines(file) {
-  const handle = fs.openSync(file, 'r');
-  try {
-    const chunk = Buffer.allocUnsafe(1024 * 1024);
-    let parts = [];
-    for (let size = fs.readSync(handle, chunk); size > 0; size = fs.readSync(handle, chunk)) {
-      let start = 0;
-      for (let end = chunk.indexOf(10); end >= 0 && end < size; end = chunk.indexOf(10, start)) {
-        parts.push(Buffer.from(chunk.subarray(start, end)));
-        yield Buffer.concat(parts).toString('utf8').trim();
-        parts = [];
-        start = end + 1;
-      }
-      parts.push(Buffer.from(chunk.subarray(start, size)));
-    }
-    yield Buffer.concat(parts).toString('utf8').trim();
-  } finally { fs.closeSync(handle); }
-}
 function fileHash(file) {
   const hash = crypto.createHash('sha256');
   const handle = fs.openSync(file, 'r');
@@ -454,47 +389,26 @@ function fileHash(file) {
   } finally { fs.closeSync(handle); }
   return hash.digest('hex');
 }
-function* backupImages(file) {
-  let isHead = true;
-  for (const line of fileLines(file)) {
-    if (!isHead && line && line !== ']}') yield JSON.parse(line.replace(/,$/, ''));
-    isHead = false;
-  }
+/** The first line of a file, however much follows it. */
+function firstLine(file) {
+  const handle = fs.openSync(file, 'r');
+  try {
+    const chunk = Buffer.allocUnsafe(1024 * 1024);
+    const parts = [];
+    for (let size = fs.readSync(handle, chunk); size > 0; size = fs.readSync(handle, chunk)) {
+      const end = chunk.subarray(0, size).indexOf(10);
+      parts.push(Buffer.from(chunk.subarray(0, end < 0 ? size : end)));
+      if (end >= 0) break;
+    }
+    return Buffer.concat(parts).toString('utf8').replace(/^\uFEFF/, '').trim();
+  } finally { fs.closeSync(handle); }
 }
 function readPortableBackup(file) {
-  const lines = fileLines(file);
-  const head = String(lines.next().value || '').replace(/^\uFEFF/, '');
-  lines.return();
-  if (head.endsWith('"images":[')) return { backup: JSON.parse(`${head}]}`), images: backupImages(file) };
-  // Without images, or changed by an editor: the usual JSON.
-  const backup = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trim());
-  return { backup, images: Array.isArray(backup?.images) ? backup.images : [] };
-}
-// The accounts are in place by now. An image that is damaged is left out and does
-// not undo them.
-function importBackupImages(profile, images, recoveryDir) {
-  if (!profile?.index) return;
-  if (fs.existsSync(PROFILE_ASSETS_DIR)) {
-    fs.mkdirSync(recoveryDir, { recursive: true, mode: 0o700 });
-    fs.renameSync(PROFILE_ASSETS_DIR, path.join(recoveryDir, 'profile-assets'));
-  }
-  fs.mkdirSync(PROFILE_AVATARS_DIR, { recursive: true });
-  fs.mkdirSync(PROFILE_BANNERS_DIR, { recursive: true });
-  const imported = { avatars: new Set(), banners: new Set() };
-  try {
-    for (const { kind, file, data, sha256: hash } of images) {
-      const contents = Buffer.from(String(data || ''), 'base64');
-      if (!Object.hasOwn(imported, kind) || !/^[\w-]+\.(?:png|jpg|gif|webp)$/.test(String(file)) || sha256(contents) !== hash) continue;
-      fs.writeFileSync(path.join(PROFILE_ASSETS_DIR, kind, file), contents, { mode: 0o600 });
-      imported[kind].add(file);
-    }
-  } catch (error) { console.warn('[storage] the images of the backup could not be read to the end:', error.message); }
-  const wanted = Object.fromEntries(Object.keys(imported).map((kind) => [kind, Array.isArray(profile.index[kind]) ? profile.index[kind] : []]));
-  const index = Object.fromEntries(Object.entries(wanted).map(([kind, items]) => [kind, items.filter((item) => imported[kind].has(item?.filename))]));
-  fs.writeFileSync(PROFILE_INDEX_FILE, JSON.stringify({ version: 1, ...index, updatedAt: Date.now() }, null, 2), { mode: 0o600 });
-  if (profile.rotation) fs.writeFileSync(PROFILE_ROTATION_FILE, JSON.stringify(profile.rotation, null, 2), { mode: 0o600 });
-  const total = (lists) => lists.avatars.length + lists.banners.length;
-  console.log(`[storage] imported ${total(index)} of ${total(wanted)} profile images from the backup`);
+  // Older backups have profile images after the first line. These are left out, and
+  // the file can be too large to read as a whole.
+  const head = firstLine(file);
+  if (head.endsWith('"images":[')) return JSON.parse(`${head}]}`);
+  return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trim());
 }
 function consumePortableBackup() {
   const importFile = findPortableBackupFile();
@@ -505,7 +419,7 @@ function consumePortableBackup() {
   try {
     const sourceHash = fileHash(importFile);
     try { if (fs.readFileSync(PORTABLE_BACKUP_MARKER, 'utf8').trim() === sourceHash) return; } catch {}
-    const { backup, images } = readPortableBackup(importFile);
+    const backup = readPortableBackup(importFile);
     if (backup?.format !== 'voice-studio-portable-backup' || backup.version !== 1 || !Array.isArray(backup.files) || !backup.files.length || backup.files.length > 100) {
       throw new Error('Unsupported or invalid portable backup format');
     }
@@ -551,8 +465,6 @@ function consumePortableBackup() {
       }
       throw error;
     }
-    try { importBackupImages(backup.profile, images, recoveryDir); }
-    catch (error) { console.warn('[storage] the profile images of the backup were not imported:', error.message); }
   } catch (error) {
     console.warn(`[storage] portable backup ${path.basename(importFile)} was not imported:`, error.message);
   }
@@ -810,10 +722,7 @@ app.use(helmet({
   crossOriginEmbedderPolicy: false,
   contentSecurityPolicy: { directives: { defaultSrc: ["'self'"], scriptSrc: ["'self'"], styleSrc: ["'self'", "'unsafe-inline'"], imgSrc: ["'self'", 'data:', 'https:'], connectSrc: ["'self'"], fontSrc: ["'self'", 'https:', 'data:'], objectSrc: ["'none'"], baseUri: ["'self'"], frameAncestors: ["'none'"] } },
 }));
-const PROFILE_UPLOAD_PATH = '/api/profile/media/upload';
-const parseJsonBody = express.json({ limit: '1mb' });
-// Uploads may be larger, but their body is only read after the login check below.
-app.use((req, res, next) => (req.path === PROFILE_UPLOAD_PATH ? next() : parseJsonBody(req, res, next)));
+app.use(express.json({ limit: '1mb' }));
 app.use(express.static(path.join(__dirname, 'public'), { extensions: ['html'] }));
 
 // The connected accounts by name. Their tokens are also saved in accounts.enc and accounts.json.
@@ -4936,7 +4845,6 @@ function removeAccount(name, source) {
   playingSessions.delete(name);
   playingSafety.delete(name);
   persistPlayingSessions();
-  replaceProfileRotationAccount(name, null);
   stopSyntheticStream(name, { leaveVoice: true });
   for (const leave of [...pendingVoiceLeaves.values()]) if (leave.name === name) clearPendingVoiceLeave(name, leave.guildId);
   if (roomsBeforeOff.delete(userId)) persistAutomationTasks();
@@ -6083,7 +5991,6 @@ function renamePersistedAccount(oldName, newName) {
     playingSafety.set(newName, playingSafety.get(oldName));
     playingSafety.delete(oldName);
   }
-  replaceProfileRotationAccount(oldName, newName);
   profileNitroCache.delete(oldName.toLocaleLowerCase());
   profileNitroCache.delete(newName.toLocaleLowerCase());
   persistSessions();
@@ -6470,7 +6377,6 @@ app.post('/api/auth/logout', (req, res) => {
   res.setHeader('Set-Cookie', `${AUTH_COOKIE}=; Max-Age=0; ${authCookieFlags(req)}`);
   return ok(res);
 });
-app.use(PROFILE_UPLOAD_PATH, express.json({ limit: '25mb' }));
 app.get('/version', (_req, res) => res.json({ success: true, version: getBuildVersion() }));
 function runtimeResourceMetrics() {
   let guilds = 0;
@@ -6587,16 +6493,18 @@ app.post('/api/storage/portable-backup/open', (req, res) => {
   res.setHeader('Set-Cookie', `${BACKUP_COOKIE}=${opened}; Max-Age=${BACKUP_OPEN_MS / 1000}; ${authCookieFlags(req)}`);
   return ok(res, { ...portableBackupSummary(), openForMs: BACKUP_OPEN_MS });
 });
-app.get('/api/storage/portable-backup', async (req, res) => {
+app.get('/api/storage/portable-backup', (req, res) => {
   if (req.authRole !== 'owner') return fail(res, new Error('Owner access required'), 403);
   const openUntil = openBackups.get(hashSecret(parseCookies(req)[BACKUP_COOKIE] || '')) || 0;
   if (openUntil <= Date.now()) return fail(res, new Error('Enter the backup password first'), 403);
-  try { return await writePortableBackup(res, req.query?.images !== '0'); }
-  catch (error) {
-    if (!res.headersSent) return fail(res, error, 400);
-    console.warn('[storage] the download of a backup ended early:', error.message);
-    return res.destroy();
-  }
+  try {
+    const backup = portableBackupPayload();
+    const text = JSON.stringify(backup);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="voice-studio-backup-${backup.createdAt.replace(/[:.]/g, '-')}.json"`);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.end(text);
+  } catch (error) { return fail(res, error, 400); }
 });
 function dashboardSnapshot() { return { clients: buildClientSnapshots(), sessions: buildVoiceSessionSnapshots(), refusedAccounts }; }
 app.get('/api/events', (req, res) => {
@@ -6807,7 +6715,7 @@ async function resolveInviteWithAny(connected, inviteCode) {
 }
 
 const joinOf = (account) => joinProcesses.get(String(account).toLocaleLowerCase());
-const wantedSteps = (postJoin) => Object.fromEntries(['acceptRules', 'applyTag', 'addToRotation'].map((step) => [step, postJoin?.[step] === true]));
+const wantedSteps = (postJoin) => Object.fromEntries(['acceptRules', 'applyTag'].map((step) => [step, postJoin?.[step] === true]));
 function recordJoinProcess(account, change, { fresh = false } = {}) {
   if (!fresh && !joinOf(account)) return; // The account was removed meanwhile.
   const join = { ...(fresh ? {} : joinOf(account)), ...change, account: String(account), updatedAt: Date.now() };
@@ -8206,7 +8114,6 @@ async function restoreStartupState() {
     await restore('accounts', () => restoreSavedAccounts());
     await restore('automation tasks', () => restoreAutomationTasks(savedTasks));
     await restore('timed room', () => restoreTimedRoomOverride(savedTasks.timedRoomOverride));
-    await restore('profile rotation', () => restoreProfileRotation());
     tasksToRestore = null;
     if (!failures.length) return;
     keepTasksOfFailedRestore();
@@ -8216,229 +8123,13 @@ async function restoreStartupState() {
 }
 
 // ============================================================================
-// Profile Section: Shared Guild Tags, Local Avatars/Banners, Nitro Check & Rotation
+// Profile Section: Shared Guild Tags & Nitro Check
 // ============================================================================
-const PROFILE_ALLOWED_MIMES = new Map([
-  ['image/png', '.png'],
-  ['image/jpeg', '.jpg'],
-  ['image/jpg', '.jpg'],
-  ['image/gif', '.gif'],
-  ['image/webp', '.webp'],
-]);
-const PROFILE_MAX_ASSETS_PER_KIND = Math.max(100, Number(process.env.PROFILE_MAX_ASSETS || 2000));
 const PROFILE_NITRO_CACHE_TTL_MS = 10 * 60 * 1000;
 const PROFILE_GUILD_TAG_CACHE_TTL_MS = 5 * 60 * 1000;
 
-fs.mkdirSync(PROFILE_AVATARS_DIR, { recursive: true });
-fs.mkdirSync(PROFILE_BANNERS_DIR, { recursive: true });
-
 const profileNitroCache = new Map();
 const profileGuildTagCache = new Map();
-let profileRotationTimer = null;
-let profileRotationRunning = false;
-// Changes when the rotation is started or stopped, which ends a running batch.
-let profileRotationRun = 0;
-const PROFILE_ROTATION_BUSY_RETRY_MS = 5000;
-function profileIntervalMs(value) {
-  return Math.min(365 * 24 * 60 * 60 * 1000, Math.max(60_000, Number(value) || 24 * 60 * 60 * 1000));
-}
-
-function normalizeProfileKind(kind) {
-  const k = String(kind || '').trim().toLowerCase();
-  if (k === 'avatar' || k === 'avatars') return 'avatars';
-  if (k === 'banner' || k === 'banners') return 'banners';
-  return null;
-}
-
-function profileDirForKind(kind) {
-  return kind === 'banners' ? PROFILE_BANNERS_DIR : PROFILE_AVATARS_DIR;
-}
-
-function loadProfileIndex() {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(PROFILE_INDEX_FILE, 'utf8'));
-    return {
-      avatars: Array.isArray(parsed?.avatars) ? parsed.avatars : [],
-      banners: Array.isArray(parsed?.banners) ? parsed.banners : [],
-    };
-  } catch {
-    return { avatars: [], banners: [] };
-  }
-}
-
-function saveProfileIndex(index) {
-  const temp = `${PROFILE_INDEX_FILE}.tmp`;
-  fs.writeFileSync(temp, JSON.stringify({
-    version: 1,
-    avatars: Array.isArray(index?.avatars) ? index.avatars : [],
-    banners: Array.isArray(index?.banners) ? index.banners : [],
-    updatedAt: Date.now(),
-  }, null, 2), { mode: 0o600 });
-  fs.renameSync(temp, PROFILE_INDEX_FILE);
-}
-
-function defaultProfileRotationState() {
-  return {
-    active: false,
-    accounts: [],
-    intervalMs: 24 * 60 * 60 * 1000,
-    orderMode: 'sequential', // 'sequential' | 'random'
-    applyAvatar: true,
-    applyBanner: true,
-    nextAt: null,
-    lastRunAt: null,
-    cycleCount: { avatars: 0, banners: 0 },
-    queues: { avatars: [], banners: [] },
-    lastUsedId: { avatars: null, banners: null },
-    firstBatchDone: false,
-    lastResults: [],
-    history: [],
-  };
-}
-
-function loadProfileRotationState() {
-  const base = defaultProfileRotationState();
-  try {
-    const saved = JSON.parse(fs.readFileSync(PROFILE_ROTATION_FILE, 'utf8'));
-    if (!saved || typeof saved !== 'object') return base;
-    return {
-      ...base,
-      ...saved,
-      accounts: Array.isArray(saved.accounts) ? saved.accounts.filter(Boolean).map(String) : [],
-      intervalMs: profileIntervalMs(saved.intervalMs),
-      orderMode: saved.orderMode === 'random' ? 'random' : 'sequential',
-      applyAvatar: saved.applyAvatar !== false,
-      applyBanner: saved.applyBanner !== false,
-      cycleCount: {
-        avatars: Math.max(0, Number(saved.cycleCount?.avatars) || 0),
-        banners: Math.max(0, Number(saved.cycleCount?.banners) || 0),
-      },
-      queues: {
-        avatars: Array.isArray(saved.queues?.avatars) ? saved.queues.avatars.map(String) : [],
-        banners: Array.isArray(saved.queues?.banners) ? saved.queues.banners.map(String) : [],
-      },
-      lastUsedId: {
-        avatars: saved.lastUsedId?.avatars || null,
-        banners: saved.lastUsedId?.banners || null,
-      },
-      lastResults: Array.isArray(saved.lastResults) ? saved.lastResults.slice(0, 100) : [],
-      history: Array.isArray(saved.history) ? saved.history.slice(0, 60) : [],
-    };
-  } catch {
-    return base;
-  }
-}
-
-let profileRotationState = loadProfileRotationState();
-
-function saveProfileRotationState() {
-  try {
-    const temp = `${PROFILE_ROTATION_FILE}.tmp`;
-    fs.writeFileSync(temp, JSON.stringify({
-      ...profileRotationState,
-      history: (profileRotationState.history || []).slice(0, 60),
-      lastResults: (profileRotationState.lastResults || []).slice(0, 100),
-      savedAt: Date.now(),
-    }, null, 2), { mode: 0o600 });
-    fs.renameSync(temp, PROFILE_ROTATION_FILE);
-  } catch (error) {
-    console.warn('[profile] unable to persist rotation state:', error?.message || error);
-  }
-}
-
-function getProfileSnapshot() {
-  const index = loadProfileIndex();
-  const avatarIdSet = new Set(index.avatars.map((a) => String(a.id)));
-  const bannerIdSet = new Set(index.banners.map((b) => String(b.id)));
-  const remainingAvatars = (profileRotationState.queues.avatars || []).filter((id) => avatarIdSet.has(String(id))).length;
-  const remainingBanners = (profileRotationState.queues.banners || []).filter((id) => bannerIdSet.has(String(id))).length;
-  return {
-    rotation: {
-      active: Boolean(profileRotationState.active),
-      running: Boolean(profileRotationRunning),
-      accounts: profileRotationState.accounts,
-      intervalMs: profileRotationState.intervalMs,
-      orderMode: profileRotationState.orderMode,
-      applyAvatar: Boolean(profileRotationState.applyAvatar),
-      applyBanner: Boolean(profileRotationState.applyBanner),
-      nextAt: profileRotationState.nextAt,
-      lastRunAt: profileRotationState.lastRunAt,
-      cycleCount: profileRotationState.cycleCount,
-      firstBatchDone: Boolean(profileRotationState.firstBatchDone),
-      remaining: {
-        avatars: remainingAvatars || index.avatars.length,
-        banners: remainingBanners || index.banners.length,
-      },
-      lastResults: profileRotationState.lastResults || [],
-      history: (profileRotationState.history || []).slice(0, 20),
-    },
-    counts: {
-      avatars: index.avatars.length,
-      banners: index.banners.length,
-    },
-  };
-}
-
-function emitProfileRotation() {
-  try {
-    emitLive('profile.rotation.updated', getProfileSnapshot());
-  } catch {}
-}
-
-function shuffleIds(ids) {
-  const copy = [...ids];
-  for (let i = copy.length - 1; i > 0; i -= 1) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [copy[i], copy[j]] = [copy[j], copy[i]];
-  }
-  return copy;
-}
-
-function drawNextProfileAsset(kind, excludeIds = new Set(), orderMode = profileRotationState.orderMode) {
-  const index = loadProfileIndex();
-  const pool = index[kind] || [];
-  if (!pool.length) return null;
-  const byId = new Map(pool.map((item) => [String(item.id), item]));
-
-  let queue = (profileRotationState.queues[kind] || []).filter((id) => byId.has(String(id)));
-  const refillQueue = () => {
-    const allIds = pool.map((item) => String(item.id));
-    let fresh = orderMode === 'random' ? shuffleIds(allIds) : allIds;
-    const lastId = profileRotationState.lastUsedId[kind];
-    if (fresh.length > 1 && lastId && fresh[0] === String(lastId)) {
-      const swapIdx = fresh.findIndex((id, idx) => idx > 0 && !excludeIds.has(id));
-      const targetIdx = swapIdx > 0 ? swapIdx : 1;
-      [fresh[0], fresh[targetIdx]] = [fresh[targetIdx], fresh[0]];
-    }
-    profileRotationState.cycleCount[kind] = (Number(profileRotationState.cycleCount[kind]) || 0) + 1;
-    return fresh;
-  };
-
-  if (!queue.length) {
-    queue = refillQueue();
-  }
-
-  let pickIdx = queue.findIndex((id) => !excludeIds.has(String(id)));
-  if (pickIdx === -1) {
-    if (pool.length <= excludeIds.size) {
-      // More accounts than images: the bag goes on in its order. A new bag for every
-      // account would bring back the first two images and never the others.
-      pickIdx = 0;
-    } else {
-      // Pull from a freshly refilled bag while still skipping ids already used in this batch
-      const fresh = refillQueue();
-      const merged = [...queue, ...fresh.filter((id) => !queue.includes(id))];
-      queue = merged;
-      pickIdx = queue.findIndex((id) => !excludeIds.has(String(id)));
-      if (pickIdx === -1) pickIdx = 0;
-    }
-  }
-
-  const [pickedId] = queue.splice(pickIdx, 1);
-  profileRotationState.queues[kind] = queue;
-  profileRotationState.lastUsedId[kind] = pickedId;
-  return byId.get(String(pickedId)) || null;
-}
 
 function getAccountTokenEntry(accountName) {
   const key = findCaseInsensitiveKey(clients, accountName);
@@ -8446,28 +8137,17 @@ function getAccountTokenEntry(accountName) {
 }
 
 // options.rateLimitBudgetMs: how long to wait in total when Discord answers 429.
-// options.retries: how often to try again after an outage or a timeout.
-// options.canContinue: false after a wait ends the retries.
 async function discordUserRest(accountName, endpoint, options = {}) {
   let budgetMs = Math.max(0, Number(options.rateLimitBudgetMs) || 0);
-  let failures = 0;
   for (;;) {
     try { return await discordUserRestOnce(accountName, endpoint, options); }
     catch (error) {
-      let waitMs;
-      if (error?.status === 429) {
-        // Never earlier than Discord asked for; without a budget the caller decides.
-        waitMs = Math.max(500, discordRetryAfterMs(error));
-        if (waitMs > budgetMs) throw error;
-        budgetMs -= waitMs;
-        options.onRateLimit?.(waitMs);
-      } else {
-        if (failures >= (options.retries || 0) || discordErrorKind(error) !== 'temporary') throw error;
-        waitMs = retryDelayWithJitter(failures, 2000);
-        failures += 1;
-      }
+      // Never earlier than Discord asked for; without a budget the caller decides.
+      const waitMs = error?.status === 429 ? Math.max(500, discordRetryAfterMs(error)) : 0;
+      if (!waitMs || waitMs > budgetMs) throw error;
+      budgetMs -= waitMs;
+      options.onRateLimit?.(waitMs);
       await new Promise((resolve) => setTimeout(resolve, waitMs));
-      if (options.canContinue?.() === false) throw error;
     }
   }
 }
@@ -8491,7 +8171,6 @@ async function discordUserRestOnce(accountName, endpoint, options = {}) {
     ...(method !== 'GET' && method !== 'HEAD' ? { Origin: 'https://discord.com' } : {}),
     Authorization: found.entry.token,
     ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-    ...(options.headers || {}),
   };
   const timeoutMs = Math.max(5000, Number(options.timeoutMs || 15_000));
   const response = await fetch(`https://discord.com/api/v9${endpoint}`, {
@@ -8521,10 +8200,10 @@ async function discordUserRestOnce(accountName, endpoint, options = {}) {
 
 function describeNitroTier(premiumType) {
   const code = Number(premiumType) || 0;
-  if (code === 2) return { premiumType: 2, tier: 'nitro', label: 'Nitro', canSetBanner: true };
-  if (code === 1) return { premiumType: 1, tier: 'classic', label: 'Nitro Classic', canSetBanner: false };
-  if (code === 3) return { premiumType: 3, tier: 'basic', label: 'Nitro Basic', canSetBanner: false };
-  return { premiumType: 0, tier: 'none', label: 'بدون نيترو', canSetBanner: false };
+  if (code === 2) return { premiumType: 2, tier: 'nitro', label: 'Nitro' };
+  if (code === 1) return { premiumType: 1, tier: 'classic', label: 'Nitro Classic' };
+  if (code === 3) return { premiumType: 3, tier: 'basic', label: 'Nitro Basic' };
+  return { premiumType: 0, tier: 'none', label: 'بدون نيترو' };
 }
 
 function guildTagBadgeUrl(guildId, badgeHash) {
@@ -8539,10 +8218,10 @@ function formatPrimaryGuild(pg) {
   return { guildId, enabled: pg.identity_enabled === true, tag: pg.tag || null, badge, badgeUrl: guildTagBadgeUrl(guildId, badge) };
 }
 
-async function checkAccountNitro(accountName, { force = false, ...request } = {}) {
+async function checkAccountNitro(accountName, { force = false } = {}) {
   const found = getAccountTokenEntry(accountName);
   if (!found) {
-    return { ok: false, name: accountName, premiumType: 0, tier: 'unknown', label: 'غير متصل', canSetBanner: false, error: 'Account is not connected' };
+    return { ok: false, name: accountName, premiumType: 0, tier: 'unknown', label: 'غير متصل', error: 'Account is not connected' };
   }
   const cacheKey = found.name.toLocaleLowerCase();
   const cached = profileNitroCache.get(cacheKey);
@@ -8551,23 +8230,15 @@ async function checkAccountNitro(accountName, { force = false, ...request } = {}
   }
   try {
     const identity = captureAccountIdentity(found.name);
-    const me = await discordUserRest(found.name, '/users/@me', { ...request, identity });
+    const me = await discordUserRest(found.name, '/users/@me', { identity });
     if (!currentIdentityName(identity)) throw identityChangedError(found.name);
     const info = describeNitroTier(me?.premium_type);
     const primaryGuild = formatPrimaryGuild(me?.primary_guild || me?.clan);
-    const avatarUrl = me?.avatar && me?.id
-      ? `https://cdn.discordapp.com/avatars/${me.id}/${me.avatar}.${me.avatar.startsWith('a_') ? 'gif' : 'png'}?size=128`
-      : (found.entry?.client?.user?.displayAvatarURL?.({ size: 128 }) || null);
-    const bannerUrl = me?.banner && me?.id
-      ? `https://cdn.discordapp.com/banners/${me.id}/${me.banner}.${me.banner.startsWith('a_') ? 'gif' : 'png'}?size=512`
-      : null;
     const record = {
       ...info,
       userId: me?.id || found.entry?.client?.user?.id || null,
       username: me?.username || found.entry?.client?.user?.username || found.name,
       globalName: me?.global_name || found.entry?.client?.user?.globalName || me?.username || found.name,
-      avatar: avatarUrl,
-      banner: bannerUrl,
       primaryGuild,
       checkedAt: Date.now(),
     };
@@ -8580,7 +8251,6 @@ async function checkAccountNitro(accountName, { force = false, ...request } = {}
       premiumType: 0,
       tier: 'unknown',
       label: 'فشل الفحص',
-      canSetBanner: false,
       error: discordErrorDetails(error, 'Failed to check account Nitro status'),
     };
   }
@@ -8618,206 +8288,12 @@ async function resolveGuildTagInfo(accountName, guild) {
   return info;
 }
 
-function readAssetAsDataUri(kind, asset) {
-  const dir = profileDirForKind(kind);
-  const filePath = path.join(dir, path.basename(String(asset.filename || '')));
-  if (!fs.existsSync(filePath)) throw new Error(`Asset file missing: ${asset.originalName || asset.id}`);
-  const buffer = fs.readFileSync(filePath);
-  const mime = PROFILE_ALLOWED_MIMES.has(asset.mime) ? asset.mime : 'image/png';
-  return `data:${mime};base64,${buffer.toString('base64')}`;
-}
-
-function scheduleNextProfileRotation(delayMs = profileRotationState.intervalMs) {
-  clearTimeout(profileRotationTimer);
-  profileRotationTimer = null;
-  if (!profileRotationState.active) return;
-  profileRotationState.nextAt = Date.now() + Math.max(50, delayMs);
-  saveProfileRotationState();
-  waitForNextProfileRotation();
-}
-// One timer covers 24.8 days at most; a longer wait continues with another one.
-function waitForNextProfileRotation() {
-  profileRotationTimer = setTimeout(() => {
-    if (Date.now() < profileRotationState.nextAt) return waitForNextProfileRotation();
-    profileRotationTimer = null;
-    if (!profileRotationState.active) return;
-    runProfileRotationTick({ manual: false }).catch((err) => {
-      console.warn('[profile-rotation] tick failed:', redact(err?.message || err));
-    });
-  }, timerDelay(profileRotationState.nextAt - Date.now()));
-  profileRotationTimer.unref?.();
-}
-
-// Discord can ask for a CAPTCHA before it accepts a new avatar or banner, as it does
-// for an invite. The same solver as the join flow answers it, and its answer goes with
-// one retry of the PATCH. Resolves { captchaSolved }; a failure is thrown as it was.
-async function patchProfileWithCaptcha(accountName, identity, body, retrying) {
-  const client = getAccountTokenEntry(currentIdentityName(identity) || accountName)?.entry?.client;
-  let captchaHeaders = null;
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      await discordUserRest(accountName, '/users/@me', { ...retrying, identity, method: 'PATCH', body, timeoutMs: 25_000, ...(captchaHeaders ? { headers: captchaHeaders } : {}) });
-      return { captchaSolved: Boolean(captchaHeaders) };
-    } catch (error) {
-      const captcha = extractCaptchaPayload(error);
-      // Only one solved CAPTCHA per change; a second one, or no solver, is reported as it is.
-      if (!captcha?.sitekey || !CAPTCHA_SERVICE_CONFIGURED || attempt > 1) throw error;
-      let token;
-      try {
-        token = await solveDiscordCaptcha(captcha, accountName, client);
-      } catch (solveError) {
-        console.warn(`[profile] CAPTCHA service failed for ${accountName}:`, redact(solveError?.message || String(solveError)));
-        throw new Error(`تعذر حل الكابتشا للتغيير: ${redact(solveError?.message || 'خطأ غير معروف').slice(0, 300)}`);
-      }
-      captchaHeaders = {
-        'X-Captcha-Key': token,
-        ...(captcha.rqtoken ? { 'X-Captcha-Rqtoken': captcha.rqtoken } : {}),
-        ...(captcha.sessionId ? { 'X-Captcha-Session-Id': captcha.sessionId } : {}),
-      };
-      await applyHumanStepPause(accountName, 'captchaStep', 1200);
-    }
-  }
-}
-
-async function runProfileRotationTick({ manual = false, accountsOverride = null, orderModeOverride = null, applyAvatarOverride = null, applyBannerOverride = null } = {}) {
-  // An automatic turn that cannot run now must be retried, not silently lost.
-  const retrySoon = (delayMs = 60_000) => { if (!manual) scheduleNextProfileRotation(delayMs); };
-  if (profileRotationRunning) {
-    retrySoon(PROFILE_ROTATION_BUSY_RETRY_MS);
-    return { ok: false, error: 'يوجد تدوير جارٍ حالياً، انتظر حتى ينتهي.' };
-  }
-  const names = cleanAccounts(accountsOverride || profileRotationState.accounts || []);
-  const targetAccounts = names.map((name) => captureAccountIdentity(name)).filter(Boolean);
-  if (!targetAccounts.length) {
-    retrySoon();
-    return { ok: false, error: 'لا توجد حسابات متصلة محددة للتدوير.' };
-  }
-  const orderMode = ['random', 'sequential'].includes(orderModeOverride) ? orderModeOverride : profileRotationState.orderMode;
-  const shouldAvatar = applyAvatarOverride !== null ? Boolean(applyAvatarOverride) : Boolean(profileRotationState.applyAvatar);
-  const shouldBanner = applyBannerOverride !== null ? Boolean(applyBannerOverride) : Boolean(profileRotationState.applyBanner);
-
-  const index = loadProfileIndex();
-  const hasAvatars = index.avatars.length > 0;
-  const hasBanners = index.banners.length > 0;
-  if ((!shouldAvatar || !hasAvatars) && (!shouldBanner || !hasBanners)) {
-    retrySoon();
-    return { ok: false, error: 'ارفع صور افتارات أو بنرات أولاً قبل تشغيل التغيير.' };
-  }
-
-  profileRotationRunning = true;
-  const run = profileRotationRun;
-  const stopped = () => run !== profileRotationRun;
-  // An account that misses its turn waits for the next one, a day by default.
-  const retrying = { retries: 2, rateLimitBudgetMs: 30_000, canContinue: () => !stopped() };
-  emitProfileRotation();
-
-  const batchUsedAvatars = new Set();
-  const batchUsedBanners = new Set();
-  const newResult = (account) => ({
-    account,
-    at: Date.now(),
-    avatarChanged: false,
-    avatarFile: null,
-    bannerChanged: false,
-    bannerFile: null,
-    bannerSkipped: false,
-    bannerSkipReason: null,
-    captchaSolved: false,
-    ok: true,
-    error: null,
-  });
-  // An account that is offline misses its turn. It is named, or nobody would notice.
-  const results = names.filter((name) => !captureAccountIdentity(name)).map((name) => ({ ...newResult(name), ok: false, error: 'Account is not connected' }));
-
-  try {
-    for (let i = 0; i < targetAccounts.length && !stopped(); i += 1) {
-      const identity = targetAccounts[i];
-      const accountName = currentIdentityName(identity) || identity.name;
-      const itemResult = newResult(accountName);
-
-      const patchPayload = {};
-      let pickedAvatar = null;
-      let pickedBanner = null;
-
-      try {
-        // Check first so a disconnected account does not use up an image.
-        if (!currentIdentityName(identity)) throw identityChangedError(accountName);
-        if (shouldAvatar && hasAvatars) {
-          pickedAvatar = drawNextProfileAsset('avatars', batchUsedAvatars, orderMode);
-          if (pickedAvatar) {
-            batchUsedAvatars.add(String(pickedAvatar.id));
-            patchPayload.avatar = readAssetAsDataUri('avatars', pickedAvatar);
-            itemResult.avatarFile = pickedAvatar.originalName || pickedAvatar.filename;
-          }
-        }
-
-        if (shouldBanner && hasBanners) {
-          const nitro = await checkAccountNitro(accountName, retrying);
-          if (nitro.canSetBanner) {
-            pickedBanner = drawNextProfileAsset('banners', batchUsedBanners, orderMode);
-            if (pickedBanner) {
-              batchUsedBanners.add(String(pickedBanner.id));
-              patchPayload.banner = readAssetAsDataUri('banners', pickedBanner);
-              itemResult.bannerFile = pickedBanner.originalName || pickedBanner.filename;
-            }
-          } else {
-            itemResult.bannerSkipped = true;
-            itemResult.bannerSkipReason = !nitro.ok ? `تعذر فحص نيترو الحساب: ${nitro.error}`
-              : nitro.tier === 'none' ? 'لا يوجد نيترو (مطلوب Nitro لوضع البنر)' : `البنر يتطلب Nitro الكامل (الحالي: ${nitro.label})`;
-          }
-        }
-
-        if (Object.keys(patchPayload).length > 0) {
-          const outcome = await withProfileWriteLock(accountName, () => patchProfileWithCaptcha(accountName, identity, patchPayload, retrying));
-          itemResult.captchaSolved = outcome.captchaSolved;
-          if (patchPayload.avatar) itemResult.avatarChanged = true;
-          if (patchPayload.banner) itemResult.bannerChanged = true;
-          // Refresh cached avatar/banner metadata after successful update
-          profileNitroCache.delete(accountName.toLocaleLowerCase());
-        } else if (!itemResult.bannerSkipped) {
-          itemResult.ok = false;
-          itemResult.error = 'لا توجد صور متاحة للتطبيق';
-        }
-      } catch (error) {
-        itemResult.ok = false;
-        itemResult.error = discordErrorDetails(error, 'فشل تحديث البروفايل');
-        console.warn(`[profile] the images of ${accountName} were not changed: ${itemResult.error}`);
-      }
-
-      results.push(itemResult);
-      profileRotationState.lastResults = [...results];
-      profileRotationState.history = [itemResult, ...(profileRotationState.history || [])].slice(0, 60);
-      emitProfileRotation();
-
-      if (i < targetAccounts.length - 1 && !stopped()) {
-        await applyHumanStepPause(accountName, 'profileStep', 1200);
-      }
-    }
-
-    profileRotationState.lastRunAt = Date.now();
-    profileRotationState.firstBatchDone = true;
-    saveProfileRotationState();
-    return { ok: true, manual, results, stopped: stopped(), snapshot: getProfileSnapshot() };
-  } finally {
-    profileRotationRunning = false;
-    // A start or stop during the batch has already set the next run.
-    if (!manual && !stopped()) scheduleNextProfileRotation();
-    emitProfileRotation();
-  }
-}
-
-function restoreProfileRotation() {
-  if (!profileRotationState.active) return;
-  const remaining = profileRotationState.nextAt ? Math.max(5000, profileRotationState.nextAt - Date.now()) : profileRotationState.intervalMs;
-  scheduleNextProfileRotation(remaining);
-}
-
 app.get('/api/profile/status', (_req, res) => {
   const nitro = {};
   for (const [key, val] of profileNitroCache.entries()) {
     nitro[key] = val;
   }
-  return ok(res, { ...getProfileSnapshot(), nitro });
+  return ok(res, { nitro });
 });
 
 app.post('/api/profile/nitro/check', async (req, res) => {
@@ -8828,8 +8304,8 @@ app.post('/api/profile/nitro/check', async (req, res) => {
   const results = await mapWithConcurrency(accounts, 3, async (name) => checkAccountNitro(name, { force }));
   const summary = {
     total: results.length,
-    nitro: results.filter((r) => r.ok && r.canSetBanner).length,
-    noNitro: results.filter((r) => r.ok && !r.canSetBanner).length,
+    nitro: results.filter((r) => r.ok && r.premiumType > 0).length,
+    noNitro: results.filter((r) => r.ok && !r.premiumType).length,
     failed: results.filter((r) => !r.ok).length,
   };
   return ok(res, { results, summary });
@@ -8857,7 +8333,7 @@ app.post('/api/profile/tags/shared', async (req, res) => {
         guildsById,
         guildCount: guildsById.size,
         // Without an answer about the account, say nothing about its current tag.
-        ...(meInfo.ok ? { primaryGuild: meInfo.primaryGuild || null, canSetBanner: Boolean(meInfo.canSetBanner), nitroLabel: meInfo.label, premiumType: meInfo.premiumType || 0 } : { error: meInfo.error }),
+        ...(meInfo.ok ? { primaryGuild: meInfo.primaryGuild || null, nitroLabel: meInfo.label, premiumType: meInfo.premiumType || 0 } : { error: meInfo.error }),
       };
     } catch (error) {
       return { name, guildCount: 0, error: discordErrorDetails(error, 'Failed to read guilds') };
@@ -8941,64 +8417,30 @@ function isGuildMember(name, guildId) {
   const guilds = getClient(name)?.guilds?.cache;
   return !guilds?.size || guilds.has(String(guildId));
 }
-function replaceProfileRotationAccount(oldName, newName) {
-  const lower = String(oldName).toLocaleLowerCase();
-  const accounts = profileRotationState.accounts || [];
-  if (!accounts.some((name) => String(name).toLocaleLowerCase() === lower)) return;
-  profileRotationState.accounts = cleanAccounts(accounts.map((name) => String(name).toLocaleLowerCase() === lower ? newName : name));
-  // Like a task, the rotation ends with its last account.
-  if (!profileRotationState.accounts.length) { endProfileRotation(); return; }
-  saveProfileRotationState();
-  emitProfileRotation();
-}
 
-function addAccountToActiveProfileRotation(name) {
-  if (!profileRotationState.active) return { status: 'skipped', message: 'التدوير متوقف؛ ابدأه أولًا من قسم Profile' };
-  const key = name.toLocaleLowerCase();
-  if (profileRotationState.accounts.some((item) => String(item).toLocaleLowerCase() === key)) {
-    return { status: 'done', message: 'الحساب موجود في التدوير' };
-  }
-  profileRotationState.accounts = [...profileRotationState.accounts, name];
-  saveProfileRotationState();
-  emitProfileRotation();
-  return { status: 'done', message: 'أضيف الحساب إلى التدوير، ويتغير في الموعد القادم' };
-}
-
-// Optional steps after a confirmed join. Their failure never changes the join result.
+// Puts on the tag after a confirmed join, if that was asked for. A failure never
+// changes the join result.
 async function runPostJoinSteps(requestedName, joinResult, requested, identity = captureAccountIdentity(requestedName)) {
-  const wantsTag = requested?.applyTag === true;
-  const wantsRotation = requested?.addToRotation === true;
-  if (!wantsTag && !wantsRotation) return null;
-  const outcome = {};
+  if (requested?.applyTag !== true) return null;
   const name = currentIdentityName(identity);
-  if (!name) {
-    const stopped = { status: 'failed', message: identityChangedError(requestedName).message };
-    if (wantsTag) outcome.tag = stopped;
-    if (wantsRotation) outcome.rotation = stopped;
-  } else if (joinResult?.ok !== true || joinResult.verified !== true) {
-    const pending = { status: 'skipped', message: 'لم تتأكد العضوية بعد' };
-    if (wantsTag) outcome.tag = pending;
-    if (wantsRotation) outcome.rotation = pending;
-  } else {
-    if (wantsTag) {
-      try {
-        const guildId = String(joinResult.guild?.id || '');
-        const guild = getClient(name)?.guilds?.cache?.get?.(guildId) || joinResult.guild;
-        const info = await resolveGuildTagInfo(name, guild);
-        if (!info) outcome.tag = { status: 'skipped', message: 'السيرفر ليس له تاق' };
-        else {
-          const result = await setAccountGuildTag(name, guildId, true, identity);
-          outcome.tag = { status: result.ok ? 'done' : 'failed', message: result.message };
-        }
-      } catch (error) {
-        outcome.tag = { status: 'failed', message: discordErrorDetails(error, 'فشل وضع التاق') };
+  let tag;
+  if (!name) tag = { status: 'failed', message: identityChangedError(requestedName).message };
+  else if (joinResult?.ok !== true || joinResult.verified !== true) tag = { status: 'skipped', message: 'لم تتأكد العضوية بعد' };
+  else {
+    try {
+      const guildId = String(joinResult.guild?.id || '');
+      const guild = getClient(name)?.guilds?.cache?.get?.(guildId) || joinResult.guild;
+      const info = await resolveGuildTagInfo(name, guild);
+      if (!info) tag = { status: 'skipped', message: 'السيرفر ليس له تاق' };
+      else {
+        const result = await setAccountGuildTag(name, guildId, true, identity);
+        tag = { status: result.ok ? 'done' : 'failed', message: result.message };
       }
-    }
-    if (wantsRotation) {
-      try { outcome.rotation = addAccountToActiveProfileRotation(name); }
-      catch (error) { outcome.rotation = { status: 'failed', message: redact(error?.message || error) }; }
+    } catch (error) {
+      tag = { status: 'failed', message: discordErrorDetails(error, 'فشل وضع التاق') };
     }
   }
+  const outcome = { tag };
   const join = joinOf(name || requestedName);
   if (join) join.postJoin = outcome;
   emitLive('join.post_steps', { account: name || requestedName, postJoin: outcome });
@@ -9036,204 +8478,6 @@ app.post('/api/profile/tags/apply', async (req, res) => {
   return ok(res, { results, summary });
 });
 
-app.get('/api/profile/media', (req, res) => {
-  const index = loadProfileIndex();
-  const limitPerKind = Math.max(10, Math.min(200, Number(req.query?.limit || 60)));
-  const avatarPage = Math.max(0, Number(req.query?.avatarPage || 0));
-  const bannerPage = Math.max(0, Number(req.query?.bannerPage || 0));
-  const mapItem = (kind, item) => ({
-    id: item.id,
-    originalName: item.originalName,
-    mime: item.mime,
-    size: item.size,
-    uploadedAt: item.uploadedAt,
-    url: `/api/profile/media/file/${kind}/${encodeURIComponent(item.id)}`,
-  });
-  return ok(res, {
-    counts: { avatars: index.avatars.length, banners: index.banners.length },
-    avatars: index.avatars.slice(avatarPage * limitPerKind, (avatarPage + 1) * limitPerKind).map((item) => mapItem('avatars', item)),
-    banners: index.banners.slice(bannerPage * limitPerKind, (bannerPage + 1) * limitPerKind).map((item) => mapItem('banners', item)),
-    snapshot: getProfileSnapshot(),
-  });
-});
-
-app.post('/api/profile/media/upload', (req, res) => {
-  const kind = normalizeProfileKind(req.body?.kind);
-  if (!kind) return fail(res, new Error('kind must be avatar or banner'), 400);
-  const incoming = Array.isArray(req.body?.files) ? req.body.files : [];
-  if (!incoming.length) return fail(res, new Error('No files provided'), 400);
-
-  const index = loadProfileIndex();
-  const dir = profileDirForKind(kind);
-  fs.mkdirSync(dir, { recursive: true });
-  const saved = [];
-  const rejected = [];
-
-  for (const item of incoming) {
-    if (index[kind].length >= PROFILE_MAX_ASSETS_PER_KIND) {
-      rejected.push({ name: String(item?.name || 'image'), error: `تم الوصول للحد الأقصى (${PROFILE_MAX_ASSETS_PER_KIND})` });
-      continue;
-    }
-    const rawDataUrl = String(item?.dataUrl || '');
-    const match = rawDataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/);
-    if (!match) {
-      rejected.push({ name: String(item?.name || 'image'), error: 'صيغة صورة غير صالحة' });
-      continue;
-    }
-    const mime = match[1].toLowerCase();
-    const ext = PROFILE_ALLOWED_MIMES.get(mime);
-    if (!ext) {
-      rejected.push({ name: String(item?.name || 'image'), error: `نوع غير مدعوم: ${mime}` });
-      continue;
-    }
-    const buffer = Buffer.from(match[2], 'base64');
-    if (!buffer.length || buffer.length > 10 * 1024 * 1024) {
-      rejected.push({ name: String(item?.name || 'image'), error: 'حجم الصورة يتجاوز 10MB' });
-      continue;
-    }
-    const id = `${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}`;
-    const filename = `${id}${ext}`;
-    try { fs.writeFileSync(path.join(dir, filename), buffer, { mode: 0o600 }); }
-    catch (error) {
-      // For example a full disk. The images before this one are saved all the same.
-      console.warn('[profile] unable to save an image:', error.message);
-      try { fs.rmSync(path.join(dir, filename), { force: true }); } catch {}
-      rejected.push({ name: String(item?.name || 'image'), error: 'تعذر حفظ الصورة في الخادم' });
-      continue;
-    }
-    const entry = {
-      id,
-      filename,
-      originalName: String(item?.name || filename).slice(0, 140),
-      mime,
-      size: buffer.length,
-      uploadedAt: Date.now(),
-    };
-    index[kind].push(entry);
-    // Append new IDs to the existing rotation queue so newly uploaded items enter the cycle cleanly
-    if (profileRotationState.queues[kind].length) {
-      profileRotationState.queues[kind].push(id);
-    }
-    saved.push({
-      id: entry.id,
-      originalName: entry.originalName,
-      mime: entry.mime,
-      size: entry.size,
-      url: `/api/profile/media/file/${kind}/${encodeURIComponent(entry.id)}`,
-    });
-  }
-
-  saveProfileIndex(index);
-  saveProfileRotationState();
-  emitProfileRotation();
-  return ok(res, { kind, savedCount: saved.length, rejectedCount: rejected.length, saved, rejected, counts: { avatars: index.avatars.length, banners: index.banners.length } });
-});
-
-app.get('/api/profile/media/file/:kind/:id', (req, res) => {
-  const kind = normalizeProfileKind(req.params?.kind);
-  const id = String(req.params?.id || '').trim();
-  if (!kind || !id) return res.status(404).end();
-  const index = loadProfileIndex();
-  const item = (index[kind] || []).find((entry) => String(entry.id) === id);
-  if (!item) return res.status(404).end();
-  const filePath = path.join(profileDirForKind(kind), path.basename(String(item.filename || '')));
-  if (!fs.existsSync(filePath)) return res.status(404).end();
-  res.setHeader('Content-Type', PROFILE_ALLOWED_MIMES.has(item.mime) ? item.mime : 'image/png');
-  res.setHeader('Cache-Control', 'private, max-age=86400');
-  return res.sendFile(filePath);
-});
-
-app.delete('/api/profile/media/:kind/:id', (req, res) => {
-  const kind = normalizeProfileKind(req.params?.kind);
-  const id = String(req.params?.id || '').trim();
-  if (!kind || !id) return fail(res, new Error('Invalid media identifier'), 400);
-  const index = loadProfileIndex();
-  const idx = (index[kind] || []).findIndex((entry) => String(entry.id) === id);
-  if (idx === -1) return fail(res, new Error('Image not found'), 404);
-  const [removed] = index[kind].splice(idx, 1);
-  try { fs.rmSync(path.join(profileDirForKind(kind), path.basename(String(removed.filename || ''))), { force: true }); } catch {}
-  profileRotationState.queues[kind] = (profileRotationState.queues[kind] || []).filter((qId) => String(qId) !== id);
-  saveProfileIndex(index);
-  saveProfileRotationState();
-  emitProfileRotation();
-  return ok(res, { removedId: id, counts: { avatars: index.avatars.length, banners: index.banners.length } });
-});
-
-app.post('/api/profile/media/clear', (req, res) => {
-  const target = String(req.body?.kind || 'all').toLowerCase();
-  const kinds = target === 'all' ? ['avatars', 'banners'] : [normalizeProfileKind(target)].filter(Boolean);
-  if (!kinds.length) return fail(res, new Error('Invalid kind'), 400);
-  const index = loadProfileIndex();
-  for (const kind of kinds) {
-    const dir = profileDirForKind(kind);
-    for (const item of index[kind] || []) {
-      try { fs.rmSync(path.join(dir, path.basename(String(item.filename || ''))), { force: true }); } catch {}
-    }
-    index[kind] = [];
-    profileRotationState.queues[kind] = [];
-    profileRotationState.lastUsedId[kind] = null;
-    profileRotationState.cycleCount[kind] = 0;
-  }
-  saveProfileIndex(index);
-  saveProfileRotationState();
-  emitProfileRotation();
-  return ok(res, { counts: { avatars: index.avatars.length, banners: index.banners.length } });
-});
-
-app.post('/api/profile/rotation/start', async (req, res) => {
-  const accounts = cleanAccounts(req.body?.accounts);
-  if (!accounts.length) return fail(res, new Error('حدد حساباً واحداً على الأقل'), 400);
-  const intervalMs = profileIntervalMs(req.body?.intervalMs);
-  const orderMode = req.body?.orderMode === 'random' ? 'random' : 'sequential';
-  const applyAvatar = req.body?.applyAvatar !== false;
-  const applyBanner = req.body?.applyBanner !== false;
-  const runImmediately = req.body?.runImmediately !== false;
-
-  const index = loadProfileIndex();
-  if ((!applyAvatar || !index.avatars.length) && (!applyBanner || !index.banners.length)) {
-    return fail(res, new Error('ارفع صور افتارات أو بنرات أولاً'), 400);
-  }
-
-  profileRotationState.active = true;
-  profileRotationState.accounts = accounts;
-  profileRotationState.intervalMs = intervalMs;
-  profileRotationState.orderMode = orderMode;
-  profileRotationState.applyAvatar = applyAvatar;
-  profileRotationState.applyBanner = applyBanner;
-  saveProfileRotationState();
-
-  profileRotationRun += 1;
-  scheduleNextProfileRotation(runImmediately ? 50 : intervalMs);
-  emitProfileRotation();
-  return ok(res, { snapshot: getProfileSnapshot() });
-});
-
-function endProfileRotation() {
-  profileRotationState.active = false;
-  profileRotationState.nextAt = null;
-  clearTimeout(profileRotationTimer);
-  profileRotationTimer = null;
-  saveProfileRotationState();
-  emitProfileRotation();
-}
-app.post('/api/profile/rotation/stop', (_req, res) => {
-  profileRotationRun += 1;
-  endProfileRotation();
-  return ok(res, { snapshot: getProfileSnapshot() });
-});
-
-app.post('/api/profile/rotation/run-now', async (req, res) => {
-  const result = await runProfileRotationTick({
-    manual: true,
-    accountsOverride: Array.isArray(req.body?.accounts) && req.body.accounts.length ? req.body.accounts : null,
-    orderModeOverride: req.body?.orderMode || null,
-    applyAvatarOverride: req.body?.applyAvatar !== undefined ? Boolean(req.body.applyAvatar) : null,
-    applyBannerOverride: req.body?.applyBanner !== undefined ? Boolean(req.body.applyBanner) : null,
-  });
-  if (!result.ok) return fail(res, new Error(result.error || 'Rotation failed'), 400);
-  return ok(res, result);
-});
-
 // The dashboard reads every API answer as JSON, also for a wrong address, a
 // broken body or an unexpected error.
 app.use('/api', (_req, res) => fail(res, new Error('Unknown API address'), 404));
@@ -9257,7 +8501,7 @@ if (require.main === module) {
   process.once('SIGINT', () => { persistBeforeExit(); process.exit(0); });
 }
 
-module.exports = { runPostJoinSteps, normalizeConnectedAccountNames, setAccountGuildTag, captureAccountIdentity, currentIdentityName, withProfileWriteLock, pendingServerJoins, addAccountToActiveProfileRotation, getProfileSnapshot, runProfileRotationTick, discordPreflightError, isPermanentConnectionError, connectionFailureMessage, connectOneWithRetry, app, clients, accountLimit: limit, parseAccountLimit, voiceSessions, rotations, stateCycles, stateCycleStateForAccount, nextStateIndex, compactStateHistory, recordSuccessfulCycleState, getRateLimitBucket, pruneRateLimitBuckets, reserveAccountConnectSlots, releaseAccountConnectSlots, playingSessions, stopPlayingSession, schedulePlaying, startAllPlayingSessions, addPlayingAccounts, stopAllPlayingSessions, handlePlayingDiscordCommand, parseRotationChannelIds, startDiscordAccountRotation, removeAccountFromAutomationTasks, rotationTasksForAccount, rotationAccountPaused, rotationAccountDeadline, dueRotationAccounts, scheduleRotationTask, setRotationAccountPaused, resumeRotationAccount, rotationControlledAccounts, isAccountManagedByActiveStateCycle, expectedMediaStateIsPresent, taskConflict, operationKey, beginAccountOperation, operationIsCurrent, endAccountOperation, sendVoiceOp, sendVoiceOpConfirmed, validateTarget, validateMediaTarget, voiceFailureHints, mediaJoinDiagnostics, installVoiceEventFilter, confirmLiveMediaTarget, voiceConnectionChannelId, compactPrimaryVoiceClosingListeners, hardenVoiceConnection, cleanupPrimaryStreamAttempt, guardVoiceWebSocketTeardown, safeErrorSummary, buildAccountSnapshot, primaryMediaRetryError, recordPrimaryMediaFailure, primaryMediaFailures, startSyntheticStream, stopSyntheticStream, registerAccountStreamer, mediaStreamers, mediaQueueSnapshot, enqueueGlobalMediaStart, ensureSyntheticVideo, normalizeExclusiveVoiceState, voiceRecoveryState, retryableError, isCaptchaChallengeError, retryMediaTransportImmediately, primaryMediaTransportIsActive, mediaWatchdogReadiness, mediaTransportReadyForTarget, syntheticStreams, waitForPrimaryVideoReady, waitForWebRtcReady, waitForMediaReadiness, withTimeout, clearVoiceFlags, cleanAccountRecords, saveReadableAccountJson, saveAccounts, loadAccounts, cleanPlayingSteps, sendPlayingPhrase, randomRotationTargets, playPrimaryMediaAndWait, taskHasAccountElsewhere, automationAccountCheck, projectGatewayVoiceState, buildClientSnapshots, buildVoiceGuildCatalog, buildPlayingChannelCatalog, invalidateVoiceGuildCatalog, scheduleCatalogEvent, liveEvents, isRecoverableDiscordInteractionError };
+module.exports = { runPostJoinSteps, normalizeConnectedAccountNames, setAccountGuildTag, captureAccountIdentity, currentIdentityName, withProfileWriteLock, pendingServerJoins, discordPreflightError, isPermanentConnectionError, connectionFailureMessage, connectOneWithRetry, app, clients, accountLimit: limit, parseAccountLimit, voiceSessions, rotations, stateCycles, stateCycleStateForAccount, nextStateIndex, compactStateHistory, recordSuccessfulCycleState, getRateLimitBucket, pruneRateLimitBuckets, reserveAccountConnectSlots, releaseAccountConnectSlots, playingSessions, stopPlayingSession, schedulePlaying, startAllPlayingSessions, addPlayingAccounts, stopAllPlayingSessions, handlePlayingDiscordCommand, parseRotationChannelIds, startDiscordAccountRotation, removeAccountFromAutomationTasks, rotationTasksForAccount, rotationAccountPaused, rotationAccountDeadline, dueRotationAccounts, scheduleRotationTask, setRotationAccountPaused, resumeRotationAccount, rotationControlledAccounts, isAccountManagedByActiveStateCycle, expectedMediaStateIsPresent, taskConflict, operationKey, beginAccountOperation, operationIsCurrent, endAccountOperation, sendVoiceOp, sendVoiceOpConfirmed, validateTarget, validateMediaTarget, voiceFailureHints, mediaJoinDiagnostics, installVoiceEventFilter, confirmLiveMediaTarget, voiceConnectionChannelId, compactPrimaryVoiceClosingListeners, hardenVoiceConnection, cleanupPrimaryStreamAttempt, guardVoiceWebSocketTeardown, safeErrorSummary, buildAccountSnapshot, primaryMediaRetryError, recordPrimaryMediaFailure, primaryMediaFailures, startSyntheticStream, stopSyntheticStream, registerAccountStreamer, mediaStreamers, mediaQueueSnapshot, enqueueGlobalMediaStart, ensureSyntheticVideo, normalizeExclusiveVoiceState, voiceRecoveryState, retryableError, isCaptchaChallengeError, retryMediaTransportImmediately, primaryMediaTransportIsActive, mediaWatchdogReadiness, mediaTransportReadyForTarget, syntheticStreams, waitForPrimaryVideoReady, waitForWebRtcReady, waitForMediaReadiness, withTimeout, clearVoiceFlags, cleanAccountRecords, saveReadableAccountJson, saveAccounts, loadAccounts, cleanPlayingSteps, sendPlayingPhrase, randomRotationTargets, playPrimaryMediaAndWait, taskHasAccountElsewhere, automationAccountCheck, projectGatewayVoiceState, buildClientSnapshots, buildVoiceGuildCatalog, buildPlayingChannelCatalog, invalidateVoiceGuildCatalog, scheduleCatalogEvent, liveEvents, isRecoverableDiscordInteractionError };
 Object.assign(module.exports, { clearPrimaryMediaFailure, discordRetryAfterMs, failureResultFromError, isHardMediaFailure, isRateLimitFailure, resetFailedCameraState, retryDelayWithJitter, pendingVoiceLeaves, queuePendingVoiceLeave, clearPendingVoiceLeave, flushPendingVoiceLeavesForAccount, requestVoiceLeave, primaryVoiceTransportReady, cleanupTimedOutPrimaryVoice, ensurePrimaryVoiceConnectionReady });
 Object.assign(module.exports, { primaryMediaTransportCheck });
 Object.assign(module.exports, { dedicatedMediaFallbackAllowed });

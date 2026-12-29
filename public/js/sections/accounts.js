@@ -92,7 +92,7 @@ async function joinServer() {
   const request = inviteAndAccounts();
   if (!request) return;
   const note = byId('joinFeedback');
-  const postJoin = { acceptRules: byId('postJoinRules').checked, applyTag: byId('postJoinTag').checked, addToRotation: byId('postJoinRotation').checked };
+  const postJoin = { acceptRules: byId('postJoinRules').checked, applyTag: byId('postJoinTag').checked };
   feedback(note, t('join.starting'), 'pending');
   try {
     await post('/api/ts/join-server-bulk', { ...request, postJoin, background: true });
@@ -144,7 +144,7 @@ function drawRun() {
 }
 
 const MAIN_STEPS = ['invite', 'join', 'member'];
-const AFTER_STEPS = { tag: 'applyTag', rotation: 'addToRotation' }; // step → its name in what was asked for
+const AFTER_STEPS = { tag: 'applyTag' }; // step → its name in what was asked for
 const STEP_ICONS = { done: 'check', failed: 'alert', waiting: 'clock', skipped: 'info' };
 const JOIN_TONES = { done: 'success', already: 'success', failed: 'error', guest: 'warn', unfinished: 'warn', pending: 'warn', running: 'gold' };
 function statusOf({ status, needs, guest, alreadyJoined }) {

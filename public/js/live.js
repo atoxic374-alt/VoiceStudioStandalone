@@ -66,23 +66,16 @@ export const loadCommands = loader(async () => {
   const { settings, timedRoom, recent } = await api('/api/discord/commands');
   store.commands = { settings, timedRoom, recent };
 });
-export function applyProfile(snapshot) {
-  if (!snapshot?.rotation) return;
-  store.profile = snapshot.rotation;
-  if (snapshot.counts) store.media.counts = snapshot.counts;
-  for (const [name, details] of Object.entries(snapshot.nitro || {})) store.nitro.set(name.toLocaleLowerCase(), details);
-}
-export const loadProfile = loader(async () => applyProfile(await api('/api/profile/status')));
+export const loadProfile = loader(async () => {
+  const { nitro } = await api('/api/profile/status');
+  for (const [name, details] of Object.entries(nitro || {})) store.nitro.set(name.toLocaleLowerCase(), details);
+});
 export const loadJoins = loader(async () => {
   const { run, processes } = await api('/api/ts/joins');
   store.joinRun = run;
   store.joins = new Map(processes.map((join) => [join.account, join]));
 });
 export const loadMediaLog = loader(async () => { store.mediaLog = (await api('/api/voice/media-outcomes')).outcomes || []; });
-export const loadMedia = loader(async () => {
-  const { avatars = [], banners = [], counts } = await api('/api/profile/media?limit=60');
-  store.media = { avatars, banners, counts: counts || { avatars: avatars.length, banners: banners.length } };
-});
 
 const snapshotSoon = soon(loadSnapshot, 250);
 const tasksSoon = soon(loadTasks, 400);
@@ -149,7 +142,6 @@ const handlers = {
     refresh();
   },
   'profile.tag.progress': (event) => emit('tag-progress', event),
-  'profile.rotation.updated': (event) => { applyProfile(event); refresh(); },
 };
 function handle(event) {
   if (handlers[event.type]) handlers[event.type](event);

@@ -40,7 +40,6 @@
     <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
     <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6"/></symbol>
     <symbol id="i-hash" viewBox="0 0 24 24"><path d="M9.5 4 7.5 20M16.5 4l-2 16M4.5 9h16M3.5 15h16"/></symbol>
-    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 15.5V4.5M7.5 9 12 4.5 16.5 9M4.5 15v3A1.5 1.5 0 0 0 6 19.5h12a1.5 1.5 0 0 0 1.5-1.5v-3"/></symbol>
     <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4.5v11M7.5 11l4.5 4.5 4.5-4.5M4.5 15v3A1.5 1.5 0 0 0 6 19.5h12a1.5 1.5 0 0 0 1.5-1.5v-3"/></symbol>
     <symbol id="i-gem" viewBox="0 0 24 24"><path d="M7 5h10l4 5-9 10L3 10Z"/><path d="M3 10h18M9.5 10 12 19.5 14.5 10 12 5Z"/></symbol>
     <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3A4 4 0 0 0 13 5.3l-1.2 1.2"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3A4 4 0 0 0 11 18.7l1.2-1.2"/></symbol>
@@ -147,7 +146,6 @@
                 <label class="check"><input type="checkbox" id="postJoinRules" checked aria-describedby="postJoinRulesNote"><span data-i18n="join.acceptRules"></span></label>
                 <p class="note" id="postJoinRulesNote" data-i18n="join.acceptRulesNote"></p>
                 <label class="check"><input type="checkbox" id="postJoinTag"><span data-i18n="join.applyTag"></span></label>
-                <label class="check"><input type="checkbox" id="postJoinRotation"><span data-i18n="join.addToRotation"></span></label>
               </fieldset>
               <div class="actions">
                 <button class="button primary" type="submit" id="joinServerButton"><svg class="icon" aria-hidden="true"><use href="#i-enter"/></svg><span></span></button>
@@ -175,80 +173,22 @@
             <div id="profileAccounts"></div>
             <p class="feedback" id="profileFeedback" role="status" hidden></p>
           </div>
-          <div class="columns">
-            <div class="card">
-              <div class="card-head"><h2 data-i18n="tags.title"></h2></div>
-              <p class="note" data-i18n="tags.note"></p>
-              <div class="actions">
-                <button class="button primary" type="button" id="tagsButton"><svg class="icon" aria-hidden="true"><use href="#i-tag"/></svg><span></span></button>
-                <button class="button ghost" type="button" id="tagRemoveButton"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg><span data-i18n="tags.remove"></span></button>
-              </div>
-              <p class="feedback" id="tagsFeedback" role="status" hidden></p>
-              <p class="hint" id="tagsStale" hidden data-i18n="tags.stale"></p>
-              <div class="tag-list" id="tagsShared"></div>
-              <div class="stack" id="tagsSomeGroup" hidden>
-                <h3 data-i18n="tags.some"></h3>
-                <p class="note" data-i18n="tags.someNote"></p>
-                <div class="tag-list" id="tagsSome"></div>
-              </div>
-              <details class="more-info" id="tagsUnresolved" hidden><summary id="tagsUnresolvedTitle"></summary><ul id="tagsUnresolvedList"></ul></details>
-            </div>
-            <div class="card">
-              <div class="card-head"><h2 data-i18n="rotation.title"></h2></div>
-              <p class="status-line" id="rotationStatus"></p>
-              <form class="stack" id="rotationForm">
-                <div class="field-row">
-                  <div class="field"><label for="rotationValue" data-i18n="rotation.every"></label>
-                    <span class="joined"><input class="input" type="number" id="rotationValue" min="1" max="43200" step="1" value="24" inputmode="numeric"><select class="input" id="rotationUnit" data-i18n-label="common.unit"><option value="minutes" data-i18n="common.minutes"></option><option value="hours" data-i18n="common.hours" selected></option><option value="days" data-i18n="common.days"></option></select></span>
-                  </div>
-                  <label class="field"><span data-i18n="rotation.orderLabel"></span><select class="input" id="rotationOrder"><option value="sequential" data-i18n="rotation.order.sequential"></option><option value="random" data-i18n="rotation.order.random"></option></select></label>
-                </div>
-                <div class="presets" role="group" data-i18n-label="rotation.every">
-                  <button type="button" data-preset="3600000"></button>
-                  <button type="button" data-preset="21600000"></button>
-                  <button type="button" data-preset="43200000"></button>
-                  <button type="button" data-preset="86400000"></button>
-                  <button type="button" data-preset="172800000"></button>
-                </div>
-                <div class="checks">
-                  <label class="check"><input type="checkbox" id="rotationAvatar" checked><span data-i18n="rotation.avatar"></span></label>
-                  <label class="check"><input type="checkbox" id="rotationBanner"><span data-i18n="rotation.banner"></span></label>
-                </div>
-              </form>
-              <p class="hint" id="rotationHint" hidden></p>
-              <div class="actions">
-                <button class="button primary" type="button" id="rotationStart"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span></span></button>
-                <button class="button" type="button" id="rotationRun"><svg class="icon" aria-hidden="true"><use href="#i-cycle"/></svg><span data-i18n="rotation.run"></span></button>
-                <button class="button danger" type="button" id="rotationStop"><svg class="icon" aria-hidden="true"><use href="#i-stop"/></svg><span data-i18n="rotation.stop"></span></button>
-              </div>
-              <div class="rows rows-compact" id="rotationResults"></div>
-            </div>
-          </div>
           <div class="card">
-            <div class="card-head"><h2 data-i18n="images.title"></h2></div>
-            <p class="note" data-i18n="images.note"></p>
-            <p class="feedback" id="uploadFeedback" role="status" hidden></p>
-            <progress id="uploadProgress" max="1" value="0" hidden data-i18n-label="images.progress"></progress>
-            <div class="columns">
-              <div class="stack">
-                <div class="card-head"><h3 data-i18n="images.avatars"></h3><span class="chip" id="avatarsCount"></span></div>
-                <div class="actions">
-                  <label class="button"><svg class="icon" aria-hidden="true"><use href="#i-upload"/></svg><span data-i18n="images.uploadAvatars"></span><input class="sr-only" type="file" id="avatarsInput" accept="image/png,image/jpeg,image/gif,image/webp" multiple></label>
-                  <button class="button ghost" type="button" id="avatarsClear" hidden data-i18n="images.clearAction"></button>
-                </div>
-                <div class="thumbs" id="avatarsGrid"></div>
-                <button class="button ghost more" type="button" id="avatarsMore" hidden data-i18n="common.more"></button>
-              </div>
-              <div class="stack">
-                <div class="card-head"><h3 data-i18n="images.banners"></h3><span class="chip" id="bannersCount"></span></div>
-                <div class="actions">
-                  <label class="button"><svg class="icon" aria-hidden="true"><use href="#i-upload"/></svg><span data-i18n="images.uploadBanners"></span><input class="sr-only" type="file" id="bannersInput" accept="image/png,image/jpeg,image/gif,image/webp" multiple></label>
-                  <button class="button ghost" type="button" id="bannersClear" hidden data-i18n="images.clearAction"></button>
-                </div>
-                <div class="thumbs thumbs-wide" id="bannersGrid"></div>
-                <button class="button ghost more" type="button" id="bannersMore" hidden data-i18n="common.more"></button>
-              </div>
+            <div class="card-head"><h2 data-i18n="tags.title"></h2></div>
+            <p class="note" data-i18n="tags.note"></p>
+            <div class="actions">
+              <button class="button primary" type="button" id="tagsButton"><svg class="icon" aria-hidden="true"><use href="#i-tag"/></svg><span></span></button>
+              <button class="button ghost" type="button" id="tagRemoveButton"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg><span data-i18n="tags.remove"></span></button>
             </div>
+            <p class="feedback" id="tagsFeedback" role="status" hidden></p>
+            <p class="hint" id="tagsStale" hidden data-i18n="tags.stale"></p>
+            <div class="tag-list" id="tagsShared"></div>
+            <div class="stack" id="tagsSomeGroup" hidden>
+              <h3 data-i18n="tags.some"></h3>
+              <p class="note" data-i18n="tags.someNote"></p>
+              <div class="tag-list" id="tagsSome"></div>
+            </div>
+            <details class="more-info" id="tagsUnresolved" hidden><summary id="tagsUnresolvedTitle"></summary><ul id="tagsUnresolvedList"></ul></details>
           </div>
         </section>
 
@@ -561,7 +501,6 @@
       </form>
       <div class="stack" id="backupContents" hidden>
         <dl class="facts" id="backupFacts"></dl>
-        <label class="check"><input type="checkbox" id="backupImages" checked><span id="backupImagesText"></span></label>
         <div class="stack" id="backupProblems"></div>
         <details class="more-info"><summary data-i18n="backup.restore"></summary>
           <ol id="backupSteps"></ol>

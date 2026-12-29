@@ -1,23 +1,13 @@
-// Server tags, and avatars and banners that change on a schedule.
-import { logActivity } from '../activity-log.js';
-import { api, on, post, refresh, store, titleOf } from '../core.js';
-import { count, formatInterval, ltr, serverText, t } from '../i18n.js';
-import { applyProfile, loadMedia, loadProfile } from '../live.js';
+// Which accounts have Nitro, and the server tag they show.
+import { on, post, refresh, store, titleOf } from '../core.js';
+import { count, ltr, serverText, t } from '../i18n.js';
+import { loadProfile } from '../live.js';
 import { runOperation } from '../operations.js';
 import { accountItems, createPicker } from '../picker.js';
-import {
-  accountHeading, byId, confirmAction, countdown, empty, errorText, feedback, guildIcon, h, icon, nameLine, renderList, setDisabled, setText, toast, withBusy,
-} from '../ui.js';
+import { byId, empty, errorText, feedback, guildIcon, h, nameLine, renderList, setDisabled, setText, withBusy } from '../ui.js';
 
-const KINDS = ['avatars', 'banners'];
-const UNITS = { minutes: 60_000, hours: 3_600_000, days: 86_400_000 };
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
-const MAX_REQUEST_BYTES = 15 * 1024 * 1024; // grows by a third as text; the server takes 25 MB
 let picker = null;
-let tags = null; // the last lookup: { accounts, list, unresolved, failed }
-let mediaRequested = false;
-let formEdited = false;
-let formFilledFrom = '';
+let tags = null; // the last lookup: { accounts, list, unresolved }
 
 const nitroOf = (name) => store.nitro.get(name.toLocaleLowerCase());
 
@@ -55,7 +45,7 @@ async function findTags() {
     for (const { name, error, ...details } of answer.accountSummaries || []) {
       if (error) continue;
       const key = name.toLocaleLowerCase();
-      store.nitro.set(key, { ...store.nitro.get(key), primaryGuild: details.primaryGuild || null, canSetBanner: details.canSetBanner, label: details.nitroLabel, premiumType: details.premiumType });
+      store.nitro.set(key, { ...store.nitro.get(key), primaryGuild: details.primaryGuild || null, label: details.nitroLabel, premiumType: details.premiumType });
     }
     const failed = (answer.accountSummaries || []).filter((item) => item.error);
     tags = { accounts, list: [...(answer.sharedTags || []), ...(answer.otherTags || [])], unresolved: answer.unresolved || [] };
@@ -118,175 +108,6 @@ function renderTags(chosen) {
   setText(byId('tagsButton').lastElementChild, t(tags ? 'tags.update' : 'tags.show'));
 }
 
-// --- Images ----------------------------------------------------------------
-const readFile = (file) => new Promise((resolve, reject) => {
-  const reader = new FileReader();
-  reader.onload = () => resolve({ name: file.name, dataUrl: String(reader.result) });
-  reader.onerror = () => reject(new Error(t('images.unreadable', { file: file.name })));
-  reader.readAsDataURL(file);
-});
-function inBatches(files) {
-  const batches = [];
-  let size = Infinity;
-  for (const file of files) {
-    if (size + file.size > MAX_REQUEST_BYTES) { batches.push([]); size = 0; }
-    batches.at(-1).push(file);
-    size += file.size;
-  }
-  return batches;
-}
-async function upload(kind, files) {
-  const note = byId('uploadFeedback');
-  const bar = byId('uploadProgress');
-  const rejected = [];
-  const accepted = files.filter((file) => {
-    if (!/^image\/(png|jpe?g|gif|webp)$/i.test(file.type)) rejected.push(t('images.badType', { file: file.name }));
-    else if (file.size > MAX_IMAGE_BYTES) rejected.push(t('images.tooBig', { file: file.name }));
-    else return true;
-    return false;
-  });
-  let saved = 0;
-  let sent = 0;
-  bar.max = accepted.length || 1;
-  bar.value = 0;
-  bar.hidden = !accepted.length;
-  try {
-    for (const batch of inBatches(accepted)) {
-      feedback(note, t('images.uploading', { done: sent, total: accepted.length }), 'pending');
-      const answer = await post('/api/profile/media/upload', { kind, files: await Promise.all(batch.map(readFile)) });
-      saved += answer.savedCount || 0;
-      for (const item of answer.rejected || []) rejected.push(`${item.name}: ${serverText(item.error)}`);
-      sent += batch.length;
-      bar.value = sent;
-    }
-  } catch (error) { rejected.push(t('images.stopped', { left: accepted.length - sent, error: errorText(error) })); }
-  bar.hidden = true;
-  feedback(note, [t('images.saved', { count: count(saved, 'image') }), ...rejected].join(' — '), rejected.length ? 'error' : 'success');
-  await loadMedia().catch((error) => toast(errorText(error), 'error'));
-}
-async function removeImage(kind, id) {
-  try {
-    await api(`/api/profile/media/${kind}/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    await loadMedia();
-  } catch (error) { toast(errorText(error), 'error'); }
-}
-async function clearImages(kind) {
-  const accepted = await confirmAction({ title: t(`images.clear.${kind}`), text: t('images.clearText'), action: t('images.clearAction') });
-  if (!accepted) return;
-  try {
-    await post('/api/profile/media/clear', { kind });
-    await loadMedia();
-  } catch (error) { toast(errorText(error), 'error'); }
-}
-async function moreImages(kind) {
-  const shown = store.media[kind];
-  const page = Math.floor(shown.length / 60);
-  const query = kind === 'avatars' ? `avatarPage=${page}` : `bannerPage=${page}`;
-  try {
-    const answer = await api(`/api/profile/media?limit=60&${query}`);
-    const known = new Set(shown.map((item) => item.id));
-    store.media = { ...store.media, [kind]: [...shown, ...(answer[kind] || []).filter((item) => !known.has(item.id))] };
-  } catch (error) { toast(errorText(error), 'error'); }
-}
-function renderImages() {
-  for (const kind of KINDS) {
-    const images = store.media[kind];
-    const total = store.media.counts[kind] || 0;
-    setText(byId(`${kind}Count`), count(total, 'image'));
-    renderList(byId(`${kind}Grid`), images, {
-      key: (item) => item.id,
-      render: (item) => h('div', { class: 'thumb' },
-        h('img', { src: item.url, alt: item.originalName || '', loading: 'lazy' }),
-        h('button', { type: 'button', class: 'icon-button', 'aria-label': t('images.remove', { file: item.originalName || '' }), onclick: () => removeImage(kind, item.id) }, icon('trash'))),
-      emptyNode: empty(t(`images.none.${kind}`)),
-    });
-    byId(`${kind}Clear`).hidden = !total;
-    byId(`${kind}More`).hidden = images.length >= total;
-  }
-}
-
-// --- Schedule --------------------------------------------------------------
-const intervalMs = () => Math.max(1, Number(byId('rotationValue').value) || 0) * UNITS[byId('rotationUnit').value];
-function fillInterval(ms) {
-  const unit = ['days', 'hours', 'minutes'].find((name) => ms % UNITS[name] === 0) || 'minutes';
-  byId('rotationUnit').value = unit;
-  byId('rotationValue').value = Math.max(1, Math.round(ms / UNITS[unit]));
-}
-// The form follows the schedule that is running until the person edits it.
-function fillForm(rotation) {
-  const mark = JSON.stringify([rotation.active, rotation.intervalMs, rotation.orderMode, rotation.applyAvatar, rotation.applyBanner, rotation.accounts]);
-  if (!rotation.active || formEdited || mark === formFilledFrom) return;
-  formFilledFrom = mark;
-  fillInterval(rotation.intervalMs);
-  byId('rotationOrder').value = rotation.orderMode;
-  byId('rotationAvatar').checked = rotation.applyAvatar;
-  byId('rotationBanner').checked = rotation.applyBanner;
-  if (!picker.wanted().length) picker.set(rotation.accounts || []);
-}
-function scheduleProblem(chosen) {
-  const avatar = byId('rotationAvatar').checked;
-  const banner = byId('rotationBanner').checked;
-  if (!chosen.length) return t('rotation.needAccounts');
-  if (!avatar && !banner) return t('rotation.needKind');
-  if (!((avatar && store.media.counts.avatars) || (banner && store.media.counts.banners))) return t('rotation.needImages');
-  return '';
-}
-const schedule = () => ({
-  accounts: picker.value(),
-  orderMode: byId('rotationOrder').value,
-  applyAvatar: byId('rotationAvatar').checked,
-  applyBanner: byId('rotationBanner').checked,
-});
-async function rotationAction(path, body, message) {
-  try {
-    const answer = await post(path, body);
-    formEdited = false;
-    applyProfile(answer.snapshot);
-    const failed = (answer.results || []).some((result) => !result.ok);
-    const [text, tone] = failed ? [t('rotation.ranFailed'), 'error'] : [message, 'success'];
-    toast(text, tone);
-    logActivity({ title: t('rotation.title'), detail: text, tone });
-  } catch (error) { toast(errorText(error), 'error'); }
-}
-function changeRow(result) {
-  const parts = [
-    result.avatarChanged && t('rotation.avatarChanged'),
-    result.bannerChanged && t('rotation.bannerChanged'),
-    result.bannerSkipped && t('rotation.bannerSkipped', { reason: serverText(result.bannerSkipReason) || t('profile.noNitro') }),
-    result.captchaSolved && t('rotation.captchaSolved'),
-    result.error && serverText(result.error),
-  ].filter(Boolean);
-  return h('div', { class: `row is-${result.ok ? 'success' : 'error'}` }, accountHeading(result.account), h('span', { class: 'row-note' }, parts.join(' · ') || t('rotation.noChange')), icon(result.ok ? 'check' : 'alert'));
-}
-function renderSchedule(chosen) {
-  const rotation = store.profile || { active: false, accounts: [], remaining: {} };
-  fillForm(rotation);
-  const problem = scheduleProblem(chosen);
-  setText(byId('rotationHint'), problem);
-  byId('rotationHint').hidden = !problem;
-  setDisabled(byId('rotationStart'), problem);
-  setDisabled(byId('rotationRun'), problem || rotation.running);
-  setDisabled(byId('rotationStop'), !rotation.active);
-  setText(byId('rotationStart').lastElementChild, t(rotation.active ? 'rotation.save' : 'rotation.start'));
-  for (const preset of document.querySelectorAll('[data-preset]')) {
-    setText(preset, formatInterval(Number(preset.dataset.preset)));
-    preset.setAttribute('aria-pressed', String(Number(preset.dataset.preset) === intervalMs()));
-  }
-  const status = byId('rotationStatus');
-  const mark = JSON.stringify([rotation.active, rotation.running, rotation.nextAt, rotation.intervalMs, rotation.orderMode, rotation.accounts, rotation.remaining, t('rotation.title')]);
-  if (status.renderMark !== mark) {
-    status.renderMark = mark;
-    status.className = `status-line ${rotation.active ? 'is-success' : ''}`.trim();
-    status.replaceChildren(...(rotation.running ? [icon('rotate'), t('rotation.changing')]
-      : rotation.active ? [icon('clock'), h('span', {},
-        t('rotation.active', { interval: formatInterval(rotation.intervalMs), order: t(`rotation.order.${rotation.orderMode}`), count: count(rotation.accounts.length, 'account') }), ' ',
-        t('rotation.next'), ' ', countdown(rotation.nextAt), '. ',
-        t('rotation.remaining', { avatars: rotation.remaining?.avatars || 0, banners: rotation.remaining?.banners || 0 }))]
-        : [icon('info'), t('rotation.stopped')]));
-  }
-  renderList(byId('rotationResults'), rotation.lastResults || [], { key: (result) => result.account, render: changeRow });
-}
-
 export const profile = {
   init() {
     picker = createPicker(byId('profileAccounts'), { label: 'profile.accounts', emptyText: 'common.noAccounts', onChange: () => this.render() });
@@ -294,37 +115,12 @@ export const profile = {
     press('nitroButton', checkNitro);
     press('tagsButton', findTags);
     press('tagRemoveButton', () => changeTag(null, picker.value()));
-    press('rotationStart', () => rotationAction('/api/profile/rotation/start', { ...schedule(), intervalMs: intervalMs(), runImmediately: !store.profile?.active }, t(store.profile?.active ? 'rotation.saved' : 'rotation.started')));
-    press('rotationRun', () => rotationAction('/api/profile/rotation/run-now', schedule(), t('rotation.ran')));
-    press('rotationStop', () => rotationAction('/api/profile/rotation/stop', {}, t('rotation.stoppedNow')));
-    for (const kind of KINDS) {
-      byId(`${kind}Input`).addEventListener('change', (event) => {
-        const files = [...event.target.files];
-        event.target.value = '';
-        if (files.length) upload(kind, files);
-      });
-      byId(`${kind}Clear`).addEventListener('click', () => clearImages(kind));
-      byId(`${kind}More`).addEventListener('click', () => moreImages(kind).finally(refresh));
-    }
-    byId('rotationForm').addEventListener('submit', (event) => event.preventDefault());
-    byId('rotationForm').addEventListener('input', () => { formEdited = true; this.render(); });
-    for (const preset of document.querySelectorAll('[data-preset]')) {
-      preset.addEventListener('click', () => { formEdited = true; fillInterval(Number(preset.dataset.preset)); this.render(); });
-    }
   },
-  show() {
-    loadProfile().catch(() => {});
-    if (!mediaRequested) {
-      mediaRequested = true;
-      loadMedia().catch((error) => { mediaRequested = false; toast(errorText(error), 'error'); });
-    }
-  },
+  show() { loadProfile().catch(() => {}); },
   render() {
     picker.setItems(accountItems(store.clients, { tags: accountTags }));
     const chosen = picker.value();
     setDisabled(byId('nitroButton'), !chosen.length);
     renderTags(chosen);
-    renderImages();
-    renderSchedule(chosen);
   },
 };

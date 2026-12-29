@@ -14,7 +14,6 @@ const { HUB, LOUNGE, GAMING, MUSIC, DUO, STAFF, CHAT } = app.places;
 const { clients, playingSessions, rotations, stateCycles } = server;
 
 const HOUR = 3_600_000;
-const PIXEL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 const roomOf = (name) => atDiscord(name)?.room ?? null;
 const roomsOf = (...names) => names.map(roomOf);
 const change = (what, task, body) => post(`/api/voice/task/${what}`, { type: rotations.has(task.id) ? 'rotation' : 'cycle', id: task.id, ...body });
@@ -198,7 +197,7 @@ async function openBackup(password) {
   });
   return { status: response.status, cookie: (response.headers.get('set-cookie') || '').split(';')[0], ...await response.json() };
 }
-const downloadBackup = (cookie = '', images = 0) => fetch(app.url(`/api/storage/portable-backup?images=${images}`), { headers: { cookie } });
+const downloadBackup = (cookie = '') => fetch(app.url('/api/storage/portable-backup'), { headers: { cookie } });
 
 test('the backup is only given to someone who enters its password', async (t) => {
   const { now } = Date;
@@ -241,43 +240,36 @@ test('the backup holds what is offline as well, and another server opens it', as
   connect('at-home', 'saved-only');
   const task = await startRotation(['at-home', 'saved-only'], [LOUNGE, GAMING]);
   await post('/api/playing/save', { account: 'saved-only', guildId: HUB, channelId: CHAT, steps: [{ button: 'Join' }], intervalMs: 5000 });
-  await post('/api/profile/media/upload', { kind: 'avatar', files: ['1.png', '2.png'].map((name) => ({ name, dataUrl: PIXEL })) });
   server.persistConnectedAccounts();
   const everyone = [...clients.keys()].sort();
   clients.get('saved-only').client.destroy();
   clients.delete('saved-only');
 
-  const imagesDir = path.join(app.DATA_DIR, 'profile-assets', 'avatars');
-  fs.rmSync(path.join(imagesDir, fs.readdirSync(imagesDir)[0]));
   const summary = await openBackup('Test-Backup-2');
   assert.deepEqual([summary.accounts, summary.offline, summary.accountsUnreadable], [everyone.length, 1, false]);
   assert.deepEqual([summary.tasks, summary.playing], [rotations.size + stateCycles.size, playingSessions.size]);
-  assert.deepEqual([summary.images.count, summary.images.lost], [1, 1], 'an image without its file is named before the download');
 
-  const download = async (images) => {
-    const response = await downloadBackup(summary.cookie, images);
-    return { name: /filename="([^"]+)"/.exec(response.headers.get('content-disposition'))[1], text: await response.text() };
-  };
-  const [complete, small] = [await download(1), await download(0)];
-  assert.doesNotMatch(complete.text, new RegExp(discord.users.get('saved-only').token.slice(0, 20)), 'no token is readable');
-  assert.equal(JSON.parse(small.text).images, undefined);
+  const response = await downloadBackup(summary.cookie);
+  const name = /filename="([^"]+)"/.exec(response.headers.get('content-disposition'))[1];
+  const text = await response.text();
+  assert.doesNotMatch(text, new RegExp(discord.users.get('saved-only').token.slice(0, 20)), 'no token is readable');
+  // Earlier versions wrote profile images after the first line, one per line.
+  const older = `${text.slice(0, -1)},"profile":{"index":{"avatars":[{"id":"1","filename":"1.png"}],"banners":[]}},"images":[\n{"kind":"avatars","file":"1.png","data":"AAAA"}\n]}\n`;
   const open = `async (server) => ({
     accounts: server.loadAccounts().map(({ name }) => name).sort(),
     tasks: server.loadAutomationTasks().rotations.map(({ id, accounts }) => [id, accounts]),
     playing: [...server.playingSessions.values()].map(({ account, intervalMs }) => [account, intervalMs]),
-    images: server.getProfileSnapshot(),
   })`;
-  const [withImages, edited] = await Promise.all([
-    startElsewhere(t, { [complete.name]: complete.text }, open),
+  const opened = await Promise.all([
+    startElsewhere(t, { [name]: text }, open),
+    startElsewhere(t, { [name]: older }, open),
     // An editor may have changed the lines of the file.
-    startElsewhere(t, { [complete.name]: JSON.stringify(JSON.parse(complete.text), null, 2), 'accounts.json': '[]' }, open),
+    startElsewhere(t, { [name]: JSON.stringify(JSON.parse(older), null, 2), 'accounts.json': '[]' }, open),
   ]);
-  for (const { dataDir, answer } of [withImages, edited]) {
+  for (const { answer } of opened) {
     assert.deepEqual(answer.accounts, everyone);
     assert.deepEqual(answer.tasks.find(([id]) => id === task.id), [task.id, ['at-home', 'saved-only']]);
     assert.deepEqual(answer.playing.find(([account]) => account === 'saved-only'), ['saved-only', 5000], 'an interval that was chosen stays');
-    const [image, ...others] = fs.readdirSync(path.join(dataDir, 'profile-assets', 'avatars'));
-    assert.deepEqual([fs.readFileSync(path.join(dataDir, 'profile-assets', 'avatars', image)).toString('base64'), others], [PIXEL.split(',')[1], []]);
   }
 });
 
