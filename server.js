@@ -109,11 +109,11 @@ const { loadStreamingLibrary, transportProblem, openGoLive, PictureSender } = re
 
 // A fixed pause between two steps of one account, so Discord is not asked for several
 // writes in the same instant. The same length every time; nothing is randomized.
-// STEP_PAUSE_SCALE=0 skips the waiting; the test helper sets it.
-const STEP_PAUSE_SCALE = Math.max(0, Number(process.env.STEP_PAUSE_SCALE ?? 1) || 0);
+// STEP_PAUSE_SCALE=0 skips the waiting; the test helper sets it. Read at each call.
+function stepPauseScale() { return Math.max(0, Number(process.env.STEP_PAUSE_SCALE ?? 1) || 0); }
 async function applyStepPause(accountKey, kind, fallbackMs, isStillValid = () => true) {
   if (!isStillValid()) return false;
-  await new Promise((resolve) => setTimeout(resolve, Math.max(150, Number(fallbackMs) || 600) * STEP_PAUSE_SCALE));
+  await new Promise((resolve) => setTimeout(resolve, Math.max(150, Number(fallbackMs) || 600) * stepPauseScale()));
   return isStillValid();
 }
 
@@ -4915,9 +4915,12 @@ function takeAccountOffline(name, reason) {
 }
 /** Asks Discord whose token this is: the cheapest way to see whether it is still accepted. */
 function requestTokenOwner(token, clientOptions) {
-  const headers = Object.entries(clientOptions.http?.headers || {}).filter(([, value]) => value !== undefined);
+  // The library's own default identity, sent the way the library sends it on every REST request.
+  const defaults = Options.createDefault();
+  const headers = Object.entries(clientOptions?.http?.headers || {}).filter(([, value]) => value !== undefined);
+  const superProperties = Buffer.from(JSON.stringify(defaults.ws.properties), 'ascii').toString('base64');
   return fetch('https://discord.com/api/v9/users/@me', {
-    headers: { ...Object.fromEntries(headers), Authorization: token },
+    headers: { 'User-Agent': defaults.http.headers['User-Agent'], 'X-Super-Properties': superProperties, ...Object.fromEntries(headers), Authorization: token },
     signal: AbortSignal.timeout(DISCORD_PREFLIGHT_TIMEOUT_MS),
   });
 }
@@ -6064,6 +6067,16 @@ function normalizeConnectedAccountNames() {
 function connectionConflict(message) {
   return Object.assign(new Error(message), { code: 'ACCOUNT_CONNECTION_CONFLICT', status: 409 });
 }
+// The library does not space logins. Each login waits for the one before it and then
+// for a fixed gap, so a restore of many accounts does not reach Discord in one burst.
+const LOGIN_GAP_MS = 1500;
+let loginChain = Promise.resolve();
+function queueLogin(task) {
+  const run = loginChain.then(task);
+  const gap = () => new Promise((resolve) => setTimeout(resolve, LOGIN_GAP_MS * stepPauseScale()));
+  loginChain = run.then(gap, gap);
+  return run;
+}
 async function connectOne(token, name) {
   if (typeof token !== 'string' || !token.trim()) throw new Error('A Discord token is required');
   let finalName = String(name || '').trim().slice(0, 48);
@@ -6121,11 +6134,13 @@ async function connectOne(token, name) {
       console.warn(`[accounts] ${finalName || knownSavedName || 'a new account'}: ${next ? `Discord requires an action on this account (${next})` : 'Discord requires no action on this account any more'}`);
       onRequiredAction();
     });
-    // Validate through REST first. Revoked tokens fail here without allocating
-    // a Gateway/WebSocket session, which is much cheaper during bulk restore.
-    const response = await requestTokenOwner(normalizedToken, clientOptions);
-    if (!response.ok) throw await discordPreflightError(response);
-    await client.login(normalizedToken);
+    await queueLogin(async () => {
+      // Validate through REST first. Revoked tokens fail here without allocating
+      // a Gateway/WebSocket session, which is much cheaper during bulk restore.
+      const response = await requestTokenOwner(normalizedToken, clientOptions);
+      if (!response.ok) throw await discordPreflightError(response);
+      await client.login(normalizedToken);
+    });
   } catch (error) {
     // login() can fail before the client reaches the ready state. Always
     // destroy that partially-created client so failed attempts do not retain

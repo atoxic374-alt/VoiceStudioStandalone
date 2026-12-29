@@ -249,13 +249,12 @@ describe('workflows with a simulated Discord', { concurrency: 32 }, () => {
   });
 });
 
-test('a typed name of the key shape is refused before any token is checked, in both connect routes', async () => {
-  const reserved = '0123456789abcdef';
-  const single = await post('/api/discord/connect', { name: reserved, token: 'not.the.token' });
-  assert.equal(single.status, 400);
+test('a name of the key shape is an ordinary name now: the token is checked, in both connect routes', async () => {
+  const name = '0123456789abcdef';
+  const single = await post('/api/discord/connect', { name, token: 'not.the.token' });
   assert.equal(single.success, false);
-  assert.match(single.error, /reserved/);
-  const bulk = await post('/api/discord/connect-bulk', { accounts: [{ name: reserved, token: 'not.the.token' }] });
-  assert.match(JSON.stringify(bulk), /reserved/);
-  assert.equal(clients.has(reserved), false, 'no account takes the reserved name');
+  assert.doesNotMatch(single.error, /reserved/);
+  const bulk = await post('/api/discord/connect-bulk', { accounts: [{ name, token: 'not.the.token' }] });
+  assert.doesNotMatch(JSON.stringify(bulk), /reserved/);
+  assert.equal(clients.has(name), false);
 });

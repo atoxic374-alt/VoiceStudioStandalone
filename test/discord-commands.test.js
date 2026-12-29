@@ -131,7 +131,10 @@ describe('commands of one account', { concurrency: 32 }, () => {
     assert.ok(rotation.accountNextAt.strayed - Date.now() > HOUR - 60_000);
   });
 
-  test('a command is listed while it is carried out', async () => {
+  test('a command is listed while it is carried out', async (t) => {
+  // The pause of 'off' keeps the command running long enough to be seen, so the pauses are on here.
+  process.env.STEP_PAUSE_SCALE = '1';
+  t.after(() => { process.env.STEP_PAUSE_SCALE = '0'; });
     await link('listed');
     await join(['listed'], HUB, LOUNGE);
     const message = discord.say('listed', 'off', CHAT);
