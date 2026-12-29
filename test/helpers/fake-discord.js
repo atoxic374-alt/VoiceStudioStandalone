@@ -6,6 +6,8 @@ const path = require('node:path');
 
 const LIBRARY = path.dirname(require.resolve('@lng2004/discord.js-selfbot-v13/package.json'));
 const { Client } = require(LIBRARY);
+// The library sends its requests with Impit. Here they go through `global.fetch`, which `install` answers.
+require(require.resolve('impit', { paths: [LIBRARY] })).Impit.prototype.fetch = (url, init) => global.fetch(url, init);
 const VoiceConnection = require(path.join(LIBRARY, 'src/client/voice/VoiceConnection'));
 
 const JOINED_AT = '2024-01-01T00:00:00.000Z';

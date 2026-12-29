@@ -8,6 +8,7 @@ const FFMPEG_PATH = require('ffmpeg-static');
 const { EventEmitter } = require('events');
 const { monitorEventLoopDelay } = require('perf_hooks');
 const { Client, Constants, SnowflakeUtil, Util, Options } = require('@lng2004/discord.js-selfbot-v13');
+const APIRequest = require('@lng2004/discord.js-selfbot-v13/src/rest/APIRequest');
 const helmet = require('helmet');
 
 const AUTH_COOKIE = 'voice_studio_auth';
@@ -751,7 +752,6 @@ const TOKEN_RECHECK_DELAY_MS = 1000;
 // The version of Discord's API: 9, which Discord's own app uses, or 10. Every request and
 // the Gateway use the same one, so that an account never talks to Discord in two versions.
 const DISCORD_API_VERSION = /^v?10$/i.test(String(process.env.DISCORD_API_VERSION || '').trim()) ? 10 : 9;
-const DISCORD_API = `https://discord.com/api/v${DISCORD_API_VERSION}`;
 const DISCORD_PREFLIGHT_TIMEOUT_MS = Math.max(3000, Math.min(15000, Number(process.env.DISCORD_PREFLIGHT_TIMEOUT_MS || 8000)));
 // A single process-wide FIFO gate serializes media handshakes across accounts
 // and callers. It covers setup/confirmation only, not the lifetime of a stream.
@@ -4915,16 +4915,20 @@ function takeAccountOffline(name, reason) {
   recordFailedAccount(name, token, new Error(reason), 'connection-failed');
   emitLive('account.offline', { name, error: reason });
 }
+/**
+ * Sends one request to Discord the way the login library sends its own: with the same
+ * headers, cookies and connection. Discord's answer comes back as it is, because the
+ * library's `rest.request` waits out a limit in silence and drops the reasons of a refusal.
+ */
+async function sendThroughLibrary(client, token, method, endpoint, { body, timeoutMs }) {
+  const request = new APIRequest(client.rest, method, endpoint, { route: endpoint, auth: false, headers: { Authorization: token }, data: body });
+  try { return await withTimeout(request.make(), timeoutMs, 'timed out'); }
+  // The library's connection describes a failure in many lines, for its own developers.
+  catch (error) { throw new Error(`Network error: Discord did not answer (${error.name === 'Error' ? error.message : error.name})`, { cause: error }); }
+}
 /** Asks Discord whose token this is: the cheapest way to see whether it is still accepted. */
-function requestTokenOwner(token, clientOptions) {
-  // The library's own default identity, sent the way the library sends it on every REST request.
-  const defaults = Options.createDefault();
-  const headers = Object.entries(clientOptions?.http?.headers || {}).filter(([, value]) => value !== undefined);
-  const superProperties = Buffer.from(JSON.stringify(defaults.ws.properties), 'ascii').toString('base64');
-  return fetch(`${DISCORD_API}/users/@me`, {
-    headers: { 'User-Agent': defaults.http.headers['User-Agent'], 'X-Super-Properties': superProperties, ...Object.fromEntries(headers), Authorization: token },
-    signal: AbortSignal.timeout(DISCORD_PREFLIGHT_TIMEOUT_MS),
-  });
+function requestTokenOwner(client, token) {
+  return sendThroughLibrary(client, token, 'GET', '/users/@me', { timeoutMs: DISCORD_PREFLIGHT_TIMEOUT_MS });
 }
 const UNCONFIRMED_REFUSAL = 'رفض Discord التوكن مرة ولم يؤكد الرفض';
 // A connected account whose token is refused is kept, but its requests are not sent for
@@ -4940,9 +4944,9 @@ const requestsPausedError = () => Object.assign(new Error(REQUESTS_PAUSED), { st
  * undone. So the refusal has to be repeated: one wrong answer during an outage
  * must not cost an account its tasks.
  */
-async function refusalIsConfirmed(token, clientOptions) {
+async function refusalIsConfirmed(client, token) {
   await new Promise((resolve) => setTimeout(resolve, TOKEN_RECHECK_DELAY_MS));
-  try { return (await requestTokenOwner(token, clientOptions)).status === 401; }
+  try { return (await requestTokenOwner(client, token)).status === 401; }
   catch { return false; }
 }
 // The last accounts that were removed this way, oldest first. It may happen while
@@ -6105,14 +6109,13 @@ async function connectOne(token, name) {
   if (requestedNameKey) connectingAccountNames.add(requestedNameKey);
   const knownSavedName = renewedName || offlineSavedAccountName(tokenUserId(normalizedToken), normalizedToken);
   const profileAccountName = knownSavedName || finalName || hashSecret(tokenConnectionKey).slice(0, 16);
-  let clientOptions = null;
   let client = null;
   // What Discord asks the owner to do on this account, such as verifying a phone
   // number. The page shows it, so that the account does not fail in silence.
   let requiredAction = null;
   let onRequiredAction = () => {};
   try {
-    clientOptions = {
+    client = new Client({
         checkUpdate: false,
         fetchAllMembers: false,
         // Playing scans at most the newest 50 messages per channel. Bound this
@@ -6125,8 +6128,7 @@ async function connectOne(token, name) {
         rejectOnRateLimit: ({ method, route }) => method === 'post' && route.startsWith('/invites/'),
         http: { version: DISCORD_API_VERSION },
         ws: { version: DISCORD_API_VERSION },
-    };
-    client = new Client(clientOptions);
+    });
     // Discord tells it at the login and when it changes; nothing means it is done.
     client.on('raw', (packet) => {
       // The login that the token belongs to ended or changed: a logout, or a new password.
@@ -6141,7 +6143,7 @@ async function connectOne(token, name) {
     await queueLogin(async () => {
       // Validate through REST first. Revoked tokens fail here without allocating
       // a Gateway/WebSocket session, which is much cheaper during bulk restore.
-      const response = await requestTokenOwner(normalizedToken, clientOptions);
+      const response = await requestTokenOwner(client, normalizedToken);
       if (!response.ok) throw await discordPreflightError(response);
       await client.login(normalizedToken);
     });
@@ -6151,7 +6153,7 @@ async function connectOne(token, name) {
     // Gateway listeners, sockets, timers, or caches in memory.
     try { await client?.destroy?.(); } catch {}
     const wouldBeRemoved = discordErrorKind(error) === 'invalid-credential' && offlineSavedAccountName(null, normalizedToken);
-    if (wouldBeRemoved && !await refusalIsConfirmed(normalizedToken, clientOptions)) throw Object.assign(new Error(UNCONFIRMED_REFUSAL), { status: 503 });
+    if (wouldBeRemoved && !await refusalIsConfirmed(client, normalizedToken)) throw Object.assign(new Error(UNCONFIRMED_REFUSAL), { status: 503 });
     throw error;
   } finally {
     connectingTokens.delete(tokenConnectionKey);
@@ -6219,7 +6221,7 @@ async function connectOne(token, name) {
   entry.checkToken = async (cause = 'the connection') => {
     if (checkingToken || !isCurrentClient() || (requestsArePaused(entry) && !closedForGood)) return;
     checkingToken = true;
-    const confirmed = await refusalIsConfirmed(normalizedToken, clientOptions);
+    const confirmed = await refusalIsConfirmed(client, normalizedToken);
     checkingToken = false;
     if (!isCurrentClient()) return;
     if (!closedForGood) {
@@ -8238,26 +8240,8 @@ async function discordUserRestOnce(accountName, endpoint, options = {}) {
   }
   if (requestsArePaused(found.entry)) throw requestsPausedError();
   const method = String(options.method || 'GET').toUpperCase();
-  const clientHeaders = Object.fromEntries(
-    Object.entries(found.entry?.client?.options?.http?.headers || {}).filter(([, value]) => value !== undefined)
-  );
-  const headers = {
-    ...clientHeaders,
-    Referer: 'https://discord.com/channels/@me',
-    'sec-fetch-dest': 'empty',
-    'sec-fetch-mode': 'cors',
-    'sec-fetch-site': 'same-origin',
-    ...(method !== 'GET' && method !== 'HEAD' ? { Origin: 'https://discord.com' } : {}),
-    Authorization: found.entry.token,
-    ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-  };
   const timeoutMs = Math.max(5000, Number(options.timeoutMs || 15_000));
-  const response = await fetch(`${DISCORD_API}${endpoint}`, {
-    method,
-    headers,
-    ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
+  const response = await sendThroughLibrary(found.entry.client, found.entry.token, method, endpoint, { body: options.body, timeoutMs });
   if (response.ok) found.entry.requestAccepted?.();
   if (response.status === 204) return null;
   const text = await response.text();

@@ -14,7 +14,10 @@ if (!process.env.DATA_DIR) {
 const { app, sendVoiceOp, sendVoiceOpConfirmed, voiceFailureHints, installVoiceEventFilter, rotations, stateCycles, stateCycleStateForAccount, nextStateIndex, recordSuccessfulCycleState, isAccountManagedByActiveStateCycle, expectedMediaStateIsPresent, registerAccountStreamer, mediaStreamers, rotationControlledAccounts, taskConflict, beginAccountOperation, operationIsCurrent, endAccountOperation, clients, sendPlayingPhrase, playingSessions, stopPlayingSession, schedulePlaying, startAllPlayingSessions, stopAllPlayingSessions, handlePlayingDiscordCommand, randomRotationTargets, playPrimaryMediaAndWait, taskHasAccountElsewhere, operationKey, addPlayingAccounts, voiceConnectionChannelId, compactPrimaryVoiceClosingListeners, primaryMediaRetryError, recordPrimaryMediaFailure, primaryMediaFailures, clearPrimaryMediaFailure, cleanAccountRecords, buildAccountSnapshot, safeErrorSummary, guardVoiceWebSocketTeardown, normalizeExclusiveVoiceState, voiceRecoveryState, retryableError, isCaptchaChallengeError, isHardMediaFailure, isRateLimitFailure, discordRetryAfterMs, retryDelayWithJitter, retryMediaTransportImmediately, resetFailedCameraState, primaryMediaTransportIsActive, mediaWatchdogReadiness, mediaTransportReadyForTarget, syntheticStreams, waitForPrimaryVideoReady, waitForWebRtcReady, waitForMediaReadiness, withTimeout, cleanupTimedOutPrimaryVoice, clearVoiceFlags, cleanupPrimaryStreamAttempt, isRecoverableDiscordInteractionError, parseRotationChannelIds, removeAccountFromAutomationTasks } = require('../server');
 const { dueRotationAccounts, scheduleRotationTask, setRotationAccountPaused, rotationAccountPaused } = require('../server');
 const { failureResultFromError } = require('../server');
+const { Client } = require('@lng2004/discord.js-selfbot-v13');
 const VoiceWebSocket = require('@lng2004/discord.js-selfbot-v13/src/client/voice/networking/VoiceWebSocket');
+/** What a real client of the login library sends its requests with; `global.fetch` answers them here. */
+const libraryRest = () => Object.assign(new Client({ checkUpdate: false }).rest, { fetch: (url, init) => global.fetch(url, init) });
 
 test('captures delayed errors from a WebSocket after voice teardown without suppressing live errors', () => {
   const streamConnection = new EventEmitter();
@@ -2810,7 +2813,7 @@ test('applies and clears the server tag with PUT and reports expired invites cle
   });
   clients.set(account, {
     token: 'test-token',
-    client: { fetchInvite: async () => { throw Object.assign(new Error('Unknown Invite'), { code: 10006, httpStatus: 404 }); } },
+    client: { rest: libraryRest(), fetchInvite: async () => { throw Object.assign(new Error('Unknown Invite'), { code: 10006, httpStatus: 404 }); } },
   });
   global.fetch = async (url, options) => {
     if (!String(url).startsWith('https://discord.com/')) return realFetch(url, options);
@@ -2857,8 +2860,7 @@ test('connection failures show the Discord reason and honor the longest rate-lim
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
   const script = `
     let calls = 0;
-    global.fetch = async (url) => {
-      if (!String(url).startsWith('https://discord.com/api/')) return new Response('<html></html>', { status: 200 });
+    require('impit').Impit.prototype.fetch = async () => {
       calls += 1; return new Response(JSON.stringify({ message: 'You need to verify your account', code: 40002 }), { status: 403 });
     };
     require('./server').connectOneWithRetry('fake-token-for-test', 'preflight').then(() => process.exit(1), (error) => {
@@ -2878,7 +2880,7 @@ test('post-join steps tag confirmed members only and never throw', async (t) => 
   const name = `post-join-${Date.now()}`;
   const guild = { id: '900', name: 'Tagged', features: ['GUILD_TAGS'], clan: { tag: 'TEST' } };
   const plain = { id: '901', name: 'Plain', features: [] };
-  clients.set(name, { token: 'test-token', client: { guilds: { cache: new Map([['900', guild], ['901', plain]]) } } });
+  clients.set(name, { token: 'test-token', client: { rest: libraryRest(), guilds: { cache: new Map([['900', guild], ['901', plain]]) } } });
   const realFetch = global.fetch;
   t.after(() => { global.fetch = realFetch; clients.delete(name); });
   const calls = [];
@@ -2910,7 +2912,7 @@ test('an account keeps its identity when it is renamed or replaced mid-operation
   const suffix = Date.now();
   const alias = `account-${suffix}`;
   const preferred = `identity-${suffix}`;
-  const makeEntry = (id, token) => ({ token, client: { user: { id, username: preferred }, guilds: { cache: new Map() } } });
+  const makeEntry = (id, token) => ({ token, client: { rest: libraryRest(), user: { id, username: preferred }, guilds: { cache: new Map() } } });
   const original = makeEntry('user-1', 'token-one');
   let renamedTo = null;
   original.renameTo = (name) => { renamedTo = name; };
