@@ -5562,12 +5562,6 @@ function roomAfterOff(client) {
   const guild = client.guilds?.cache?.get?.(room.guildId);
   return { guildId: room.guildId, guildName: guild?.name || room.guildId, channelId: room.channelId, channelName: guild?.channels?.cache?.get?.(room.channelId)?.name || room.channelId };
 }
-// The simulated device and proxy of an account, read without creating either: the
-// same record the login uses, so the page shows what Discord is shown.
-function accountDeviceOf(name) {
-  try { return humanSuite.describeAccount(name) || null; }
-  catch (error) { console.warn('[devices] unable to read the device of', name, error.message); return null; }
-}
 function buildClientSnapshots() {
   normalizeConnectedAccountNames();
   const sessionByName = new Map([...voiceSessions.values()].map((session) => [session.name, session]));
@@ -5607,7 +5601,6 @@ function buildClientSnapshots() {
       texts: profileTextsOf(entry.client),
       serverTexts: serverTextsOf(entry.client),
       serverBio: hasServerBio(entry.client),
-      device: accountDeviceOf(name),
     };
   });
   const connectedNames = new Set(snapshots.map((item) => item.name.toLocaleLowerCase()));
@@ -5617,7 +5610,6 @@ function buildClientSnapshots() {
     snapshots.push({
       name, username: name, displayName: name, nickname: name, id: null, avatar: null,
       status: 'offline',
-      device: accountDeviceOf(name),
       health: { name, state: 'degraded', credentialState: failure?.status || null, gatewayStatus: null, username: name, lastError: failure?.error || 'Not connected; saved account retained.', lastLoginAt: savedAt, lastAttemptAt: failure?.lastAttemptAt || null, retryAt: loginLimitLeftMs(name) ? failure.retryAt : null },
       voice: null,
     });
