@@ -4,6 +4,7 @@ import { findClient, on, onlineClients, post, refresh, store, titleOf } from '..
 import { count, isolate, list, serverText, t } from '../i18n.js';
 import { loadCatalog, loadJoins, loadSnapshot } from '../live.js';
 import { accountItems, createPicker } from '../picker.js';
+import { drawRemoval, initRemoval } from '../remove-accounts.js';
 import { avatar, byId, chip, countdown, empty, errorText, feedback, h, icon, nameLine, renderList, setDisabled, setText, showFailure, showMessage, toast, withAccount, withBusy } from '../ui.js';
 
 const RESULTS_STAY_S = 180; // long enough to correct the tokens with the reasons in view
@@ -206,6 +207,7 @@ export const accounts = {
       if (connectResults.length) event.stopPropagation(); // The reasons stay while the tokens are corrected.
       this.render();
     });
+    initRemoval();
     picker = createPicker(byId('joinAccounts'), { label: 'join.accounts', emptyText: 'common.noAccounts', onChange: () => this.render() });
     byId('joinForm').addEventListener('submit', (event) => {
       event.preventDefault();
@@ -227,6 +229,7 @@ export const accounts = {
     byId('tokensField').hidden = mode !== 'many';
     const lines = linesOf(byId('tokensInput').value).length;
     setText(byId('connectButton').lastElementChild, mode === 'many' && lines ? t('accounts.connectCount', { count: count(lines, 'account') }) : t('accounts.connect'));
+    drawRemoval();
     setText(byId('connectedCount'), t('accounts.connectedNow', { count: count(onlineClients().length, 'account') }));
     // They belong to the message above them and go away with it.
     renderList(byId('connectResults'), mode === 'many' && !byId('connectFeedback').hidden ? connectResults : [], {

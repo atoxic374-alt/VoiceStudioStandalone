@@ -4840,6 +4840,7 @@ function startVoiceWatchdog() {
 /** Removes an account with everything that is kept for it. */
 function removeAccount(name, source) {
   const token = clients.get(name)?.token || savedAccountRecords.get(name)?.token;
+  if (token) removedTokens.set(hashSecret(connectionTokenKey(token)), Date.now());
   const userId = String(clients.get(name)?.client?.user?.id || tokenUserId(token));
   cancelAccountOperation(name);
   if (timedRoomAccountLocked(name)) detachTimedRoomAccount(name);
@@ -4965,18 +4966,27 @@ function connectionFailureMessage(error, { saved = false } = {}) {
 // account could connect and `time` could not start. The account is tried later.
 const MAX_LOGIN_LIMIT_WAIT_MS = 60_000;
 let loginsBlockedUntil = 0; // Discord limits the address of this server until then
+// A connection that is still being made must not bring back an account that was removed
+// meanwhile. One that starts later, with the same token, is wanted again.
+const removedTokens = new Map(); // hash of the token -> when its account was removed
+const REMOVED_MEANWHILE = 'أُزيل هذا الحساب أثناء الاتصال به';
+const wasRemovedSince = (token, at) => removedTokens.get(hashSecret(connectionTokenKey(token))) >= at;
+const isSavedToken = (token) => [...savedAccountRecords.values()].some((record) => connectionTokenKey(record.token) === connectionTokenKey(token));
 async function connectOneWithRetry(token, name) {
   const normalizedToken = normalizeDiscordTokenInput(token);
   if (!normalizedToken) throw new Error('أدخل بيانات اعتماد Discord للمتابعة.');
   if (/[\r\n\t]/.test(normalizedToken)) throw new Error('أزل فواصل الأسطر أو علامات الاقتباس الزائدة وأدخل بيانات اعتماد واحدة فقط.');
   const maxAttempts = 4;
+  const startedAt = Date.now();
   let lastError = null;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    if (wasRemovedSince(normalizedToken, startedAt)) throw new Error(REMOVED_MEANWHILE);
     try {
       const blockedMs = loginsBlockedUntil - Date.now();
       if (blockedMs > 0) throw Object.assign(new Error('Discord limits the logins of this server'), { status: 429, retryAfterMs: blockedMs });
       return await connectOne(normalizedToken, name);
     } catch (error) {
+      if (wasRemovedSince(normalizedToken, startedAt)) throw new Error(REMOVED_MEANWHILE);
       lastError = error;
       if (error?.code === 'ACCOUNT_CONNECTION_CONFLICT') {
         // Give an already saved account a visible reason; do not list the
@@ -5043,7 +5053,7 @@ async function retryOfflineAccounts() {
     const release = await acquireAutomationCommandLock(TIMED_ROOM_LIFECYCLE_LOCK);
     try {
       // While the "time" command holds every account in one room, none is added.
-      if (!timedRoomOverride && !clients.has(name) && !loginLimitLeftMs(name)) await connectOneWithRetry(token, name);
+      if (!timedRoomOverride && isSavedToken(token) && !clients.has(name) && !loginLimitLeftMs(name)) await connectOneWithRetry(token, name);
     } catch (error) { console.warn(`[accounts] ${name} is still offline:`, redact(error.message)); }
     finally { release(); }
   }
@@ -6015,6 +6025,7 @@ async function connectOne(token, name) {
   const normalizedToken = token.trim();
   const tokenConnectionKey = connectionTokenKey(normalizedToken);
   const requestedNameKey = finalName.toLocaleLowerCase();
+  const startedAt = Date.now();
   const existing = [...clients.entries()].find(([, entry]) => String(entry.token || '').trim().toLowerCase() === normalizedToken.toLowerCase());
   if (existing) throw connectionConflict(`This token is already connected as ${existing[0]}`);
   if (connectingTokens.has(tokenConnectionKey)) throw connectionConflict('This token is already being connected');
@@ -6084,6 +6095,11 @@ async function connectOne(token, name) {
   } finally {
     connectingTokens.delete(tokenConnectionKey);
     if (requestedNameKey) connectingAccountNames.delete(requestedNameKey);
+  }
+  if (wasRemovedSince(normalizedToken, startedAt)) {
+    try { await client.destroy?.(); } catch {}
+    humanSuite.forgetAccount(profileAccountName);
+    throw new Error(REMOVED_MEANWHILE);
   }
   // Another token of an already connected user would open a second Gateway
   // session for it, and the two would take the voice room from each other.
@@ -6447,30 +6463,38 @@ app.get('/api/storage/status', (_req, res) => {
   });
   return ok(res, { dataDir: DATA_DIR, accountFile, savedAccounts: savedAccountRecords.size, connectedAccounts: clients.size, files });
 });
-// The backup holds every account, so it has a password of its own that is asked for
-// each time. It is only in the settings of the server, because others can read the
-// code. The right one opens the download for some minutes, in this browser only.
+// The backup holds every account, and an account that is removed does not come back. So
+// both ask each time for a password of their own. It is only in the settings of the
+// server, because others can read the code. The right one opens what it was asked for
+// during some minutes, in this browser only.
 const BACKUP_COOKIE = 'voice_studio_backup';
-const BACKUP_OPEN_MS = 10 * 60 * 1000;
-const openBackups = new Map(); // hash of the cookie -> until when
-app.post('/api/storage/portable-backup/open', (req, res) => {
-  if (req.authRole !== 'owner') return fail(res, new Error('Owner access required'), 403);
-  if (!process.env.BACKUP_PASSWORD) return fail(res, new Error('BACKUP_PASSWORD is not set on this server'), 503);
+const REMOVAL_COOKIE = 'voice_studio_removal';
+const PASSWORD_OPEN_MS = 10 * 60 * 1000;
+const openedByPassword = new Map(); // the cookie's name and the hash of its value -> until when
+const openingKey = (cookie, value) => `${cookie}:${hashSecret(value)}`;
+/** Says whether the password was right. If not, the answer is sent already. */
+function openByPassword(req, res, cookie) {
+  const refuse = (message, status) => { fail(res, new Error(message), status); return false; };
+  if (req.authRole !== 'owner') return refuse('Owner access required', 403);
+  if (!process.env.BACKUP_PASSWORD) return refuse('BACKUP_PASSWORD is not set on this server', 503);
   const { attempt, refused } = passwordAttempt(backupAttempts, req);
-  if (refused) return fail(res, new Error('Too many authentication attempts; try again later'), 429);
-  if (!hashesEqual(hashSecret(req.body?.password || ''), hashSecret(process.env.BACKUP_PASSWORD))) return fail(res, new Error('Wrong backup password'), 403);
+  if (refused) return refuse('Too many authentication attempts; try again later', 429);
+  if (!hashesEqual(hashSecret(req.body?.password || ''), hashSecret(process.env.BACKUP_PASSWORD))) return refuse('Wrong backup password', 403);
   attempt.count -= 1;
   const now = Date.now();
-  for (const [key, endsAt] of openBackups) if (endsAt <= now) openBackups.delete(key);
+  for (const [key, endsAt] of openedByPassword) if (endsAt <= now) openedByPassword.delete(key);
   const opened = crypto.randomBytes(32).toString('base64url');
-  openBackups.set(hashSecret(opened), now + BACKUP_OPEN_MS);
-  res.setHeader('Set-Cookie', `${BACKUP_COOKIE}=${opened}; Max-Age=${BACKUP_OPEN_MS / 1000}; ${authCookieFlags(req)}`);
-  return ok(res, { ...portableBackupSummary(), openForMs: BACKUP_OPEN_MS });
+  openedByPassword.set(openingKey(cookie, opened), now + PASSWORD_OPEN_MS);
+  res.setHeader('Set-Cookie', `${cookie}=${opened}; Max-Age=${PASSWORD_OPEN_MS / 1000}; ${authCookieFlags(req)}`);
+  return true;
+}
+const isOpenByPassword = (req, cookie) => (openedByPassword.get(openingKey(cookie, parseCookies(req)[cookie] || '')) || 0) > Date.now();
+app.post('/api/storage/portable-backup/open', (req, res) => {
+  if (openByPassword(req, res, BACKUP_COOKIE)) ok(res, { ...portableBackupSummary(), openForMs: PASSWORD_OPEN_MS });
 });
 app.get('/api/storage/portable-backup', (req, res) => {
   if (req.authRole !== 'owner') return fail(res, new Error('Owner access required'), 403);
-  const openUntil = openBackups.get(hashSecret(parseCookies(req)[BACKUP_COOKIE] || '')) || 0;
-  if (openUntil <= Date.now()) return fail(res, new Error('Enter the backup password first'), 403);
+  if (!isOpenByPassword(req, BACKUP_COOKIE)) return fail(res, new Error('Enter the backup password first'), 403);
   try {
     const backup = portableBackupPayload();
     const text = JSON.stringify(backup);
@@ -7355,8 +7379,32 @@ async function disconnectAccountFromSelfCommand(name, requesterId) {
   logPlayingCommand('account_self_disconnected', { account: accountName, accountId, source: 'discord-command' });
   return { ok: true, name: accountName };
 }
+// For good, from the page and from everything that is saved. The accounts themselves stay
+// as they are on Discord: this only closes the connection.
+app.post('/api/accounts/removal/open', (req, res) => {
+  if (openByPassword(req, res, REMOVAL_COOKIE)) ok(res, { openForMs: PASSWORD_OPEN_MS });
+});
+app.post('/api/accounts/removal', (req, res) => {
+  if (req.authRole !== 'owner') return fail(res, new Error('Owner access required'), 403);
+  if (!isOpenByPassword(req, REMOVAL_COOKIE)) return fail(res, new Error('Enter the password for removing accounts first'), 403);
+  const names = cleanAccounts(req.body?.accounts);
+  if (!names.length) return fail(res, new Error('حدد حساباً واحداً على الأقل'), 400);
+  const results = names.map((name) => {
+    if (!clients.has(name) && !savedAccountRecords.has(name)) return { name, ok: false, error: 'This account is not saved on the server' };
+    try {
+      const client = clients.get(name)?.client;
+      removeAccount(name, 'dashboard');
+      Promise.resolve(client?.destroy?.()).catch(() => {});
+      console.log(`[accounts] removed ${name}: chosen by the owner in the page`);
+      return { name, ok: true };
+    } catch (error) { return { name, ok: false, error: redact(error?.message || error) }; }
+  });
+  // Otherwise the next start would bring them back.
+  return ok(res, { results, summary: summary(results), saved: persistConnectedAccounts() });
+});
+// The old addresses knew no password.
 function rejectWebDisconnect(_req, res) {
-  return fail(res, new Error('Account removal is allowed only with the `disconnect` command sent by that account in Discord'), 403);
+  return fail(res, new Error('Accounts are removed with /api/accounts/removal, after its password'), 403);
 }
 app.post('/api/discord/disconnect', rejectWebDisconnect);
 app.post('/api/discord/disconnect-bulk', rejectWebDisconnect);
@@ -7987,6 +8035,7 @@ async function restoreSavedAccounts() {
   const restored = saved;
   console.log(`[accounts] restoring all ${restored.length} saved account${restored.length === 1 ? '' : 's'} with concurrency=${ACCOUNT_RESTORE_CONCURRENCY}`);
   await mapWithConcurrency(restored, ACCOUNT_RESTORE_CONCURRENCY, async (account) => {
+    if (!isSavedToken(account.token)) return; // It was removed while the others connected.
     try { await connectOneWithRetry(account.token, account.name); }
     catch (error) { console.warn(`[accounts] unable to restore ${account.name}:`, redact(error.message)); }
   });

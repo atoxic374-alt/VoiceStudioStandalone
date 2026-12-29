@@ -130,7 +130,10 @@
               <label class="field" id="tokenField"><span data-i18n="accounts.token"></span><input class="input" type="password" id="tokenInput" dir="ltr" autocomplete="off" spellcheck="false"></label>
               <label class="field" id="tokensField" hidden><span data-i18n="accounts.tokens"></span><textarea class="input" id="tokensInput" rows="6" dir="ltr" autocomplete="off" spellcheck="false"></textarea><small data-i18n="accounts.tokensNote"></small></label>
               <p class="note" data-i18n="accounts.tokenNote"></p>
-              <button class="button primary" type="submit" id="connectButton"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg><span></span></button>
+              <div class="actions">
+                <button class="button primary" type="submit" id="connectButton"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg><span></span></button>
+                <button class="button danger" type="button" id="removeOpen"><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg><span data-i18n="remove.open"></span></button>
+              </div>
               <p class="feedback" id="connectFeedback" role="status" hidden></p>
               <div class="rows rows-compact" id="connectResults"></div>
               <p class="note"><span data-i18n="accounts.remove"></span> <a href="#commands" data-i18n="accounts.allCommands"></a></p>
@@ -577,6 +580,23 @@
         </details>
         <p class="note" data-i18n="backup.missing"></p>
         <div class="actions"><button class="button primary" type="button" id="backupDownload"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="backup.download"></span></button><button class="button ghost" type="button" data-close data-i18n="common.cancel"></button></div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="removeDialog" aria-labelledby="removeDialogTitle">
+    <div class="dialog-body">
+      <div class="dialog-head"><h2 id="removeDialogTitle" data-i18n="remove.title"></h2><button class="icon-button" type="button" data-close data-i18n-label="common.close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+      <form class="stack" id="removeLock">
+        <label class="field"><span data-i18n="login.password"></span><input class="input" type="password" id="removePassword" dir="ltr" autocomplete="new-password" autofocus required><small data-i18n="remove.passwordNote"></small></label>
+        <p class="feedback" id="removeLockFeedback" role="alert" hidden></p>
+        <div class="actions"><button class="button primary" type="submit" id="removeUnlock"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg><span data-i18n="backup.unlock"></span></button><button class="button ghost" type="button" data-close data-i18n="common.cancel"></button></div>
+      </form>
+      <div class="stack" id="removeContents" hidden>
+        <p class="note" data-i18n="remove.note"></p>
+        <div id="removeAccounts"></div>
+        <p class="feedback" id="removeFeedback" role="alert" hidden></p>
+        <div class="actions"><button class="button danger" type="button" id="removeConfirm"><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg><span></span></button><button class="button ghost" type="button" data-close data-i18n="common.cancel"></button></div>
       </div>
     </div>
   </dialog>
