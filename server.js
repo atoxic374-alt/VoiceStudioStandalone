@@ -520,10 +520,10 @@ function cleanAccountRecords(records) {
   const seenTokens = new Set();
   const seenNames = new Set();
   for (const item of Array.isArray(records) ? records : []) {
-    const token = String(item?.token || '').trim();
+    const token = normalizeDiscordTokenInput(item?.token);
     const name = String(item?.name || '').trim().slice(0, 48);
     if (!token || !name) continue;
-    const tokenKey = token.toLowerCase();
+    const tokenKey = connectionTokenKey(token);
     const nameKey = name.toLocaleLowerCase();
     if (seenTokens.has(tokenKey) || seenNames.has(nameKey)) continue;
     seenTokens.add(tokenKey);
@@ -541,8 +541,8 @@ function renameAccountRecordMap(records, oldName, newName) {
   const oldKey = findCaseInsensitiveKey(records, oldName);
   const newKey = findCaseInsensitiveKey(records, newName);
   if (newKey && newKey !== oldKey) {
-    const oldToken = String(records.get(oldKey)?.token || '').trim().toLowerCase();
-    const newToken = String(records.get(newKey)?.token || '').trim().toLowerCase();
+    const oldToken = connectionTokenKey(records.get(oldKey)?.token);
+    const newToken = connectionTokenKey(records.get(newKey)?.token);
     if (!oldToken || oldToken !== newToken) return false;
     records.delete(oldKey);
     return true;
@@ -565,10 +565,10 @@ function removeAccountRecordByName(records, name) {
 }
 function uniqueSavedAccountName(preferredName, token) {
   const base = String(preferredName || 'account').trim().slice(0, 48) || 'account';
-  const tokenKey = String(token || '').trim().toLowerCase();
+  const tokenKey = connectionTokenKey(token);
   const conflicts = (candidate) => {
     const key = findCaseInsensitiveKey(savedAccountRecords, candidate);
-    return !!key && String(savedAccountRecords.get(key)?.token || '').trim().toLowerCase() !== tokenKey;
+    return !!key && connectionTokenKey(savedAccountRecords.get(key)?.token) !== tokenKey;
   };
   if (!conflicts(base)) return base;
   for (let suffix = 2; suffix < 10000; suffix += 1) {
@@ -693,7 +693,7 @@ function persistAccountSnapshots() {
   }
 }
 function recordFailedAccount(name, token, error, status = 'failed') {
-  const normalizedToken = String(token || '').trim();
+  const normalizedToken = normalizeDiscordTokenInput(token);
   const normalizedName = String(name || '').trim().slice(0, 48) || `account-${failedAccountRecords.size + 1}`;
   if (!normalizedToken) return;
   failedAccountRecords.set(normalizedName, {
@@ -6059,7 +6059,7 @@ async function connectOne(token, name) {
   const tokenConnectionKey = connectionTokenKey(normalizedToken);
   const requestedNameKey = finalName.toLocaleLowerCase();
   const startedAt = Date.now();
-  const existing = [...clients.entries()].find(([, entry]) => String(entry.token || '').trim().toLowerCase() === normalizedToken.toLowerCase());
+  const existing = [...clients.entries()].find(([, entry]) => connectionTokenKey(entry.token) === tokenConnectionKey);
   if (existing) throw connectionConflict(`This token is already connected as ${existing[0]}`);
   if (connectingTokens.has(tokenConnectionKey)) throw connectionConflict('This token is already being connected');
   if (requestedNameKey && connectingAccountNames.has(requestedNameKey)) {
