@@ -2993,7 +2993,7 @@ test('profile rotation retries when its accounts are offline instead of stopping
   assert.ok(result.waitMs > 50_000 && result.waitMs <= 60_000, `unexpected retry delay ${result.waitMs}`);
 });
 
-test('humanBehaviorSuite honors dataDir, contextFilePath, queue options, and migration labels', (t) => {
+test('humanBehaviorSuite honors dataDir, contextFilePath, queue options, and migration labels', async (t) => {
   const { createHumanBehaviorSuite, HumanBehaviorSimulator, StaggeredLoginQueue } = require('../humanBehaviorModule');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hb-suite-'));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
@@ -3054,6 +3054,8 @@ test('humanBehaviorSuite honors dataDir, contextFilePath, queue options, and mig
   assert.equal(suite.profileStore.profiles[nextHash].accountKey, 'alice');
   assert.equal(suite.contextStore.contexts[nextHash].accountLabel, 'alice');
 
+  // Session contexts are written in the background: wait until they are on disk.
+  await suite.contextStore.flush();
   assert.ok(fs.existsSync(path.join(tmpDir, 'discord-client-profiles.json')));
   assert.ok(fs.existsSync(path.join(tmpDir, 'account-session-contexts.json')));
 });

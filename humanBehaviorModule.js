@@ -169,6 +169,27 @@ function writePrivateJson(filePath, value) {
   fs.renameSync(tmpPath, filePath);
 }
 
+/** The same file as writePrivateJson, written without blocking the event loop. */
+async function writeTextPrivate(filePath, text) {
+  await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp`;
+  await fs.promises.writeFile(tmpPath, text, { mode: 0o600 });
+  await fs.promises.rename(tmpPath, filePath);
+}
+
+/** The Cookie header a request of this account sends, built from the cookies in its stored context. */
+function cookieHeaderOf(ctx) {
+  const parts = [];
+  if (ctx?.cookies?.__dcfduid) parts.push(`__dcfduid=${ctx.cookies.__dcfduid}`);
+  if (ctx?.cookies?.__sdcfduid) parts.push(`__sdcfduid=${ctx.cookies.__sdcfduid}`);
+  if (ctx?.cookies?.extra && typeof ctx.cookies.extra === 'object') {
+    for (const [k, v] of Object.entries(ctx.cookies.extra)) {
+      if (k && v !== undefined && v !== null && String(v) !== '') parts.push(`${k}=${v}`);
+    }
+  }
+  return parts.length > 0 ? parts.join('; ') : (ctx?.cookies?.rawHeader || '');
+}
+
 /**
  * توزيع لوغاريتمي طبيعي (Log-Normal) لمحاكاة التباطؤ البشري الطبيعي وتجنب القيم السالبة أو الثابتة
  */
@@ -432,6 +453,11 @@ class AccountSessionContextStore {
       options.contextFilePath ||
       path.join(path.dirname(baseProfilePath), 'account-session-contexts.json');
     this.contexts = {};
+    // Runtime only, never saved: the refresh of an account in progress, by account key.
+    this.refreshing = new Map();
+    this._dirty = false;
+    this._writeQueued = false;
+    this._writing = Promise.resolve();
     this._load();
   }
 
@@ -454,12 +480,83 @@ class AccountSessionContextStore {
     }
   }
 
+  /**
+   * Memory first: the change is already in `this.contexts` when this returns. The
+   * file is written a moment later, in the background, once for all the changes
+   * made before that moment. No request waits for the disk.
+   */
   _save() {
+    this._dirty = true;
+    if (this._writeQueued) return;
+    this._writeQueued = true;
+    setImmediate(() => {
+      this._writeQueued = false;
+      this._startWrite();
+    });
+  }
+
+  _startWrite() {
+    if (!this._dirty) return this._writing;
+    this._dirty = false;
+    // Serialized now, so the file holds the state of this moment even if memory changes later.
+    const text = JSON.stringify({ updatedAt: new Date().toISOString(), contexts: this.contexts }, null, 2);
+    this._writing = this._writing
+      .then(() => writeTextPrivate(this.filePath, text))
+      .catch(() => {
+        // Ignore non-critical persistence errors; the next change writes the whole state again.
+      });
+    return this._writing;
+  }
+
+  /** Resolves when every change made so far is on disk. */
+  async flush() {
+    this._startWrite();
+    await this._writing;
+  }
+
+  /** Writes the state at once. Only for shutdown, when no background write can run any more. */
+  flushSync() {
+    this._dirty = false;
     try {
       writePrivateJson(this.filePath, { updatedAt: new Date().toISOString(), contexts: this.contexts });
     } catch {
       // Ignore non-critical persistence errors
     }
+  }
+
+  /**
+   * Starts `work` for this account, unless a refresh of it is already running: then
+   * that one's promise is returned. The promise is removed as soon as it settles.
+   */
+  beginRefresh(accountKey, work) {
+    const key = accountStoreKey(accountKey);
+    const running = this.refreshing.get(key);
+    if (running) return running;
+    const promise = (async () => {
+      try {
+        return await work();
+      } finally {
+        this.refreshing.delete(key);
+      }
+    })();
+    this.refreshing.set(key, promise);
+    return promise;
+  }
+
+  /** Resolves once the refresh of this account in progress, if any, has ended. Never rejects. */
+  waitForRefresh(accountKey) {
+    const running = this.refreshing.get(accountStoreKey(accountKey));
+    return running ? running.then(() => undefined, () => undefined) : Promise.resolve();
+  }
+
+  /** The values a request of this account sends now, read from memory. `revision` rises with every change of cookies or session_id. */
+  liveState(accountKey) {
+    const ctx = this.contexts[accountStoreKey(accountKey)];
+    return {
+      cookieHeader: cookieHeaderOf(ctx),
+      sessionId: ctx?.sessionId || null,
+      revision: ctx?.revision || 0,
+    };
   }
 
   /**
@@ -577,6 +674,7 @@ class AccountSessionContextStore {
     const nowIso = new Date().toISOString();
     if (patch.sessionId !== undefined && patch.sessionId !== null && String(patch.sessionId).trim()) {
       ctx.sessionId = String(patch.sessionId).trim();
+      ctx.revision = (ctx.revision || 0) + 1;
     }
     if (patch.cookies && typeof patch.cookies === 'object') {
       ctx.cookies = {
@@ -588,6 +686,7 @@ class AccountSessionContextStore {
         },
         rawHeader: patch.cookies.rawHeader !== undefined ? String(patch.cookies.rawHeader) : (ctx.cookies.rawHeader || ''),
       };
+      ctx.revision = (ctx.revision || 0) + 1;
     }
     if (patch.contextProperties && typeof patch.contextProperties === 'object') {
       ctx.contextProperties = {
@@ -798,6 +897,29 @@ class ClientProfileStore {
     return this._ensureContextStore().getSummary(accountKey, profile);
   }
 
+  /** Runs `work` for this account, or joins the refresh already running for it. See AccountSessionContextStore.beginRefresh. */
+  beginAccountRefresh(accountKey, work) {
+    return this._ensureContextStore().beginRefresh(accountKey, work);
+  }
+
+  /** Waits for the refresh of this account in progress, so that the values read after it are the new ones. */
+  waitForAccountRefresh(accountKey) {
+    return this._ensureContextStore().waitForRefresh(accountKey);
+  }
+
+  /** The Cookie header and session_id this account sends now, with the revision they have. */
+  liveAccountState(accountKey) {
+    return this._ensureContextStore().liveState(accountKey);
+  }
+
+  flushAccountContexts() {
+    return this._ensureContextStore().flush();
+  }
+
+  flushAccountContextsSync() {
+    this._ensureContextStore().flushSync();
+  }
+
   updateAccountSessionId(accountKey, sessionId, hints = {}) {
     const profile = this.getOrCreateProfile(accountKey, hints);
     return this._ensureContextStore().updateContext(accountKey, { sessionId }, profile);
@@ -821,17 +943,7 @@ class ClientProfileStore {
   makeClientOptions(accountKey, baseOptions = {}, hints = {}) {
     const profile = this.getOrCreateProfile(accountKey, hints);
     const sessionCtx = this._ensureContextStore().getOrCreateContext(accountKey, profile, hints);
-    const cookieParts = [];
-    if (sessionCtx.cookies?.__dcfduid) cookieParts.push(`__dcfduid=${sessionCtx.cookies.__dcfduid}`);
-    if (sessionCtx.cookies?.__sdcfduid) cookieParts.push(`__sdcfduid=${sessionCtx.cookies.__sdcfduid}`);
-    if (sessionCtx.cookies?.extra && typeof sessionCtx.cookies.extra === 'object') {
-      for (const [k, v] of Object.entries(sessionCtx.cookies.extra)) {
-        if (k && v !== undefined && v !== null && String(v) !== '') {
-          cookieParts.push(`${k}=${v}`);
-        }
-      }
-    }
-    const cookieHeader = cookieParts.length > 0 ? cookieParts.join('; ') : (sessionCtx.cookies?.rawHeader || '');
+    const cookieHeader = cookieHeaderOf(sessionCtx);
 
     const superProperties = {
       ...buildSuperPropertiesObject(profile),

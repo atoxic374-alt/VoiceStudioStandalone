@@ -286,11 +286,21 @@ test('a removed account leaves no session data for the next one with its name', 
   const stored = () => Object.values(JSON.parse(fs.readFileSync(path.join(app.DATA_DIR, 'account-session-contexts.json'), 'utf8')).contexts).filter(({ accountLabel }) => accountLabel === 'shared');
   const linkShared = (owner) => post('/api/discord/connect', { name: 'shared', token: discord.addUser(owner, { guilds: [app.places.HUB] }).token });
   await linkShared('first-owner');
-  const [first] = stored();
+  // The session is written to the file in the background: wait until it is there.
+  const [first] = await until(() => stored().length === 1 && stored()[0].sessionId && stored(), 'the saved session of the first owner');
   assert.equal(first.sessionId, server.clients.get('shared').client.sessionId);
   discord.say('first-owner', 'disconnect', app.places.CHAT);
   await until(() => !server.clients.has('shared'), 'the removal');
-  assert.deepEqual(stored(), []);
+  await until(() => stored().length === 0, 'the removed account leaves the saved file');
   await linkShared('second-owner');
-  assert.notEqual(stored()[0].sessionId, first.sessionId);
+  const [second] = await until(() => stored().length === 1 && stored()[0].sessionId && stored(), 'the saved session of the second owner');
+  assert.notEqual(second.sessionId, first.sessionId);
+});
+
+test('a connected account sends the cookies held in memory, read at each request', async () => {
+  await post('/api/discord/connect', { name: 'cookie-check', token: discord.addUser('cookie-owner', { guilds: [app.places.HUB] }).token });
+  await until(() => server.clients.has('cookie-check'), 'the account to connect');
+  const headers = server.clients.get('cookie-check').client.options.http.headers;
+  // The library copies these headers for every request: the Cookie entry must be read then, not copied once.
+  assert.equal(typeof Object.getOwnPropertyDescriptor(headers, 'Cookie')?.get, 'function');
 });

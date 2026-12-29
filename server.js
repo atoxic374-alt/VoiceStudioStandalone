@@ -1547,6 +1547,7 @@ async function dispatchPlayingButton(message, customId, details, canContinue = (
       logPlayingEvent('button.click.failed', { ...details, error });
       return { ok: false, skip: true, error };
     }
+    const session = await liveSessionFor(client);
     const nonce = SnowflakeUtil.generate();
     const interaction = Util.createPromiseInteraction(client, nonce, 5000, true, message);
     // Consume the waiter if Discord rejects the REST request before an app
@@ -1561,7 +1562,7 @@ async function dispatchPlayingButton(message, customId, details, canContinue = (
       channel_id: message.channelId,
       message_id: message.id,
       application_id: message.applicationId ?? message.author?.id,
-      session_id: client.sessionId,
+      session_id: session.sessionId,
       message_flags: message.flags?.bitfield ?? 0,
       data: { component_type: Constants.MessageComponentTypes.BUTTON, custom_id: button.customId },
     };
@@ -4975,18 +4976,55 @@ function logDeviceCatalogStatus() {
   const older = humanSuite.profiles.devicesFromOlderCatalog().length;
   if (older > 0) console.log(`[devices] ${older} saved device(s) use an older revision; their version fields are refreshed when the account connects`);
 }
+// Set DISCORD_PAGE_COOKIES=off to skip the page load before the first connection,
+// for a test of whether Discord objects to that request.
+const PAGE_COOKIES_ENABLED = String(process.env.DISCORD_PAGE_COOKIES || '').trim().toLowerCase() !== 'off';
+// The account name of each connected client. A function, because a rename keeps the client.
+const accountNameOfClient = new WeakMap();
+/**
+ * The library builds the headers of each request by copying this object, so a getter
+ * is read at every request: each request sends the cookies that are in memory then.
+ * An empty value is left out of the request by the library.
+ */
+function applyLiveCookies(client, accountName) {
+  const headers = client?.options?.http?.headers;
+  if (!headers || !accountName) return;
+  Object.defineProperty(headers, 'Cookie', {
+    enumerable: true,
+    configurable: true,
+    get: () => humanSuite.profiles.liveAccountState(accountName).cookieHeader || undefined,
+  });
+}
+/**
+ * Called before each request of a client. It waits for a cookie or session refresh
+ * in progress, then takes the values from memory, so the request never carries the
+ * values from before that refresh. Returns the session_id to send.
+ */
+async function liveSessionFor(client) {
+  const accountName = accountNameOfClient.get(client)?.();
+  if (!accountName) return { sessionId: client?.sessionId || null, revision: 0 };
+  await humanSuite.profiles.waitForAccountRefresh(accountName);
+  const state = humanSuite.profiles.liveAccountState(accountName);
+  // Names and revision only: the values stay out of the logs.
+  if (process.env.DEBUG_SESSION_STATE === '1') console.log(`[session] ${accountName}: revision ${state.revision}; cookies ${state.cookieHeader ? 'set' : 'none'}; session_id ${state.sessionId ? 'set' : 'none'}`);
+  return { sessionId: state.sessionId || client.sessionId || null, revision: state.revision };
+}
 async function warmUpDiscordCookies(accountName) {
+  if (!PAGE_COOKIES_ENABLED) return;
+  // Two connections of one account at the same time share one page load.
   // Never throws: a missing page cookie must not stop the connection.
-  try {
-    const profiles = humanSuite.profiles;
-    if (profiles.getAccountContextSummary(accountName).cookieKeys.includes('__dcfduid')) return;
-    const pageCookies = await fetchDiscordWebCookies(profiles.getOrCreateProfile(accountName));
-    if (Object.keys(pageCookies).length > 0) profiles.updateAccountCookies(accountName, pageCookies);
-    // Names only: the values are session identifiers and stay out of the logs.
-    console.log(`[cookies] Discord web page set: ${Object.keys(pageCookies).join(', ') || 'none'}`);
-  } catch (error) {
-    console.warn(`[cookies] Discord web page cookies skipped: ${error.message}`);
-  }
+  await humanSuite.profiles.beginAccountRefresh(accountName, async () => {
+    try {
+      const profiles = humanSuite.profiles;
+      if (profiles.getAccountContextSummary(accountName).cookieKeys.includes('__dcfduid')) return;
+      const pageCookies = await fetchDiscordWebCookies(profiles.getOrCreateProfile(accountName));
+      if (Object.keys(pageCookies).length > 0) profiles.updateAccountCookies(accountName, pageCookies);
+      // Names only: the values are session identifiers and stay out of the logs.
+      console.log(`[cookies] Discord web page set: ${Object.keys(pageCookies).join(', ') || 'none'}`);
+    } catch (error) {
+      console.warn(`[cookies] Discord web page cookies skipped: ${error.message}`);
+    }
+  }).catch(() => {});
 }
 /** Asks Discord whose token this is: the cheapest way to see whether it is still accepted. */
 function requestTokenOwner(token, clientOptions) {
@@ -6165,6 +6203,9 @@ async function connectOne(token, name) {
       }
     );
     client = new Client(clientOptions);
+    // The cookies and the page load are kept under the profile name, as before.
+    accountNameOfClient.set(client, () => profileAccountName);
+    applyLiveCookies(client, profileAccountName);
     // Discord tells it at the login and when it changes; nothing means it is done.
     client.on('raw', (packet) => {
       if (packet?.t !== 'READY' && packet?.t !== 'USER_REQUIRED_ACTION_UPDATE') return;
@@ -6181,7 +6222,9 @@ async function connectOne(token, name) {
         const response = await requestTokenOwner(normalizedToken, clientOptions);
         // Any cookie that this answer sets is kept with the device too, as a browser keeps it.
         const setCookies = cookiesFromResponse(response);
-        if (Object.keys(setCookies).length > 0) humanSuite.profiles.updateAccountCookies(profileAccountName, setCookies);
+        if (Object.keys(setCookies).length > 0) {
+          humanSuite.profiles.updateAccountCookies(profileAccountName, setCookies);
+        }
         if (!response.ok) throw await discordPreflightError(response);
         await client.login(normalizedToken);
         await humanSuite.behavior.pauseAfterReady(profileAccountName);
@@ -6832,7 +6875,8 @@ async function postDiscordInvite(client, inviteCode, extra = {}) {
   };
   client.on('apiResponse', onResponse);
   try {
-    return await client.api.invites(inviteCode).post({ DiscordContext: { location: 'Markdown Link' }, data: { session_id: client.sessionId }, ...extra });
+    const session = await liveSessionFor(client);
+    return await client.api.invites(inviteCode).post({ DiscordContext: { location: 'Markdown Link' }, data: { session_id: session.sessionId }, ...extra });
   } catch (error) {
     if (retryAfterMs) error.retryAfterMs = retryAfterMs;
     throw error;
@@ -9252,7 +9296,7 @@ if (require.main === module) {
     if (error) { console.error(`Voice Studio cannot listen on port ${PORT}: ${error.message}`); process.exit(1); }
     console.log(`Voice Studio listening on http://localhost:${PORT}`); logDeviceCatalogStatus(); console.log(`[storage] dataDir=${DATA_DIR}; accountFile=${resolveDataFile('accounts.enc')}; activeTokensFile=${ACTIVE_TOKENS_FILE}; failedTokensFile=${FAILED_TOKENS_FILE}`); persistAccountSnapshots(); setInterval(() => { try { reconcileVoiceSessions(); } catch (error) { console.warn('[voice] session reconciliation failed:', error.message); } }, VOICE_RECONCILE_INTERVAL_MS).unref?.(); startVoiceWatchdog(); startupRestorePromise = restoreStartupState(); startupRestorePromise.catch((error) => console.warn('[restore] restore failed:', redact(error?.message || error)));
   });
-  const persistBeforeExit = () => { try { humanSuite.flushRhythm(); persistConnectedAccounts(); persistAccountSnapshots(); persistSessions(); persistAutomationTasks(); persistPlayingSessions(); } catch (error) { console.warn('[storage] final persistence failed:', error.message); } };
+  const persistBeforeExit = () => { try { humanSuite.flushRhythm(); humanSuite.profiles.flushAccountContextsSync(); persistConnectedAccounts(); persistAccountSnapshots(); persistSessions(); persistAutomationTasks(); persistPlayingSessions(); } catch (error) { console.warn('[storage] final persistence failed:', error.message); } };
   process.once('SIGTERM', () => { persistBeforeExit(); process.exit(0); });
   process.once('SIGINT', () => { persistBeforeExit(); process.exit(0); });
 }
