@@ -3,13 +3,14 @@
 import { logActivity } from '../activity-log.js';
 import { chooseAccounts } from '../choose.js';
 import { accountStatus, api, findClient, guildList, isOnline, modeOf, post, refresh, roomName, store, titleOf, VOICE_MODES } from '../core.js';
-import { count, formatDateTime, formatInterval, isolate, list, serverText, t } from '../i18n.js';
+import { alphabetical, count, formatDateTime, formatInterval, isolate, list, serverText, t } from '../i18n.js';
 import { loadTasks } from '../live.js';
+import { fillMenu, fillUnits, readInterval, showInterval } from '../menu.js';
 import { accountItems, createPicker } from '../picker.js';
 import { accountInTask, allTasks, findTask, modeName, tasksOf } from '../tasks.js';
 import {
-  accountHeading, avatar, button, byId, chip, confirmAction, countdown, empty, errorText, feedback, fillSelect, h, icon, iconButton, openDialog, readInterval, renderList, setDisabled, setText,
-  showFailure, showInterval, toast, withBusy,
+  accountHeading, avatar, button, byId, chip, confirmAction, countdown, empty, errorText, feedback, h, icon, iconButton, openDialog, renderList, setDisabled, setText,
+  showFailure, toast, withBusy,
 } from '../ui.js';
 import { guildOptions, roomItems } from './voice.js';
 
@@ -52,12 +53,12 @@ function taskSummary(task) {
 const taskData = (task) => ({
   id: task.id, type: task.type, guildName: task.guildName || task.guildId, state: taskState(task), summary: taskSummary(task), nextAt: task.nextAt,
   paused: allPaused(task), timed: task.accounts.some(heldByTime),
-  accounts: task.accounts.map((name) => ({ name, avatar: findClient(name)?.avatar, timed: heldByTime(name), ...accountInTask(task, name) })),
+  accounts: alphabetical(task.accounts, titleOf).map((name) => ({ name, title: titleOf(name), avatar: findClient(name)?.avatar, timed: heldByTime(name), ...accountInTask(task, name) })),
 });
 
 function memberChip(member) {
   const text = member.error ? serverText(member.error) : member.paused ? pausedText(member.timed) : member.now;
-  return h('span', { class: `member ${member.error ? 'is-error' : ''}`.trim(), title: text }, avatar(findClient(member.name), member.name), h('bdi', {}, titleOf(member.name)), text && h('small', {}, h('bdi', {}, text)), member.error && icon('alert'));
+  return h('span', { class: `member ${member.error ? 'is-error' : ''}`.trim(), title: text }, avatar(findClient(member.name), member.name), h('bdi', {}, member.title), text && h('small', {}, h('bdi', {}, text)), member.error && icon('alert'));
 }
 const pauseLabel = (paused) => [icon(paused ? 'play' : 'pause'), h('span', {}, t(paused ? 'task.resume' : 'task.pause'))];
 function taskCard(task) {
@@ -323,7 +324,8 @@ export const automation = {
     for (const part of document.querySelectorAll('[data-only]')) part.hidden = part.dataset.only !== type;
     const guilds = guildList();
     if (!guildId && guilds.length === 1) guildId = guilds[0].id;
-    fillSelect(byId('taskGuild'), guildOptions(guilds, [], t(guilds.length ? 'voice.pickServer' : 'voice.noServers')), guildId);
+    fillUnits(byId('taskUnit'));
+    fillMenu(byId('taskGuild'), guildOptions(guilds, [], t(guilds.length ? 'voice.pickServer' : 'voice.noServers')), guildId);
     accounts.setItems(guildId ? accountItems(store.clients, { check: accountProblem, subtitle: accountNote, tags: (client) => (type === 'cycle' && client.voice ? [{ text: t(`mode.${modeOf(client.voice)}`), tone: 'faint' }] : []) }) : []);
     const chosen = accounts.value();
     if (type === 'rotation') rooms.setItems(guildId ? roomItems(guildId, []) : []);

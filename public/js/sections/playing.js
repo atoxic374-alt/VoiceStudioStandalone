@@ -2,12 +2,13 @@
 import { logActivity } from '../activity-log.js';
 import { chooseAccounts } from '../choose.js';
 import { accountTitle, api, findClient, on, post, readStorage, refresh, store, titleOf, writeStorage } from '../core.js';
-import { count, formatInterval, formatTime, isolate, list, ltr, serverText, t } from '../i18n.js';
+import { alphabetical, count, formatInterval, formatTime, isolate, list, ltr, serverText, t } from '../i18n.js';
 import { loadPlaying } from '../live.js';
+import { fillAccounts, fillFilter, fillMenu } from '../menu.js';
 import { runOperation } from '../operations.js';
 import { accountItems, createPicker } from '../picker.js';
 import {
-  accountHeading, avatar, button, byId, chip, confirmAction, empty, errorText, feedback, fillSelect, h, icon, nameLine, renderList, setDisabled, setText, toast, withBusy,
+  accountHeading, avatar, button, byId, chip, confirmAction, empty, errorText, feedback, h, icon, nameLine, renderList, setDisabled, setText, toast, withAccount, withBusy,
 } from '../ui.js';
 
 const DRAFT_KEY = 'playing-draft';
@@ -172,6 +173,7 @@ async function saveSetup(run) {
 }
 
 // --- Saved sessions --------------------------------------------------------
+const sessions = () => alphabetical(store.playing, ({ account }) => titleOf(account));
 const delayMs = () => Math.max(0, Number(draft.accountDelay) || 0) * 1000;
 const startAnswer = (answer) => ({ results: (answer.results || []).map((result) => ({ ...result, name: result.account })) });
 async function startSessions(names) {
@@ -395,7 +397,7 @@ export const playing = {
     loadPlaces();
     if (tab === 'log') loadEvents();
   },
-  chosen: (active) => store.playing.filter((session) => !!session.active === active && chosenSessions.has(session.account)).map((session) => session.account),
+  chosen: (active) => sessions().filter((session) => !!session.active === active && chosenSessions.has(session.account)).map((session) => session.account),
   render() {
     if (store.playingLoaded) tab ||= store.playing.length ? 'sessions' : 'setup';
     const current = tab || 'sessions';
@@ -406,7 +408,7 @@ export const playing = {
     if (current === 'log') this.renderLog();
   },
   renderSessions() {
-    renderList(byId('sessionsList'), store.playing.map((session) => ({ session, status: sessionStatus(session), last: lastText(session) })), {
+    renderList(byId('sessionsList'), sessions().map((session) => ({ session, status: sessionStatus(session), last: lastText(session) })), {
       key: ({ session }) => session.account,
       signature: ({ session, status, last }) => JSON.stringify([status, last, !!session.active, session.scenarioName, session.channelName, session.steps, session.intervalMs, accountTitle(findClient(session.account)), findClient(session.account)?.avatar]),
       render: sessionRow,
@@ -423,9 +425,9 @@ export const playing = {
   renderSetup() {
     byId('playingEditBar').hidden = !editing;
     setText(byId('playingEditText'), editing ? t('playing.editing', { account: titleOf(editing) }) : '');
-    const known = (guilds || []).map((guild) => ({ value: guild.id, label: guild.name }));
-    fillSelect(byId('playingGuild'), [{ value: '', label: t(!guilds || known.length ? 'voice.pickServer' : 'voice.noServers') }, ...known], draft.guildId);
-    rooms.setItems(channels.guildId === draft.guildId ? channels.list.map((item) => ({ id: item.id, icon: 'hash', title: item.name, tags: [{ text: count(item.accounts.length, 'account'), tone: 'faint' }] })) : []);
+    const known = alphabetical(guilds || []).map((guild) => ({ value: guild.id, label: guild.name }));
+    fillMenu(byId('playingGuild'), [{ value: '', label: t(!guilds || known.length ? 'voice.pickServer' : 'voice.noServers'), placeholder: true }, ...known], draft.guildId);
+    rooms.setItems(channels.guildId === draft.guildId ? alphabetical(channels.list).map((item) => ({ id: item.id, icon: 'hash', title: item.name, tags: [{ text: count(item.accounts.length, 'account'), tone: 'faint' }] })) : []);
     renderList(byId('playingSteps'), draft.steps, { key: (step) => step.id, signature: (step, index) => `${index}/${draft.steps.length}`, render: stepRow });
     setDisabled(byId('playingAddStep'), draft.steps.length >= MAX_STEPS);
     accounts.setItems(accountItems(store.clients, { check: accountProblem, subtitle: accountNote }));
@@ -439,11 +441,10 @@ export const playing = {
     setDisabled(byId('playingRun'), problem);
   },
   renderLog() {
-    const names = [...new Set(events.map((event) => event.account).filter(Boolean))].sort();
-    fillSelect(byId('eventAccount'), [{ value: '', label: t('common.allAccounts') }, ...names.map((name) => ({ value: name, label: titleOf(name) }))], byId('eventAccount').value);
-    fillSelect(byId('eventKind'), ['', ...Object.keys(EVENT_KINDS)].map((kind) => ({ value: kind, label: t(`playing.kind.${kind || 'all'}`) })), byId('eventKind').value);
+    fillAccounts(byId('eventAccount'), events);
+    fillFilter(byId('eventKind'), t('playing.kind.all'), Object.keys(EVENT_KINDS).map((kind) => ({ value: kind, label: t(`playing.kind.${kind}`) })));
     const rows = eventRows();
-    renderList(byId('eventsList'), rows.slice(0, eventsShown), { key: (row) => row.id, render: eventRow, emptyNode: empty(t('playing.noEvents'), 'list') });
+    renderList(byId('eventsList'), rows.slice(0, eventsShown), { key: (row) => row.id, signature: withAccount, render: eventRow, emptyNode: empty(t('playing.noEvents'), 'list') });
     byId('eventsMore').hidden = rows.length <= eventsShown;
   },
 };

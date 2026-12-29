@@ -1,7 +1,7 @@
 // The accounts of the section, their Nitro and the server tag they show. The card for
 // nickname, bio and status is in nickname.js.
 import { on, post, refresh, store, titleOf } from '../core.js';
-import { count, ltr, serverText, t } from '../i18n.js';
+import { alphabetical, count, ltr, serverText, t } from '../i18n.js';
 import { loadProfile } from '../live.js';
 import { drawNickname, initNickname } from '../nickname.js';
 import { runOperation } from '../operations.js';
@@ -91,9 +91,10 @@ function tagButton({ tag, members, chosen }) {
 }
 function renderTags(chosen) {
   const known = tags && chosen.every((name) => tags.accounts.includes(name));
-  const options = !tags || !chosen.length ? [] : tags.list
+  const options = !tags || !chosen.length ? [] : alphabetical(tags.list, ({ tag, guildName }) => `${tag} ${guildName}`)
     .map((tag) => ({ tag, members: tag.members.filter((name) => chosen.includes(name)), chosen: chosen.length }))
-    .filter((option) => option.members.length);
+    .filter((option) => option.members.length)
+    .sort((a, b) => b.members.length - a.members.length);
   const shared = options.filter((option) => option.members.length === chosen.length);
   const some = options.filter((option) => option.members.length < chosen.length);
   const list = { key: (option) => option.tag.guildId, render: tagButton };
@@ -103,7 +104,7 @@ function renderTags(chosen) {
   byId('tagsStale').hidden = !tags || known;
   byId('tagsUnresolved').hidden = !tags?.unresolved.length;
   setText(byId('tagsUnresolvedTitle'), t('tags.unresolved', { count: count(tags?.unresolved.length || 0, 'server') }));
-  renderList(byId('tagsUnresolvedList'), tags?.unresolved || [], {
+  renderList(byId('tagsUnresolvedList'), alphabetical(tags?.unresolved || [], ({ guildName }) => guildName), {
     key: (item) => item.guildId,
     render: (item) => h('li', {}, h('bdi', {}, item.guildName), ': ', serverText(item.error)),
   });

@@ -31,6 +31,28 @@ export function count(number, noun) {
 
 export const list = (items) => items.join(language === 'en' ? ', ' : '، ');
 
+// --- Names in order --------------------------------------------------------
+// "Room 2" comes before "Room 10", and أ, إ and ا are one letter.
+const collator = new Intl.Collator('ar', { numeric: true });
+/** A name from its first letter on: without the emoji and lines before it, and without stretched letters. */
+export const plainName = (name) => name.replaceAll('ـ', '').replace(/^[^\p{L}\p{N}]+/u, '');
+// Numbers, names in the language of the page, other names, and names without any letter.
+function groupOf(plain) {
+  if (!plain) return 3;
+  if (/^\p{N}/u.test(plain)) return 0;
+  return /^\p{Script=Arabic}/u.test(plain) === (language === 'ar') ? 1 : 2;
+}
+/** The items in the order of the alphabet, by the name that `nameOf` gives. */
+export function alphabetical(items, nameOf = ({ name }) => name) {
+  const named = Array.from(items, (item) => {
+    const name = nameOf(item) || '';
+    const plain = plainName(name);
+    return { item, name, plain, group: groupOf(plain) };
+  });
+  named.sort((a, b) => a.group - b.group || collator.compare(a.plain, b.plain) || collator.compare(a.name, b.name));
+  return named.map(({ item }) => item);
+}
+
 export function serverText(message) {
   const text = String(message || '').trim();
   for (const [pattern, translation] of SERVER_MESSAGES[language]) {

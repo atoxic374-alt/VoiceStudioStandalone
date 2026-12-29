@@ -2,7 +2,8 @@
 // the server tries again. The server keeps the list and sorts it, newest first.
 import { findClient, roomName, store, titleOf } from './core.js';
 import { formatDateTime, formatInterval, isolate, ltr, serverText, t } from './i18n.js';
-import { avatar, byId, chip, empty, fillSelect, h, renderList } from './ui.js';
+import { fillAccounts } from './menu.js';
+import { avatar, byId, chip, empty, h, renderList, withAccount } from './ui.js';
 
 const PAGE = 8;
 const MODES = { camera: 'cam', 'go-live': 'stream' };
@@ -35,12 +36,11 @@ export function drawMediaLog() {
   const all = store.mediaLog || [];
   const account = byId('mediaLogAccount');
   const onlyProblems = byId('mediaLogProblems').checked;
-  const names = [...new Set(all.map((entry) => entry.account))].sort();
-  fillSelect(account, [{ value: '', label: t('common.allAccounts') }, ...names.map((name) => ({ value: name, label: titleOf(name) }))], account.value);
+  fillAccounts(account, all);
   const entries = all.filter((entry) => (!account.value || entry.account === account.value) && (!onlyProblems || entry.outcome !== 'started'));
   renderList(byId('mediaLogList'), entries.slice(0, shown), {
     key: (entry) => entry.id,
-    signature: (entry) => JSON.stringify([entry, titleOf(entry.account), findClient(entry.account)?.avatar, roomName(entry.guildId, entry.channelId)]),
+    signature: (entry) => withAccount(entry) + roomName(entry.guildId, entry.channelId),
     render: outcomeRow,
     emptyNode: empty(!store.mediaLog ? t('common.loading') : onlyProblems ? t('mediaLog.noProblems') : t('mediaLog.none'), 'camera'),
   });

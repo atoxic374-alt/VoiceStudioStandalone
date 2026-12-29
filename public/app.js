@@ -3,6 +3,7 @@ import { initChooser } from './js/choose.js';
 import { emit, on, onlineClients, post, refresh, setLoginHandler, store } from './js/core.js';
 import { applyTranslations, getLanguage, ltr, serverText, setLanguage, t } from './js/i18n.js';
 import { connectLive, everythingSoon, keepFresh, loadAll } from './js/live.js';
+import { initMenus } from './js/menu.js';
 import { accounts } from './js/sections/accounts.js';
 import { activity } from './js/sections/activity.js';
 import { automation } from './js/sections/automation.js';
@@ -151,6 +152,7 @@ async function start() {
   for (const section of Object.values(sections)) section.init();
   on('render', drawShell);
   on('render', () => sections[current].render());
+  initMenus(); // After the sections: an open list shows what they have just filled in.
   byId('themeButton').addEventListener('click', toggleTheme);
   byId('languageButton').addEventListener('click', toggleLanguage);
   byId('logoutButton').addEventListener('click', (event) => withBusy(event.currentTarget, logOut));

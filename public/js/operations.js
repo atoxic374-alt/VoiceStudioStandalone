@@ -1,7 +1,7 @@
 // The window that follows an action account by account.
 import { logActivity } from './activity-log.js';
-import { api, on, post } from './core.js';
-import { count, formatDuration, serverText, t } from './i18n.js';
+import { api, on, post, titleOf } from './core.js';
+import { alphabetical, count, formatDuration, serverText, t } from './i18n.js';
 import { accountHeading, byId, errorText, h, icon, openDialog, renderList, toast } from './ui.js';
 
 const CLOSE_AFTER_MS = 1400;
@@ -51,7 +51,7 @@ function draw() {
 // run(update) does the work and returns `{ results }`; update(result) reports
 // one account early. Returns true when every account succeeded.
 export async function runOperation({ title, accounts, run, describe = describeResult }) {
-  const operation = { title, finished: false, error: '', rows: new Map(accounts.map((name) => [name, { tone: 'pending', text: t('operation.waiting') }])) };
+  const operation = { title, finished: false, error: '', rows: new Map(alphabetical(accounts, titleOf).map((name) => [name, { tone: 'pending', text: t('operation.waiting') }])) };
   const dialog = byId('operationDialog');
   const update = (result) => {
     operation.rows.set(result.name, describe(result));

@@ -1,7 +1,7 @@
 // A searchable list of choices with native check boxes or radio buttons.
 // The choice is kept here and not in the page, so live updates never change it.
-import { accountStatus, findClient } from './core.js';
-import { count, isolate, t } from './i18n.js';
+import { accountStatus, accountTitle, findClient } from './core.js';
+import { alphabetical, count, isolate, t } from './i18n.js';
 import { avatar, button, chip, empty, h, icon, nameLine, renderList } from './ui.js';
 
 let pickers = 0;
@@ -82,9 +82,9 @@ export function createPicker(root, { multiple = true, noun = 'account', label, e
 
 // The accounts of the studio as choices. `check` returns why one cannot be used.
 export function accountItems(clients, { check = () => '', subtitle = null, tags = () => [] } = {}) {
-  return clients.map((client) => {
+  return alphabetical(clients, accountTitle).map((client) => {
     const reason = client.id ? check(client) : t(`status.${accountStatus(client)}`);
-    const title = client.nickname || client.displayName || client.username || client.name;
+    const title = accountTitle(client);
     return {
       id: client.name,
       account: client.name,

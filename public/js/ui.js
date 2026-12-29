@@ -89,9 +89,12 @@ export function renderList(container, items, { key, signature = JSON.stringify, 
   }
 }
 
+/** The signature of a row that shows an account: a new name or picture draws it again. */
+export const withAccount = (row) => JSON.stringify([row, titleOf(row.account), findClient(row.account)?.avatar]);
+
 // After a language change every row has to be drawn again.
 export function forgetDrawn() {
-  for (const node of document.querySelectorAll('[data-key], select')) node.renderMark = '';
+  for (const node of document.querySelectorAll('[data-key]')) node.renderMark = '';
 }
 
 export function setText(node, text) {
@@ -162,13 +165,6 @@ export async function withBusy(node, action) {
     node.removeAttribute('aria-busy');
   }
 }
-// A number field with its unit beside it, as milliseconds.
-const UNIT_MS = { minutes: 60_000, hours: 3_600_000 };
-export const readInterval = (field, unit) => Math.round(Math.max(1, Number(field.value) || 0) * UNIT_MS[unit.value]);
-export function showInterval(field, unit, ms) {
-  unit.value = ms % UNIT_MS.hours ? 'minutes' : 'hours';
-  field.value = ms / UNIT_MS[unit.value];
-}
 
 export function setDisabled(node, disabled) {
   node.disabled = !!disabled || !!node.dataset.busy;
@@ -215,16 +211,4 @@ export function accountHeading(name) {
   const client = findClient(name);
   const title = titleOf(name);
   return [avatar(client, name), h('span', { class: 'row-text' }, h('strong', {}, nameLine(title)), title !== name && h('small', {}, nameLine(name)))];
-}
-
-export function fillSelect(select, options, value) {
-  const mark = JSON.stringify(options);
-  if (select.renderMark !== mark) {
-    const build = (item) => (item.options
-      ? h('optgroup', { label: item.label }, item.options.map(build))
-      : h('option', { value: item.value, disabled: !!item.disabled }, item.label));
-    select.replaceChildren(...options.map(build));
-    select.renderMark = mark;
-  }
-  if (select.value !== value) select.value = value;
 }
