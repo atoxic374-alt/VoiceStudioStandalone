@@ -203,6 +203,13 @@ function tick(node) {
   const left = Number(node.dataset.until) - Date.now();
   setText(node, left > 0 ? formatDuration(left) : node.dataset.done);
 }
+/** When the next account of a queue comes; nothing while one is at work. */
+export function drawNextTurn(node, { active, stopping, nextAt }) {
+  node.hidden = !active || stopping || !nextAt;
+  if (node.hidden || node.dataset.at === String(nextAt)) return;
+  node.dataset.at = nextAt;
+  node.replaceChildren(countdown(nextAt));
+}
 export function startCountdowns() {
   setInterval(() => { if (!document.hidden) document.querySelectorAll('[data-until]').forEach(tick); }, 1000);
 }

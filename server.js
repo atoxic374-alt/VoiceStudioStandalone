@@ -4872,6 +4872,7 @@ function removeAccount(name, source) {
   if (timedRoomAccountLocked(name)) detachTimedRoomAccount(name);
   stopTasksForAccount(name);
   if (leaveProfileRotations([name])) saveProfileRotations();
+  renameInProfileRun(name, null);
   playingSessions.delete(name);
   playingSafety.delete(name);
   persistPlayingSessions();
@@ -6013,6 +6014,7 @@ function renamePersistedAccount(oldName, newName) {
   profileNitroCache.delete(oldName.toLocaleLowerCase());
   profileNitroCache.delete(newName.toLocaleLowerCase());
   renameInProfileRotations(oldName, newName);
+  renameInProfileRun(oldName, newName);
   persistSessions();
   persistAutomationTasks();
   persistPlayingSessions();
@@ -6588,7 +6590,7 @@ const pendingServerJoins = new Set();
 // How joining went for each account. It is kept here because the person leaves the
 // page to finish a step in the Discord app, and phones pause a page in the background.
 const joinProcesses = new Map(); // lower-case account name -> its latest process
-let joinRun = null; // the accounts that join one after another: { id, active, stopping, guild, total, done, current }
+let joinRun = null; // the accounts that join one after another: { id, active, stopping, guild, total, done, current, nextAt, cooldownMs }
 let joinRunStop = null; // aborts the waits of the account that is joining now
 const inviteResolutionCache = new Map();
 const INVITE_CACHE_TTL_MS = Math.max(5000, Number(process.env.TS_INVITE_CACHE_TTL_MS || 45_000));
@@ -6809,6 +6811,22 @@ function pauseUnlessStopped(ms, signal) {
     const timer = setTimeout(() => finish(true), ms);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
+}
+// Where several accounts take turns, each waits this long after the one before it: without
+// it Discord sees many accounts do the same within seconds. The page can send another time.
+const ACCOUNT_COOLDOWN_MS = 10_000;
+const ACCOUNT_COOLDOWN_MAX_MS = 600_000;
+function cooldownMsOf(seconds) {
+  const given = typeof seconds === 'number' && Number.isFinite(seconds) ? seconds * 1000 : ACCOUNT_COOLDOWN_MS;
+  return Math.round(Math.min(ACCOUNT_COOLDOWN_MAX_MS, Math.max(0, given)));
+}
+/** The pause before the next account of a `run`. The page shows when it ends, and a stop ends it at once. */
+async function coolDown(run, changed, signal) {
+  if (!run.cooldownMs || run.stopping) return;
+  run.nextAt = Date.now() + run.cooldownMs;
+  changed();
+  await pauseUnlessStopped(run.cooldownMs, signal);
+  run.nextAt = null;
 }
 async function waitUntil(check, timeoutMs) {
   for (const deadline = Date.now() + timeoutMs; ;) {
@@ -7099,11 +7117,10 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
 // One after another and on the server: the page only follows the live events, so
 // it can be closed meanwhile. An account that Discord refuses does not stop the others,
 // however many there are; the owner can stop the run.
-const JOIN_PAUSE_MS = 2000;
-function startServerJoins(accountNames, { inviteCode, invite, context, postJoin }) {
+function startServerJoins(accountNames, { inviteCode, invite, context, postJoin, cooldownMs }) {
   const guild = { id: String(invite.guild.id), name: String(invite.guild.name || 'Discord server') };
   const wanted = wantedSteps(postJoin);
-  const run = { id: crypto.randomUUID(), active: true, stopping: false, guild, total: accountNames.length, done: 0, current: null };
+  const run = { id: crypto.randomUUID(), active: true, stopping: false, guild, total: accountNames.length, done: 0, current: null, nextAt: null, cooldownMs };
   const changed = () => emitLive('join.run', { run: { ...run } });
   joinRun = run;
   const stop = new AbortController();
@@ -7121,8 +7138,12 @@ function startServerJoins(accountNames, { inviteCode, invite, context, postJoin 
   const work = async () => {
     let requested = false;
     for (const { name: requestedName, identity } of queue) {
-      const name = currentIdentityName(identity) || requestedName;
-      if (requested && !run.stopping) await applyHumanStepPause(name, 'joinQueue', JOIN_PAUSE_MS, () => !run.stopping);
+      const nameNow = () => currentIdentityName(identity) || requestedName;
+      if (requested && joinOf(nameNow())) {
+        run.current = nameNow();
+        await coolDown(run, changed, stop.signal);
+      }
+      const name = nameNow();
       if (run.stopping) { recordJoinProcess(name, { status: 'stopped' }); continue; }
       if (!joinOf(name)) { run.done += 1; continue; } // The account was removed meanwhile.
       run.current = name;
@@ -7209,7 +7230,7 @@ app.post('/api/ts/join-server-bulk', async (req, res) => {
     if (!invite?.guild?.id) return fail(res, new Error('This invite does not point to a Discord server'), 400);
     if (invite.guild.features?.includes('INVITES_DISABLED')) return fail(res, new Error(INVITES_DISABLED_TEXT), 400);
     if (joinRun?.active) return fail(res, new Error('يعمل دخول سيرفر آخر الآن. انتظر انتهاءه أو أوقفه.'), 409);
-    return ok(res, { inviteCode, run: startServerJoins(accountNames, { inviteCode, invite, context, postJoin: req.body?.postJoin }) });
+    return ok(res, { inviteCode, run: startServerJoins(accountNames, { inviteCode, invite, context, postJoin: req.body?.postJoin, cooldownMs: cooldownMsOf(req.body?.cooldownSeconds) }) });
   }
   const concurrency = Math.max(1, Math.min(TS_JOIN_CONCURRENCY, Number(req.body?.concurrency || TS_JOIN_CONCURRENCY)));
   const results = await mapWithConcurrency(accountNames, concurrency, async (name) => {
@@ -8342,7 +8363,7 @@ app.get('/api/profile/status', (_req, res) => {
     nitro[key] = val;
   }
   const limits = Object.fromEntries(Object.entries(PROFILE_TEXTS).map(([field, { limit }]) => [field, limit]));
-  return ok(res, { nitro, texts: { limits, lists: profileTextLists, shortest: PROFILE_ROTATION_MIN_MS, rotations: publicProfileRotations() } });
+  return ok(res, { nitro, texts: { limits, lists: profileTextLists, shortest: PROFILE_ROTATION_MIN_MS, rotations: publicProfileRotations(), run: profileRun, results: profileRunResults } });
 });
 
 app.post('/api/profile/nitro/check', async (req, res) => {
@@ -8686,44 +8707,101 @@ async function setProfileText(name, field, text, identity, { quiet = false, guil
   }
 }
 
-app.post('/api/profile/texts/apply', async (req, res) => {
-  const { field, changes } = req.body || {};
-  if (!Object.hasOwn(PROFILE_TEXTS, String(field))) return fail(res, new Error('اختر النيكنيم أو البايو أو الستاتس'), 400);
+// --- Changing the texts of several accounts --------------------------------
+// One account after another and on the server: the page only follows the live events, so
+// it can be closed meanwhile. An account that Discord refuses does not stop the others.
+let profileRun = null; // the latest change: { id, active, stopping, fields, accounts, total, done, current, nextAt, cooldownMs }
+let profileRunStop = null; // ends the pause between two accounts
+let profileRunResults = []; // what became of each text of this change
+/** `wanted`: account → its texts, { field, text, guildId } each. */
+function startProfileRun(wanted, cooldownMs) {
+  const queue = [...wanted].map(([name, texts]) => ({ name, texts, identity: captureAccountIdentity(name) }));
+  const fields = Object.keys(PROFILE_TEXTS).filter((field) => queue.some(({ texts }) => texts.some((change) => change.field === field)));
+  const run = { id: crypto.randomUUID(), active: true, stopping: false, fields, accounts: queue.map(({ name }) => name), total: queue.length, done: 0, current: null, nextAt: null, cooldownMs };
+  const changed = () => emitLive('profile.text.run', { run: { ...run } });
+  const results = [];
+  const stop = new AbortController();
+  profileRun = run;
+  profileRunStop = stop;
+  profileRunResults = results;
+  changed();
+
+  const work = async () => {
+    for (const [index, { name, texts, identity }] of queue.entries()) {
+      const nameNow = () => (identity ? currentIdentityName(identity) : name);
+      if (index && nameNow()) {
+        run.current = nameNow();
+        await coolDown(run, changed, stop.signal);
+      }
+      if (run.stopping) return;
+      if (nameNow()) { // Otherwise the account was removed meanwhile.
+        run.current = nameNow();
+        changed();
+        for (const [step, { field, text, guildId }] of texts.entries()) {
+          if (step) await applyHumanStepPause(nameNow() || name, 'profileStep', 550);
+          results.push(await setProfileText(nameNow() || name, field, text, identity, { guildId }));
+        }
+      }
+      run.done += 1;
+    }
+  };
+  work().catch((error) => console.error('[profile] change failed:', redact(error?.message || error))).finally(() => {
+    Object.assign(run, { active: false, current: null, nextAt: null });
+    if (profileRunStop === stop) profileRunStop = null;
+    console.log(`[profile] ${fields.join(', ')}: ${results.filter((result) => result.ok).length} of ${results.length} texts changed, ${run.done} of ${run.total} accounts done`);
+    changed();
+  });
+  return run;
+}
+/** An account in the results gets its new name, or goes out of them when it is removed. */
+function renameInProfileRun(oldName, newName) {
+  if (!profileRun?.accounts.includes(oldName)) return;
+  profileRun.accounts = profileRun.accounts.flatMap((name) => (name !== oldName ? [name] : newName ? [newName] : []));
+  // The same list: a change that is running goes on adding to it.
+  const kept = profileRunResults.flatMap((result) => (result.account !== oldName ? [result] : newName ? [{ ...result, account: newName }] : []));
+  profileRunResults.splice(0, Infinity, ...kept);
+  emitLive('profile.text.run', { run: { ...profileRun }, results: profileRunResults });
+}
+app.post('/api/profile/texts/apply', (req, res) => {
   // An empty text removes what the account has, so a missing one is no change at all.
-  const wanted = new Map((Array.isArray(changes) ? changes : []).filter((change) => typeof change?.text === 'string')
-    .map(({ account, text, guildId }) => [String(account || '').trim(), { text: text.trim(), guildId: Object.hasOwn(SERVER_TEXTS, field) ? String(guildId || '') : '' }]));
-  const accounts = cleanAccounts([...wanted.keys()]);
+  const changes = (Array.isArray(req.body?.changes) ? req.body.changes : []).filter((change) => typeof change?.text === 'string').map((change) => {
+    const field = String(change.field);
+    return { account: String(change.account || '').trim(), field, text: change.text.trim(), guildId: Object.hasOwn(SERVER_TEXTS, field) ? String(change.guildId || '') : '' };
+  });
+  if (changes.some(({ field }) => !Object.hasOwn(PROFILE_TEXTS, field))) return fail(res, new Error('اختر النيكنيم أو البايو أو الستاتس'), 400);
+  const accounts = cleanAccounts(changes.map(({ account }) => account));
   if (!accounts.length) return fail(res, new Error('حدد حساباً واحداً على الأقل'), 400);
   // A nickname always belongs to a server.
-  if ([...wanted.values()].some(({ guildId }) => (guildId ? !/^\d+$/.test(guildId) : field === 'nickname'))) return fail(res, new Error('اختر السيرفر أولًا'), 400);
-
-  const results = [];
-  const identities = accounts.map((name) => captureAccountIdentity(name));
-  for (let i = 0; i < accounts.length; i += 1) {
-    const name = accounts[i];
-    const { text, guildId } = wanted.get(name);
-    results.push(await setProfileText(name, field, text, identities[i], { guildId }));
-    if (i < accounts.length - 1) await applyHumanStepPause(name, 'profileStep', 550);
+  if (changes.some(({ field, guildId }) => (guildId ? !/^\d+$/.test(guildId) : field === 'nickname'))) return fail(res, new Error('اختر السيرفر أولًا'), 400);
+  if (profileRun?.active) return fail(res, new Error('يعمل تغيير آخر الآن. انتظر انتهاءه أو أوقفه.'), 409);
+  // A text that is there twice counts once, the last one.
+  const textsOf = (name) => [...new Map(changes.filter(({ account }) => account === name).map(({ account, ...change }) => [change.field, change])).values()];
+  return ok(res, { run: startProfileRun(new Map(accounts.map((name) => [name, textsOf(name)])), cooldownMsOf(req.body?.cooldownSeconds)) });
+});
+app.post('/api/profile/texts/stop', (_req, res) => {
+  if (profileRun?.active) {
+    profileRun.stopping = true;
+    profileRunStop?.abort();
+    emitLive('profile.text.run', { run: { ...profileRun } });
   }
-  const summary = {
-    total: results.length,
-    ok: results.filter((r) => r.ok).length,
-    failed: results.filter((r) => !r.ok).length,
-  };
-  console.log(`[profile] ${field}: ${summary.ok} of ${summary.total} accounts changed`);
-  return ok(res, { results, summary });
+  return ok(res, { run: profileRun });
+});
+app.post('/api/profile/texts/clear', (_req, res) => {
+  if (!profileRun?.active) { profileRun = null; profileRunResults = []; }
+  return ok(res, { run: profileRun, results: profileRunResults });
 });
 
 // --- Rotation of bio and status --------------------------------------------
 // Gives each account another text every so often. The nickname is not in it: the owner
 // wants it to stay until it is changed by hand. The page sends the texts to take from.
 const PROFILE_ROTATION_FAILURES = 3; // in a row; then the account waits for the owner
-function cleanProfileRotation({ id, field, accounts, texts, intervalMs, randomOrder, nextAt, paused, first, had, problems, servers }) {
+function cleanProfileRotation({ id, field, accounts, texts, intervalMs, cooldownMs, randomOrder, nextAt, paused, first, had, problems, servers }) {
   const { limit } = PROFILE_TEXTS[field];
   return {
     id: String(id), field, accounts: cleanAccounts(accounts),
     texts: cleanProfileLines(texts).filter((text) => text.length <= limit).slice(0, PROFILE_LIST_MAX),
     intervalMs: Math.max(PROFILE_ROTATION_MIN_MS[field], taskIntervalMs(intervalMs, 3_600_000)),
+    cooldownMs: cooldownMsOf(cooldownMs / 1000), // between two accounts of one step
     randomOrder: randomOrder !== false, nextAt: Number(nextAt) || Date.now(), paused: paused === true,
     first: { ...first }, // account → the text that it gets before those from `texts`
     had: { ...had }, // account → the numbers of the texts it had in this round, the last one at the end
@@ -8846,7 +8924,8 @@ async function runProfileRotation(rotation) {
   if (names.length) announceProfileRotations();
   try {
     for (const [index, name] of names.entries()) {
-      if (index && !await applyHumanStepPause(name, 'profileStep', 550, isCurrent)) break;
+      if (index) await pauseUnlessStopped(rotation.cooldownMs);
+      if (!isCurrent()) break;
       if (isDue(name)) await changeByRotation(rotation, name);
     }
   } finally {
@@ -8859,7 +8938,7 @@ async function runProfileRotation(rotation) {
 }
 
 app.post('/api/profile/rotation/start', (req, res) => {
-  const { field, changes, texts, intervalMs, randomOrder } = req.body || {};
+  const { field, changes, texts, intervalMs, cooldownSeconds, randomOrder } = req.body || {};
   if (!Object.hasOwn(PROFILE_ROTATION_MIN_MS, String(field))) return fail(res, new Error('التدوير للبايو والستاتس فقط، والنيكنيم يبقى ثابتًا'), 400);
   const wanted = (Array.isArray(changes) ? changes : []).filter((change) => change?.account);
   const accounts = cleanAccounts(wanted.map(({ account }) => account));
@@ -8869,7 +8948,7 @@ app.post('/api/profile/rotation/start', (req, res) => {
   const first = Object.fromEntries(wanted.map(({ account, text }) => [String(account).trim(), cleanProfileLines([text])[0]])
     .filter(([, text]) => text && text.length <= PROFILE_TEXTS[field].limit));
   const servers = Object.fromEntries(wanted.filter(({ guildId }) => field === 'bio' && /^\d+$/.test(guildId)).map(({ account, guildId }) => [String(account).trim(), String(guildId)]));
-  const rotation = cleanProfileRotation({ id: crypto.randomUUID(), field, accounts, texts, intervalMs, randomOrder, first, servers });
+  const rotation = cleanProfileRotation({ id: crypto.randomUUID(), field, accounts, texts, intervalMs, cooldownMs: cooldownMsOf(cooldownSeconds), randomOrder, first, servers });
   if (rotation.texts.length < 2) return fail(res, new Error('التدوير يحتاج نصين مختلفين على الأقل'), 400);
   // An account is in one rotation of a kind; the new one replaces the old one.
   leaveProfileRotations(accounts, (other) => other.field === field);

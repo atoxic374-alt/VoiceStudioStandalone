@@ -92,6 +92,7 @@ const playingSoon = soon(loadPlaying, 400);
 const commandsSoon = soon(loadCommands, 100);
 const joinsSoon = soon(loadJoins, 100);
 const mediaLogSoon = soon(loadMediaLog, 1000);
+const profileSoon = soon(loadProfile, 400);
 
 export async function loadAll() {
   const results = await Promise.allSettled([loadLogin(), loadSnapshot(), loadTasks(), loadCatalog(), loadPlaying(), loadCommands(), loadProfile(), loadJoins(), store.mediaLog && loadMediaLog()]);
@@ -152,9 +153,20 @@ const handlers = {
     refresh();
   },
   'profile.tag.progress': (event) => emit('tag-progress', event),
+  'profile.text.run': ({ run, results }) => {
+    const { texts } = store;
+    const before = texts.run;
+    if (results) texts.results = results; else if (run.id !== before?.id) texts.results = [];
+    texts.run = run;
+    if (before?.active && before.id === run.id && !run.active) emit('texts-finished', run);
+    refresh();
+  },
   'profile.text.progress': (event) => {
-    emit('text-progress', event);
+    const { results } = store.texts;
+    const at = results.findIndex(({ account, field }) => account === event.account && field === event.field);
+    if (at < 0) results.push(event); else results[at] = event;
     if (event.status === 'done') snapshotSoon();
+    refresh();
   },
   'profile.text.list': (event) => { store.texts.lists[event.field] = event.list; refresh(); },
   'profile.rotations': ({ rotations, changed }) => {
@@ -211,7 +223,7 @@ export function connectLive() {
 }
 
 export function keepFresh() {
-  const reload = () => { if (!document.hidden) for (const loadSoon of [snapshotSoon, tasksSoon, playingSoon, commandsSoon, joinsSoon]) loadSoon(); };
+  const reload = () => { if (!document.hidden) for (const loadSoon of [snapshotSoon, tasksSoon, playingSoon, commandsSoon, joinsSoon, profileSoon]) loadSoon(); };
   setInterval(reload, 120_000);
   document.addEventListener('visibilitychange', reload);
 }

@@ -5,7 +5,7 @@ import { alphabetical, count, formatDuration, serverText, t } from './i18n.js';
 import { accountHeading, byId, errorText, h, icon, openDialog, renderList, toast } from './ui.js';
 
 const CLOSE_AFTER_MS = 1400;
-const TONE_ICONS = { success: 'check', error: 'alert', warn: 'clock', info: 'info' };
+const TONE_ICONS = { success: 'check', error: 'alert', warn: 'clock', idle: 'clock', info: 'info' };
 let current = null;
 
 // What a result means to a person. `warn` keeps the window open, because there
@@ -32,6 +32,11 @@ function toneOf(operation) {
   return [...operation.rows.values()].some((row) => row.tone === 'warn') ? 'warn' : 'success';
 }
 
+/** What became of one account. */
+export const resultRow = ({ name, tone, text }) => h('div', { class: `row operation-row is-${tone}` },
+  accountHeading(name),
+  h('span', { class: 'row-note' }, text),
+  tone === 'pending' ? h('span', { class: 'spinner', 'aria-hidden': 'true' }) : icon(TONE_ICONS[tone]));
 function draw() {
   const operation = current;
   if (!operation) return;
@@ -41,10 +46,7 @@ function draw() {
   byId('operationStatus').textContent = summaryText(operation);
   renderList(byId('operationRows'), [...operation.rows].map(([name, row]) => ({ name, ...row })), {
     key: (row) => row.name,
-    render: (row) => h('div', { class: `row operation-row is-${row.tone}` },
-      accountHeading(row.name),
-      h('span', { class: 'row-note' }, row.text),
-      row.tone === 'pending' ? h('span', { class: 'spinner', 'aria-hidden': 'true' }) : icon(TONE_ICONS[row.tone])),
+    render: resultRow,
   });
 }
 

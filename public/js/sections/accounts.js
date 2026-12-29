@@ -3,9 +3,10 @@ import { logActivity } from '../activity-log.js';
 import { findClient, on, onlineClients, post, refresh, store, titleOf } from '../core.js';
 import { count, isolate, list, serverText, t } from '../i18n.js';
 import { loadCatalog, loadJoins, loadSnapshot } from '../live.js';
+import { cooldownSeconds, drawCooldown, initCooldown } from '../menu.js';
 import { accountItems, createPicker } from '../picker.js';
 import { drawRemoval, initRemoval } from '../remove-accounts.js';
-import { avatar, byId, chip, countdown, empty, errorText, feedback, h, icon, nameLine, renderList, setDisabled, setText, showFailure, showMessage, toast, withAccount, withBusy } from '../ui.js';
+import { avatar, byId, chip, countdown, drawNextTurn, empty, errorText, feedback, h, icon, nameLine, renderList, setDisabled, setText, showFailure, showMessage, toast, withAccount, withBusy } from '../ui.js';
 
 const RESULTS_STAY_S = 180; // long enough to correct the tokens with the reasons in view
 let mode = 'one';
@@ -96,7 +97,7 @@ async function joinServer() {
   const postJoin = { acceptRules: byId('postJoinRules').checked, applyTag: byId('postJoinTag').checked };
   feedback(note, t('join.starting'), 'pending');
   try {
-    await post('/api/ts/join-server-bulk', { ...request, postJoin, background: true });
+    await post('/api/ts/join-server-bulk', { ...request, postJoin, cooldownSeconds: cooldownSeconds(), background: true });
     await loadJoins();
     feedback(note);
     accounts.render();
@@ -134,9 +135,10 @@ function drawRun() {
   byId('joinRun').hidden = !run;
   if (!run) return;
   const { text, tone } = run.active
-    ? { text: t(run.stopping ? 'join.stopping' : 'join.progress', { account: titleOf(run.current || ''), server: run.guild.name, index: run.done + 1, total: run.total }), tone: 'pending' }
+    ? { text: t(run.stopping ? 'join.stopping' : run.nextAt ? 'queue.next' : 'join.progress', { account: titleOf(run.current || ''), server: run.guild.name, index: run.done + 1, total: run.total }), tone: 'pending' }
     : runSummary(run);
   showMessage(byId('joinStatus'), text, tone);
+  drawNextTurn(byId('joinNext'), run);
   byId('joinBar').hidden = !run.active;
   byId('joinBar').max = run.total;
   byId('joinBar').value = run.done;
@@ -208,6 +210,7 @@ export const accounts = {
       this.render();
     });
     initRemoval();
+    initCooldown(byId('joinCooldown'));
     picker = createPicker(byId('joinAccounts'), { label: 'join.accounts', emptyText: 'common.noAccounts', onChange: () => this.render() });
     byId('joinForm').addEventListener('submit', (event) => {
       event.preventDefault();
@@ -240,6 +243,7 @@ export const accounts = {
     });
 
     picker.setItems(accountItems(store.clients));
+    drawCooldown(byId('joinCooldown'));
     const chosen = picker.value().length;
     setDisabled(byId('membershipButton'), !chosen);
     setDisabled(byId('joinServerButton'), !chosen || !!store.joinRun?.active);

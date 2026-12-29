@@ -144,6 +144,7 @@
               <p class="note" data-i18n="join.note"></p>
               <label class="field"><span data-i18n="join.invite"></span><input class="input" type="text" id="inviteInput" dir="ltr" inputmode="url" autocomplete="off" spellcheck="false" placeholder="discord.gg/…"></label>
               <div class="field"><span data-i18n="join.accounts"></span><div id="joinAccounts"></div></div>
+              <label class="field"><span data-i18n="queue.cooldown"></span><input class="input" type="number" id="joinCooldown" min="2" max="600" step="1" inputmode="numeric"></label>
               <fieldset class="checks">
                 <legend data-i18n="join.after"></legend>
                 <label class="check"><input type="checkbox" id="postJoinRules" checked aria-describedby="postJoinRulesNote"><span data-i18n="join.acceptRules"></span></label>
@@ -162,6 +163,7 @@
             <div class="stack" id="joinRun" hidden>
               <div class="run-line">
                 <p class="feedback" id="joinStatus" role="status"></p>
+                <span class="note" id="joinNext" hidden></span>
                 <button class="button danger" type="button" id="joinStopButton"><svg class="icon" aria-hidden="true"><use href="#i-stop"/></svg><span data-i18n="join.stop"></span></button>
               </div>
               <progress id="joinBar" value="0" max="1" data-i18n-label="join.title"></progress>
@@ -184,7 +186,10 @@
             </div>
             <div class="card">
               <div class="card-head"><h2 data-i18n="nickname.title"></h2></div>
-              <label class="field"><span data-i18n="nickname.place"></span><button class="input menu" type="button" id="nicknamePlace"></button></label>
+              <div class="field-row">
+                <label class="field"><span data-i18n="nickname.place"></span><button class="input menu" type="button" id="nicknamePlace"></button></label>
+                <label class="field"><span data-i18n="queue.cooldown"></span><input class="input" type="number" id="nicknameCooldown" min="2" max="600" step="1" inputmode="numeric"></label>
+              </div>
               <div class="tabs" role="group" data-i18n-label="nickname.tabs">
                 <button type="button" data-text-field="nickname" data-i18n="nickname.tab.nickname"></button>
                 <button type="button" data-text-field="bio" data-i18n="nickname.tab.bio"></button>
@@ -219,8 +224,20 @@
               <div class="actions">
                 <button class="button primary" type="button" id="nicknameApplyAll"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span></span></button>
                 <button class="button" type="button" id="nicknameApply"><svg class="icon" aria-hidden="true"><use href="#i-edit"/></svg><span></span></button>
-                <button class="button" type="button" id="nicknameUndo" hidden><svg class="icon" aria-hidden="true"><use href="#i-rotate"/></svg><span></span></button>
                 <button class="button ghost" type="button" id="nicknameRemove"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg><span></span></button>
+              </div>
+              <div class="stack" id="textRun" hidden>
+                <div class="run-line">
+                  <p class="feedback" id="textRunStatus" role="status"></p>
+                  <span class="note" id="textRunNext" hidden></span>
+                  <button class="button danger" type="button" id="textRunStop"><svg class="icon" aria-hidden="true"><use href="#i-stop"/></svg><span data-i18n="join.stop"></span></button>
+                </div>
+                <progress id="textRunBar" value="0" max="1" data-i18n-label="nickname.title"></progress>
+                <div class="rows rows-compact dialog-scroll" id="textRunRows"></div>
+                <div class="actions" id="textRunDone">
+                  <button class="button" type="button" id="textRunUndo"><svg class="icon" aria-hidden="true"><use href="#i-rotate"/></svg><span></span></button>
+                  <button class="button ghost" type="button" id="textRunClear" data-i18n="join.clear"></button>
+                </div>
               </div>
             </div>
             <div class="card">

@@ -9,7 +9,7 @@ const path = require('node:path');
 const app = require('./helpers/app');
 const { HumanBehaviorSimulator } = require('../humanBehaviorModule');
 const { FakeDiscord, discord, server, get, post, connect, atDiscord, join, until, eventsOf } = app;
-const { HUB, LOUNGE, GAMING, CHAT } = app.places;
+const { HUB, FRIENDS, LOUNGE, GAMING, CHAT } = app.places;
 const { clients, rotations, playingSessions } = server;
 
 const HOUR = 3_600_000;
@@ -23,7 +23,15 @@ async function onPage(name) {
   const { texts, serverTexts } = (await get('/api/dashboard/snapshot')).clients.find((client) => client.name === name);
   return { ...texts, nickname: serverTexts[HUB]?.nickname || '' };
 }
-const apply = (field, texts, guildId = field === 'nickname' ? HUB : '') => post('/api/profile/texts/apply', { field, changes: Object.entries(texts).map(([account, text]) => ({ account, text, guildId })) });
+/** Starts a change of the texts, by default without the pause between two accounts. */
+const change = (changes, more = {}) => post('/api/profile/texts/apply', { changes, cooldownSeconds: 0, ...more });
+const runNow = async () => { const { run, results } = (await get('/api/profile/status')).texts; return { run, results }; };
+const changed = () => until(async () => { const now = await runNow(); return !now.run.active && now; }, 'the end of the change');
+/** Changes one kind of text and waits until the queue is through. */
+async function apply(field, texts, guildId = field === 'nickname' ? HUB : '') {
+  const answer = await change(Object.entries(texts).map(([account, text]) => ({ account, field, text, guildId })));
+  return answer.run ? changed() : answer;
+}
 const requestsOf = (name) => discord.requests.filter((request) => request.user === name && request.method === 'PATCH');
 const savedFile = () => JSON.parse(fs.readFileSync(path.join(app.DATA_DIR, 'profile-texts.json'), 'utf8'));
 function answerOnce(matches, response) {
@@ -51,8 +59,8 @@ test('a nickname, a bio and a status reach Discord, each alone, and others see t
     ];
     const expected = onDiscord(name);
     for (const [field, text, endpoint, body] of steps) {
-      const { results, summary } = await apply(field, { [name]: text });
-      assert.deepEqual([results[0].ok, results[0].text, summary.ok], [true, text, 1], results[0].error);
+      const { results } = await apply(field, { [name]: text });
+      assert.deepEqual([results.length, results[0].ok, results[0].text], [1, true, text], results[0].error);
       expected[field] = text;
       assert.deepEqual(onDiscord(name), expected, 'the other two stay');
       const last = requestsOf(name).at(-1);
@@ -102,9 +110,9 @@ test('one account that Discord refuses does not stop the others, and the reason 
   answerOnce(({ user: name }) => name === 'captcha-d', () => json(400, { captcha_key: ['captcha-required'], captcha_sitekey: 'x', captcha_service: 'hcaptcha' }));
   answerOnce(({ user: name }) => name === 'ignored-e', () => json(200, { nick: null }));
   const names = ['fine-a', 'refused-b', 'limited-c', 'captcha-d', 'ignored-e', 'fine-f', 'not-connected'];
-  const { results, summary } = await apply('nickname', Object.fromEntries(names.map((name) => [name, `New ${name}`])));
+  const { run, results } = await apply('nickname', Object.fromEntries(names.map((name) => [name, `New ${name}`])));
   assert.deepEqual(results.map(({ account, ok }) => [account, ok]), [['fine-a', true], ['refused-b', false], ['limited-c', true], ['captcha-d', false], ['ignored-e', false], ['fine-f', true], ['not-connected', false]]);
-  assert.deepEqual([summary.ok, summary.failed], [3, 4]);
+  assert.deepEqual([run.done, run.total, run.fields], [7, 7, ['nickname']]);
   assert.equal(results[1].error, 'This name is not allowed');
   assert.equal(results[3].needsOwner, true);
   for (const name of ['fine-a', 'limited-c', 'fine-f']) assert.equal(onDiscord(name).nickname, `New ${name}`);
@@ -112,6 +120,81 @@ test('one account that Discord refuses does not stop the others, and the reason 
   // The page follows every account, and the token in Discord's answer never leaves the server.
   assert.ok(names.every((name) => eventsOf('profile.text.progress').some((event) => event.account === name && ['done', 'failed'].includes(event.status))));
   assert.doesNotMatch(JSON.stringify([results, eventsOf('profile.text.progress')]), /fake\.token/);
+});
+
+test('all three change account by account, a bio with Nitro only in the server', async () => {
+  discord.addUser('nitro', { guilds: [HUB, FRIENDS], premiumType: 2 });
+  connect('nitro', 'plain');
+  const client = async (name) => (await get('/api/dashboard/snapshot')).clients.find((item) => item.name === name);
+  assert.deepEqual([(await client('nitro')).serverBio, (await client('plain')).serverBio], [true, false]);
+  const from = discord.requests.length;
+  // The page sends one kind after the other; the queue still goes account by account.
+  await change([
+    { account: 'nitro', field: 'nickname', text: 'Majesty', guildId: HUB }, { account: 'plain', field: 'nickname', text: 'Only A', guildId: HUB },
+    { account: 'nitro', field: 'bio', text: 'Less is more', guildId: HUB }, { account: 'plain', field: 'bio', text: 'Carpe diem' },
+    { account: 'nitro', field: 'status', text: 'one', guildId: HUB }, { account: 'plain', field: 'status', text: 'two' },
+  ]);
+  const { run, results } = await changed();
+  assert.deepEqual(results.filter(({ ok }) => !ok), []);
+  assert.deepEqual([run.fields, run.done, results.length], [['nickname', 'bio', 'status'], 2, 6]);
+  assert.deepEqual(discord.requests.slice(from).filter(({ method }) => method === 'PATCH').map((request) => `${request.user} ${request.endpoint}`), [
+    `nitro /guilds/${HUB}/members/@me`, `nitro /guilds/${HUB}/members/@me`, 'nitro /users/@me/settings',
+    `plain /guilds/${HUB}/members/@me`, 'plain /users/@me/profile', 'plain /users/@me/settings',
+  ]);
+  assert.deepEqual([user('nitro').members.get(HUB), user('nitro').bio], [{ nick: 'Majesty', bio: 'Less is more' }, ''], 'the bio of all Discord stays');
+  assert.deepEqual(onDiscord('plain'), { nickname: 'Only A', bio: 'Carpe diem', status: 'two' });
+  assert.deepEqual((await client('nitro')).serverTexts, { [HUB]: { nickname: 'Majesty', bio: 'Less is more' } });
+  // Discord does not tell what a server showed before; from now on it is known.
+  const before = async (text) => (await apply('bio', { nitro: text }, HUB)).results[0].before;
+  assert.equal(results.find(({ account, field }) => account === 'nitro' && field === 'bio').before, undefined);
+  assert.equal(await before('Festina lente'), 'Less is more');
+
+  const [refused] = (await apply('bio', { plain: 'Only here' }, HUB)).results;
+  assert.equal(refused.ok, false, 'without Nitro there is no bio of a server');
+  assert.equal(onDiscord('plain').bio, 'Carpe diem');
+  assert.equal((await apply('nickname', { nitro: 'x' }, '123')).results[0].error, 'الحساب ليس عضوًا في هذا السيرفر');
+
+  // A rotation changes the bio in the same place.
+  const { rotations: all } = await post('/api/profile/rotation/start', {
+    field: 'bio', texts: ['first', 'second'], intervalMs: HOUR, cooldownSeconds: 0,
+    changes: [{ account: 'nitro', text: 'first', guildId: HUB }, { account: 'plain', text: 'second' }],
+  });
+  const { id, servers } = all.find(({ accounts }) => accounts.includes('nitro'));
+  assert.deepEqual(servers, { nitro: HUB });
+  await until(() => user('nitro').members.get(HUB).bio === 'first' && user('plain').bio === 'second', 'the first step');
+  assert.equal(user('nitro').bio, '');
+  await post('/api/profile/rotation/stop', { id });
+});
+
+test('the queue waits between two accounts, takes no second change, and can be stopped', async () => {
+  const names = ['queue-a', 'queue-b', 'queue-c'];
+  connect(...names);
+  const changes = names.map((account) => ({ account, field: 'status', text: `hello ${account}` }));
+  const at = {};
+  const note = ({ user: name, method }) => { if (method === 'PATCH') at[name] ??= Date.now(); };
+  discord.answers.push(note);
+  const { run } = await change(changes, { cooldownSeconds: 1 });
+  assert.deepEqual([run.active, run.total, run.cooldownMs], [true, 3, 1000]);
+  assert.equal((await change(changes)).status, 409, 'one change at a time');
+  const pause = await until(async () => { const now = await runNow(); return now.run.nextAt && now; }, 'the pause after the first account');
+  assert.deepEqual([pause.run.done, pause.run.current, pause.results.length], [1, 'queue-b', 1]);
+  assert.ok(pause.run.nextAt > Date.now() && pause.run.nextAt <= Date.now() + 1000);
+  await changed();
+  assert.deepEqual(names.map((name) => onDiscord(name).status), names.map((name) => `hello ${name}`));
+  for (const [first, second] of [names.slice(0, 2), names.slice(1)]) assert.ok(at[second] - at[first] >= 990, `${at[second] - at[first]} ms between ${first} and ${second}`);
+  discord.answers = discord.answers.filter((answer) => answer !== note);
+
+  // Without a time from the page it is ten seconds, and a stop does not wait them out.
+  const { run: usual } = await post('/api/profile/texts/apply', { changes: names.map((account) => ({ account, field: 'status', text: 'later' })) });
+  assert.equal(usual.cooldownMs, 10_000);
+  await until(async () => (await runNow()).run.nextAt, 'the long pause');
+  const began = Date.now();
+  await post('/api/profile/texts/stop');
+  const end = await changed();
+  assert.ok(Date.now() - began < 2000);
+  assert.deepEqual([end.run.done, end.results.length, names.map((name) => onDiscord(name).status)], [1, 1, ['later', 'hello queue-b', 'hello queue-c']]);
+  assert.deepEqual([eventsOf('profile.text.run').at(-1).run.active, (await post('/api/profile/texts/clear')).run], [false, null]);
+  assert.deepEqual(await runNow(), { run: null, results: [] });
 });
 
 test('the own list keeps new lines, says what it knows already, and survives a restart', async () => {
@@ -125,7 +208,7 @@ test('the own list keeps new lines, says what it knows already, and survives a r
 
 /** Starts a rotation and waits until its first step is over. */
 async function startRotation(field, accounts, texts, more = {}) {
-  const { rotations: all, error } = await post('/api/profile/rotation/start', { field, changes: accounts.map((account, index) => ({ account, text: texts[index] })), texts, intervalMs: HOUR, ...more });
+  const { rotations: all, error } = await post('/api/profile/rotation/start', { field, changes: accounts.map((account, index) => ({ account, text: texts[index] })), texts, intervalMs: HOUR, cooldownSeconds: 0, ...more });
   assert.ok(all, error);
   const { id } = all.find((rotation) => rotation.field === field && rotation.accounts.includes(accounts[0]));
   await until(async () => (await rotationNow(id)).nextAt > Date.now() + HOUR / 2, 'the first step');

@@ -219,7 +219,7 @@ describe('one account', { concurrency: 32 }, () => {
 });
 
 describe('several accounts', () => {
-  const start = (accounts, code) => post('/api/ts/join-server-bulk', { accounts, inviteUrl: `discord.gg/${code}`, postJoin: { acceptRules: true }, background: true });
+  const start = (accounts, code, cooldownSeconds = 0) => post('/api/ts/join-server-bulk', { accounts, inviteUrl: `discord.gg/${code}`, postJoin: { acceptRules: true }, cooldownSeconds, background: true });
   const finished = () => until(async () => { const { run, processes } = await get('/api/ts/joins'); return !run.active && { run, processes }; }, 'the end of the run', 30_000);
   const statuses = ({ run, processes }) => processes.filter(({ runId }) => runId === run.id).map(({ account, status }) => `${account}:${status}`);
 
@@ -249,6 +249,41 @@ describe('several accounts', () => {
     const end = await finished();
     assert.deepEqual([end.run.done, statuses(end)], [5, ['w1:failed', 'w2:failed', 'w3:failed', 'w4:failed', 'w5:done']]);
     assert.deepEqual(names.map(invitesUsed), [1, 1, 1, 1, 1], 'a refused account is not asked again');
+  });
+
+  test('wait between two accounts, but not after one that was inside already', async () => {
+    const guild = serverFor('turns');
+    await link('p1', 'p2', 'p3', 'p4');
+    discord.admit('p1', guild.id);
+    const at = {};
+    refuse('turns', () => { for (const name of ['p2', 'p3']) if (invitesUsed(name)) at[name] ??= Date.now(); });
+    const { run } = await start(['p1', 'p2', 'p3', 'p4'], 'turns', 1);
+    assert.equal(run.cooldownMs, 1000);
+    const pause = await until(async () => { const now = (await get('/api/ts/joins')).run; return now.nextAt && now; }, 'the first pause', 15_000);
+    assert.deepEqual([pause.done, pause.current], [2, 'p3']);
+    assert.ok(pause.nextAt > Date.now() && pause.nextAt <= Date.now() + 1000);
+    const end = await finished();
+    assert.deepEqual(statuses(end), ['p1:done', 'p2:done', 'p3:done', 'p4:done']);
+    assert.ok(at.p3 - at.p2 >= 990, `${at.p3 - at.p2} ms`);
+  });
+
+  test('wait ten seconds unless told otherwise, and a stop ends the wait', async () => {
+    serverFor('usual');
+    await link('u1', 'u2');
+    const { run } = await start(['u1', 'u2'], 'usual', undefined);
+    assert.equal(run.cooldownMs, 0);
+    await finished();
+    const { run: usual } = await post('/api/ts/join-server-bulk', { accounts: ['u1', 'u2'], inviteUrl: 'discord.gg/usual', background: true });
+    assert.equal(usual.cooldownMs, 10_000);
+    await finished();
+    serverFor('again');
+    await start(['u1', 'u2'], 'again', 60);
+    await until(async () => (await get('/api/ts/joins')).run.nextAt, 'the pause', 15_000);
+    const began = Date.now();
+    await post('/api/ts/joins/stop');
+    assert.deepEqual(statuses(await finished()), ['u1:done', 'u2:stopped']);
+    assert.ok(Date.now() - began < 2000);
+    assert.equal(requestsOf('u2', 'POST', /^\/invites\/again/).length, 0);
   });
 
   test('a stop cuts the wait of an account that Discord limited', async () => {

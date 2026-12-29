@@ -107,7 +107,7 @@ describe('accounts and their tokens', { concurrency: 32 }, () => {
     discord.addInvite('owls', OWLS);
     await linkNew('dies-first', 'joins-a', 'dies-waiting', 'joins-b');
     killToken('dies-first'); // this one would look the invite up for all
-    const { success, error } = await post('/api/ts/join-server-bulk', { inviteUrl: 'https://discord.gg/owls', accounts: ['dies-first', 'joins-a', 'dies-waiting', 'joins-b'], background: true });
+    const { success, error } = await post('/api/ts/join-server-bulk', { inviteUrl: 'https://discord.gg/owls', accounts: ['dies-first', 'joins-a', 'dies-waiting', 'joins-b'], cooldownSeconds: 0, background: true });
     assert.equal(success, true, error);
     killToken('dies-waiting');
     closeWith4004('dies-waiting');

@@ -4,7 +4,7 @@ import { logActivity } from './activity-log.js';
 import { findClient, isOnline, post, profileText, refresh, store, titleOf } from './core.js';
 import { alphabetical, count, formatInterval, list, serverText, t } from './i18n.js';
 import { loadProfile } from './live.js';
-import { fillUnits, readInterval } from './menu.js';
+import { cooldownSeconds, fillUnits, readInterval } from './menu.js';
 import { avatar, button, byId, chip, confirmAction, countdown, errorText, feedback, h, icon, iconButton, renderList, setDisabled, setText, showFailure, withBusy } from './ui.js';
 
 const PREVIEW = 8;
@@ -28,7 +28,7 @@ async function start() {
   const { field, accounts, changes, texts } = source;
   const title = t(`rotation.start.${field}`);
   const intervalMs = readInterval(byId('rotationInterval'), byId('rotationUnit'));
-  if (!await ask('/api/profile/rotation/start', { field, changes, texts, intervalMs, randomOrder: byId('rotationRandom').checked }, title)) return;
+  if (!await ask('/api/profile/rotation/start', { field, changes, texts, intervalMs, cooldownSeconds: cooldownSeconds(), randomOrder: byId('rotationRandom').checked }, title)) return;
   const text = t('rotation.started', { accounts: count(accounts.length, 'account'), interval: formatInterval(intervalMs) });
   feedback(byId('rotationFeedback'), text, 'success');
   logActivity({ title, detail: text, tone: 'success' });

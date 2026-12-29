@@ -1,7 +1,7 @@
 // The menus of the page. A menu is a button with the class `menu`: it shows what is
 // chosen, keeps it in `value` and sends 'input' after a choice. Its list belongs to
 // the page, so it looks the same in every browser and on every phone.
-import { on, titleOf } from './core.js';
+import { on, readStorage, titleOf, writeStorage } from './core.js';
 import { alphabetical, plainName, t } from './i18n.js';
 import { byId, h, icon, nameLine, renderList } from './ui.js';
 
@@ -32,6 +32,18 @@ export function fillFilter(menu, everything, options) {
 export function fillAccounts(menu, entries) {
   const names = [...new Set(entries.map(({ account }) => account).filter(Boolean))];
   fillFilter(menu, t('common.allAccounts'), names.map((name) => ({ value: name, label: titleOf(name) })));
+}
+
+// The pause between one account and the next, one setting for all queues. This browser
+// remembers it, and a queue that has started keeps the one it got.
+const COOLDOWN_KEY = 'account-cooldown';
+const COOLDOWN_S = { usual: 10, least: 2, most: 600 };
+export const cooldownSeconds = () => Math.min(COOLDOWN_S.most, Math.max(COOLDOWN_S.least, Math.round(Number(readStorage(COOLDOWN_KEY, 0))) || COOLDOWN_S.usual));
+export function initCooldown(field) {
+  field.addEventListener('input', () => writeStorage(COOLDOWN_KEY, Number(field.value) || 0));
+}
+export function drawCooldown(field) {
+  if (document.activeElement !== field) field.value = cooldownSeconds();
 }
 
 // A number field with its unit beside it, as milliseconds.

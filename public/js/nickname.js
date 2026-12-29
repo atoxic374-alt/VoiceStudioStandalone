@@ -2,18 +2,18 @@
 // status, all at once or one of them. The three work alike and each has a list of its own.
 // The rows show what every account gets, and exactly that is sent: the server makes nothing up.
 import { findClient, guildList, on, post, profileText, readStorage, refresh, store, titleOf, writeStorage } from './core.js';
-import { count, isolate, list, serverText, t } from './i18n.js';
-import { loadSnapshot } from './live.js';
-import { fillMenu } from './menu.js';
-import { runOperation } from './operations.js';
+import { count, t } from './i18n.js';
+import { drawCooldown, fillMenu, initCooldown } from './menu.js';
 import { createPicker } from './picker.js';
 import { KINDS, quotesOf, suggestTexts } from './profile-ideas.js';
 import { rotationOf } from './profile-rotation.js';
+import { drawRun, initRun, startRun } from './profile-run.js';
 import { guildOptions } from './sections/voice.js';
 import { avatar, byId, confirmAction, empty, errorText, feedback, h, iconButton, nameLine, renderList, setDisabled, setText, showFailure, withBusy } from './ui.js';
 
 const FIELDS = ['nickname', 'bio', 'status'];
 const KINDS_KEY = 'profile-kinds';
+const PLACE_KEY = 'profile-place';
 const state = Object.fromEntries(FIELDS.map((name) => [name, {
   root: null,
   picker: null, // the owner's own list
@@ -22,13 +22,13 @@ const state = Object.fromEntries(FIELDS.map((name) => [name, {
   typed: new Set(), // the accounts whose text was written by hand
   kinds: KINDS, // which quotes a bio or a status is taken from when nothing is ticked
   source: '', // what they were taken from when the texts were dealt out
-  replaced: new Map(), // account → what the last change took away, as a change that puts it back
 }]));
 let field = FIELDS[0];
 let accounts = [];
 
 const IN_ROOM = 'room'; // for each account the server whose room it is in now
-let place = IN_ROOM; // or the id of a server
+let chosenPlace = IN_ROOM; // or the id of a server; this browser remembers it
+let place = IN_ROOM; // the same as long as an account is in that server
 let servers = new Map(); // id → server
 
 const tabs = () => document.querySelectorAll('[data-text-field]');
@@ -77,10 +77,10 @@ function another(name) {
   refresh();
 }
 const changesOf = (kind) => reachable(kind)
-  .map((account) => ({ account, text: (state[kind].texts.get(account) || '').trim(), guildId: whereOf(kind, account) }))
+  .map((account) => ({ account, field: kind, text: (state[kind].texts.get(account) || '').trim(), guildId: whereOf(kind, account) }))
   .filter(({ account, text }) => text && text !== textNow(kind, account));
 /** All three together, only for the accounts that are in the chosen server. */
-const allChanges = () => FIELDS.map((kind) => [kind, changesOf(kind).filter(({ account }) => serverOf(account))]).filter(([, wanted]) => wanted.length);
+const allChanges = () => FIELDS.flatMap((kind) => changesOf(kind).filter(({ account }) => serverOf(account)));
 
 /** What a rotation starts with: the texts of the rows, and all those that it takes from later. */
 export function rotationSource() {
@@ -130,79 +130,19 @@ function accountRow(name) {
 }
 
 // --- Changing the accounts -------------------------------------------------
-function describe(result) {
-  if (result?.ok) return { tone: 'success', text: result.text ? isolate(result.text) : t('nickname.removed') };
-  if (result?.error) return { tone: 'error', text: serverText(result.error) };
-  return { tone: 'pending', text: serverText(result?.message) || t('nickname.running') };
-}
-/** One account: its new text, or with several kinds what has changed and what has not. */
-function describeAll(answers) {
-  const all = [...answers].map(([kind, result]) => ({ what: t(`nickname.tab.${kind}`), ...describe(result) }));
-  if (all.length === 1) return all[0];
-  const changed = all.filter(({ tone }) => tone === 'success');
-  const failed = all.filter(({ tone }) => tone === 'error');
-  const open = all.find(({ tone }) => tone === 'pending');
-  return {
-    tone: open ? 'pending' : failed.length ? 'error' : 'success',
-    text: [
-      changed.length && t('nickname.changed', { what: list(changed.map(({ what }) => what)) }),
-      ...failed.map(({ what, text }) => `${what}: ${text}`),
-      open?.text,
-    ].filter(Boolean).join(' — '),
-  };
-}
-const isFinal = (result) => !!(result?.ok || result?.error);
-/** Sends one kind after the other. `parts` are [kind, its changes]; returns [kind, the answers that say it is changed]. */
-async function send(title, parts) {
-  const answers = new Map(); // account → kind → the last answer
-  for (const [kind, wanted] of parts) for (const { account } of wanted) answers.set(account, (answers.get(account) || new Map()).set(kind, null));
-  await runOperation({
-    title,
-    accounts: [...answers.keys()],
-    describe: ({ name }) => describeAll(answers.get(name)),
-    run: async (update) => {
-      const show = (result) => {
-        const own = answers.get(result.account);
-        if (!own?.has(result.field)) return;
-        if (isFinal(own.get(result.field)) && !isFinal(result)) return; // It arrived late.
-        own.set(result.field, result);
-        update({ name: result.account });
-      };
-      const stop = on('text-progress', show);
-      try {
-        for (const [kind, wanted] of parts) {
-          try {
-            (await post('/api/profile/texts/apply', { field: kind, changes: wanted })).results.forEach(show);
-          } catch (error) { // The other kinds are sent all the same.
-            for (const { account } of wanted) if (!isFinal(answers.get(account).get(kind))) show({ account, field: kind, error: errorText(error) });
-          }
-        }
-      } finally { stop(); }
-    },
-  });
-  loadSnapshot().catch(() => {}); // The names of the accounts are on the whole page.
-  return parts.map(([kind, wanted]) => [kind, wanted.map(({ account }) => answers.get(account).get(kind)).filter((result) => result?.ok)]);
-}
-async function change(title, parts) {
-  for (const [kind, done] of await send(title, parts)) {
-    // Discord may have tidied a text up; the row then shows what became of it.
-    for (const { account, text } of done) if (text) state[kind].texts.set(account, text);
-    // Without knowing what was there before, there is nothing to put back.
-    const before = done.filter((result) => result.before !== undefined && result.before !== result.text);
-    if (before.length) state[kind].replaced = new Map(before.map(({ account, before: text, guildId = '' }) => [account, { account, text, guildId }]));
-  }
-}
-async function putBack() {
-  const { replaced } = state[field];
-  const [[, done]] = await send(t('nickname.undoing'), [[field, [...replaced.values()]]]);
-  for (const { account } of done) replaced.delete(account); // The others can be tried again.
-}
 async function remove() {
   const kind = field;
-  const wanted = reachable(kind).map((account) => ({ account, text: '', guildId: whereOf(kind, account) }));
-  const title = t(`nickname.remove.${kind}`);
+  const wanted = reachable(kind).map((account) => ({ account, field: kind, text: '', guildId: whereOf(kind, account) }));
   const text = t(`nickname.removeText.${kind}`, { count: count(wanted.length, 'account') });
-  if (await confirmAction({ title, text, action: t('nickname.removeNow') })) await change(title, [[kind, wanted]]);
+  if (await confirmAction({ title: t(`nickname.remove.${kind}`), text, action: t('nickname.removeNow') })) await startRun(wanted);
+}
+// Discord may have tidied a text up; the row then shows what became of it. After the way
+// back it keeps the text that was taken away.
+function showTidied() {
+  for (const { ok, account, field: kind, text, before } of store.texts.results) {
+    const { texts } = state[kind];
+    if (ok && text && texts.has(account) && texts.get(account).trim() !== before) texts.set(account, text);
+  }
 }
 
 // --- The owner's own list --------------------------------------------------
@@ -254,6 +194,7 @@ function chooseKinds() {
 }
 
 export function initNickname() {
+  chosenPlace = readStorage(PLACE_KEY, IN_ROOM);
   const saved = readStorage(KINDS_KEY, null) || {};
   for (const name of FIELDS) {
     const root = h('div');
@@ -266,22 +207,24 @@ export function initNickname() {
   for (const tab of tabs()) {
     tab.addEventListener('click', () => { field = tab.dataset.textField; feedback(byId('nicknameFeedback')); refresh(); });
   }
-  byId('nicknamePlace').addEventListener('input', (event) => { place = event.target.value; refresh(); });
+  byId('nicknamePlace').addEventListener('input', (event) => { chosenPlace = event.target.value; writeStorage(PLACE_KEY, chosenPlace); refresh(); });
   byId('nicknameAdd').addEventListener('input', (event) => { state[field].adding = event.target.value; });
   byId('nicknameKinds').addEventListener('input', chooseKinds);
   byId('nicknameShuffle').addEventListener('click', () => { fillIn(field, { again: true }); refresh(); });
   const press = (id, action) => byId(id).addEventListener('click', (event) => withBusy(event.currentTarget, action).finally(refresh));
   press('nicknameAddButton', addToList);
   press('nicknameDelete', deleteFromList);
-  press('nicknameApplyAll', () => change(t('nickname.applyAll'), allChanges()));
-  press('nicknameApply', () => change(t(`nickname.apply.${field}`), [[field, changesOf(field)]]));
-  press('nicknameUndo', putBack);
+  press('nicknameApplyAll', () => startRun(allChanges()));
+  press('nicknameApply', () => startRun(changesOf(field)));
   press('nicknameRemove', remove);
+  initCooldown(byId('nicknameCooldown'));
+  initRun();
+  on('texts-finished', showTidied);
 }
 
 function drawPlace() {
   servers = new Map(guildList().map((guild) => [guild.id, guild]));
-  if (place !== IN_ROOM && !servers.has(place)) place = IN_ROOM;
+  place = servers.has(chosenPlace) ? chosenPlace : IN_ROOM;
   const useful = [...servers.values()].filter((guild) => guild.id === place || !accounts.length || accounts.some((name) => guild.accounts.has(name)));
   fillMenu(byId('nicknamePlace'), [
     { value: IN_ROOM, label: t('nickname.place.room') },
@@ -300,6 +243,7 @@ export function drawNickname(chosen) {
   const { limits, lists } = store.texts;
   for (const tab of tabs()) tab.setAttribute('aria-pressed', String(tab.dataset.textField === field));
   drawPlace();
+  drawCooldown(byId('nicknameCooldown'));
   setText(byId('nicknameNote'), t(`nickname.note.${field}`, { limit: limits[field] || '…' }));
 
   // The other two are kept up to date as well, for the button that changes all three.
@@ -339,13 +283,13 @@ export function drawNickname(chosen) {
   setDisabled(byId('nicknameShuffle'), !reachable(field).length);
 
   const label = (action, number) => (number ? `${action} (${count(number, 'account')})` : action);
-  const together = new Set(allChanges().flatMap(([, wanted]) => wanted.map(({ account }) => account))).size;
+  const together = new Set(allChanges().map(({ account }) => account)).size;
+  const running = !!store.texts.run?.active; // One change at a time.
   setText(byId('nicknameApplyAll').lastElementChild, label(t('nickname.applyAll'), together));
-  setDisabled(byId('nicknameApplyAll'), !together);
+  setDisabled(byId('nicknameApplyAll'), running || !together);
   setText(byId('nicknameApply').lastElementChild, label(t(`nickname.apply.${field}`), ready));
-  setDisabled(byId('nicknameApply'), !ready);
-  byId('nicknameUndo').hidden = !own.replaced.size;
-  setText(byId('nicknameUndo').lastElementChild, t('nickname.undo', { count: count(own.replaced.size, 'account') }));
+  setDisabled(byId('nicknameApply'), running || !ready);
   setText(byId('nicknameRemove').lastElementChild, t(`nickname.remove.${field}`));
-  setDisabled(byId('nicknameRemove'), !reachable(field).length);
+  setDisabled(byId('nicknameRemove'), running || !reachable(field).length);
+  drawRun();
 }
