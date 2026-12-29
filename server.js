@@ -2583,7 +2583,7 @@ async function runCommandTrial(trial, { connectedAt }, channel) {
   const step = (key, { ok, detail = null, afterMs = null }) => {
     seen[key] = ok;
     trial.steps.push({ key, ok, afterMs, detail: detail && redact(detail).slice(0, 300) });
-    if (isCurrent()) emitLive('command.trial', { trial });
+    if (isCurrent()) emitLive('command.trial'); // the page asks for it, if it may see it
   };
   let triedAt = 0; // when the command was written, or refused because of the token
   let left = null;
@@ -2639,7 +2639,7 @@ async function runCommandTrial(trial, { connectedAt }, channel) {
       : seen.before && seen.after ? 'fine' : 'open';
     const { id: _id, ...told } = trial;
     console.log(`[command-trial] ${JSON.stringify({ ...told, connectedForSeconds: Math.round((trial.at - connectedAt) / 1000) })}`);
-    if (isCurrent()) emitLive('command.trial', { trial });
+    if (isCurrent()) emitLive('command.trial');
   }
 }
 
@@ -6398,11 +6398,12 @@ app.get('/api/storage/status', (_req, res) => {
   return ok(res, { dataDir: DATA_DIR, accountFile, savedAccounts: savedAccountRecords.size, connectedAccounts: clients.size, files });
 });
 // The backup holds every account, and an account that is removed does not come back. So
-// both ask each time for a password of their own. It is only in the settings of the
-// server, because others can read the code. The right one opens what it was asked for
-// during some minutes, in this browser only.
+// both ask each time for a password of their own, and so does the trial of a command. It
+// is only in the settings of the server, because others can read the code. The right one
+// opens what it was asked for during some minutes, in this browser only.
 const BACKUP_COOKIE = 'voice_studio_backup';
 const REMOVAL_COOKIE = 'voice_studio_removal';
+const TRIAL_COOKIE = 'voice_studio_trial';
 const PASSWORD_OPEN_MS = 10 * 60 * 1000;
 const openedByPassword = new Map(); // the cookie's name and the hash of its value -> until when
 const openingKey = (cookie, value) => `${cookie}:${hashSecret(value)}`;
@@ -6476,8 +6477,13 @@ app.get('/api/events', (req, res) => {
 });
 app.get('/api/accounts/health', (_req, res) => ok(res, { accounts: [...clients.entries()].map(([name, entry]) => accountHealth(name, entry)) }));
 app.get('/api/discord/clients', (_req, res) => ok(res, { clients: buildClientSnapshots() }));
-app.get('/api/discord/commands', (_req, res) => ok(res, { settings: commandSettings(), timedRoom: timedRoomSnapshot(), recent: recentCommands, trial: commandTrial }));
+app.get('/api/discord/commands', (req, res) => ok(res, { settings: commandSettings(), timedRoom: timedRoomSnapshot(), recent: recentCommands, trial: req.authRole === 'owner' ? commandTrial : null }));
+app.post('/api/discord/commands/trial/open', (req, res) => {
+  if (openByPassword(req, res, TRIAL_COOKIE)) ok(res, { openForMs: PASSWORD_OPEN_MS });
+});
 app.post('/api/discord/commands/trial', (req, res) => {
+  if (req.authRole !== 'owner') return fail(res, new Error('Owner access required'), 403);
+  if (!isOpenByPassword(req, TRIAL_COOKIE)) return fail(res, new Error('Enter the password for Control first'), 403);
   const account = String(req.body?.account || '').trim();
   const byHand = req.body?.byHand === true;
   const command = byHand ? null : String(req.body?.command || '').trim().slice(0, 500);

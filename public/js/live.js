@@ -122,7 +122,7 @@ const handlers = {
   'operation.completed': (event) => { if (event.operationId) emit('state-completed', event); snapshotSoon(); tasksSoon(); },
   'command.started': commandsSoon,
   'command.finished': (event) => { commandsSoon(); snapshotSoon(); emit('command', event.record); },
-  'command.trial': ({ trial }) => { store.commands.trial = trial; refresh(); },
+  'command.trial': commandsSoon,
   'timed-room.updated': commandsSoon,
   'media.outcome': () => { if (store.mediaLog) mediaLogSoon(); },
   'watchdog.repair': noteRepair,
