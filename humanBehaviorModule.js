@@ -177,19 +177,6 @@ async function writeTextPrivate(filePath, text) {
   await fs.promises.rename(tmpPath, filePath);
 }
 
-/** The Cookie header a request of this account sends, built from the cookies in its stored context. */
-function cookieHeaderOf(ctx) {
-  const parts = [];
-  if (ctx?.cookies?.__dcfduid) parts.push(`__dcfduid=${ctx.cookies.__dcfduid}`);
-  if (ctx?.cookies?.__sdcfduid) parts.push(`__sdcfduid=${ctx.cookies.__sdcfduid}`);
-  if (ctx?.cookies?.extra && typeof ctx.cookies.extra === 'object') {
-    for (const [k, v] of Object.entries(ctx.cookies.extra)) {
-      if (k && v !== undefined && v !== null && String(v) !== '') parts.push(`${k}=${v}`);
-    }
-  }
-  return parts.length > 0 ? parts.join('; ') : (ctx?.cookies?.rawHeader || '');
-}
-
 /**
  * توزيع لوغاريتمي طبيعي (Log-Normal) لمحاكاة التباطؤ البشري الطبيعي وتجنب القيم السالبة أو الثابتة
  */
@@ -213,65 +200,6 @@ function logNormalDelay(baseMs, sigma = 0.35, minMs = 200, maxMs = 900000) {
     if (value >= lo && value <= hi) return Math.round(value);
   }
   return Math.round(clamp(Math.exp(mu + s * standardNormal()), lo, hi));
-}
-
-/**
- * Reads the Discord cookies from a fetch response. Discord sets them on its
- * first answers, and a real browser keeps sending them afterwards.
- */
-function cookiesFromResponse(response) {
-  const lines = typeof response?.headers?.getSetCookie === 'function' ? response.headers.getSetCookie() : [];
-  const found = {};
-  for (const line of lines) {
-    const match = /^(__dcfduid|__sdcfduid)=([^;]*)/.exec(String(line || ''));
-    // A real Discord cookie is short; a longer value is not stored.
-    if (match && match[2] && match[2].length <= 512) found[match[1]] = match[2];
-  }
-  return found;
-}
-
-/**
- * Headers of a browser loading the Discord web page (a document navigation). Only
- * the browser profiles use them: how the desktop client loads that page is not
- * verified, so its page load is not simulated.
- */
-function buildPageHeadersForProfile(profile) {
-  const p = profile || PROFILE_CATALOG[0];
-  return {
-    'User-Agent': p.browserUserAgent,
-    accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-    'accept-language': buildAcceptLanguage(p.locale || 'en-US'),
-    'sec-fetch-dest': 'document',
-    'sec-fetch-mode': 'navigate',
-    'sec-fetch-site': 'none',
-    'sec-fetch-user': '?1',
-    'upgrade-insecure-requests': '1',
-    ...buildSecChUaHeaders(p),
-  };
-}
-
-/**
- * Gets the cookies that Discord sets when its web page is loaded. Discord sets
- * __dcfduid and __sdcfduid on that page, not on API answers, so an account that
- * has none yet loads the page once before its first API call. Returns only the
- * cookies Discord actually sent (possibly none); a failure is not an error here.
- */
-async function fetchDiscordWebCookies(profile, options = {}) {
-  // Not simulated for the desktop profile: its page load is not verified (see buildPageHeadersForProfile).
-  if (String(profile?.browser || '').toLowerCase() === 'discord client') return {};
-  const fetchImpl = options.fetchImpl || fetch;
-  try {
-    const response = await fetchImpl('https://discord.com/login', {
-      method: 'GET',
-      headers: buildPageHeadersForProfile(profile),
-      // Read the answer that sets the cookies, not the page it redirects to.
-      redirect: 'manual',
-      signal: AbortSignal.timeout(options.timeoutMs || 10000),
-    });
-    return cookiesFromResponse(response);
-  } catch {
-    return {};
-  }
 }
 
 /**
@@ -454,11 +382,6 @@ class AccountSessionContextStore {
       options.contextFilePath ||
       path.join(path.dirname(baseProfilePath), 'account-session-contexts.json');
     this.contexts = {};
-    // Runtime only, never saved: the refresh of an account in progress, by account key.
-    this.refreshing = new Map();
-    // session_id of each account, in memory only: a new process opens a new Gateway session.
-    this.sessionIds = new Map();
-    this.stats = { cookieUpdates: 0 };
     this._dirty = false;
     this._writeQueued = false;
     this._writing = Promise.resolve();
@@ -479,9 +402,13 @@ class AccountSessionContextStore {
         const { updatedAt, ...legacy } = parsed;
         this.contexts = legacy;
       }
-      // Older versions saved session_id here; it is not used after a restart, so it is dropped.
+      // Discord cookies and session ids are no longer stored: older files are stripped of them.
       for (const ctx of Object.values(this.contexts)) {
-        if (ctx && typeof ctx === 'object') delete ctx.sessionId;
+        if (ctx && typeof ctx === 'object') {
+          delete ctx.sessionId;
+          delete ctx.cookies;
+          delete ctx.revision;
+        }
       }
     } catch {
       this.contexts = {};
@@ -533,69 +460,6 @@ class AccountSessionContextStore {
   }
 
   /**
-   * Starts `work` for this account, unless a refresh of it is already running: then
-   * that one's promise is returned. The promise is removed as soon as it settles.
-   */
-  beginRefresh(accountKey, work) {
-    const key = accountStoreKey(accountKey);
-    const running = this.refreshing.get(key);
-    if (running) return running;
-    const promise = (async () => {
-      try {
-        return await work();
-      } finally {
-        this.refreshing.delete(key);
-      }
-    })();
-    this.refreshing.set(key, promise);
-    return promise;
-  }
-
-  /** Resolves once the refresh of this account in progress, if any, has ended. Never rejects. */
-  waitForRefresh(accountKey) {
-    const running = this.refreshing.get(accountStoreKey(accountKey));
-    return running ? running.then(() => undefined, () => undefined) : Promise.resolve();
-  }
-
-  /**
-   * Sets the account's session_id in memory. `null` clears it, as the library does when
-   * Discord ends the Gateway session. It is never written to the file.
-   */
-  setSessionId(accountKey, sessionId) {
-    const k = accountStoreKey(accountKey);
-    const next = sessionId ? String(sessionId).trim() : '';
-    if ((this.sessionIds.get(k) || '') === next) return;
-    if (next) this.sessionIds.set(k, next); else this.sessionIds.delete(k);
-    const ctx = this.getOrCreateContext(accountKey);
-    ctx.revision = (ctx.revision || 0) + 1;
-    ctx.updatedAt = new Date().toISOString();
-    this._save();
-  }
-
-  /**
-   * Stores the cookies whose values are new or changed. Returns the names that changed:
-   * an answer that repeats the same cookies changes nothing, writes nothing.
-   */
-  applyCookies(accountKey, found) {
-    const current = this.getOrCreateContext(accountKey).cookies || {};
-    const changedNames = Object.keys(found).filter((name) => current[name] !== found[name]);
-    if (changedNames.length === 0) return [];
-    this.updateContext(accountKey, { cookies: Object.fromEntries(changedNames.map((name) => [name, found[name]])) });
-    this.stats.cookieUpdates += 1;
-    return changedNames;
-  }
-
-  /** The values a request of this account sends now, read from memory. `revision` rises with every change of cookies or session_id. */
-  liveState(accountKey) {
-    const ctx = this.contexts[accountStoreKey(accountKey)];
-    return {
-      cookieHeader: cookieHeaderOf(ctx),
-      sessionId: this.sessionIds.get(accountStoreKey(accountKey)) || null,
-      revision: ctx?.revision || 0,
-    };
-  }
-
-  /**
    * Moves the session of the old name to the new one. The session belongs to the
    * device it was made on, so it moves only when the new name has no device of its
    * own (`moveIfTargetFree`) and no session yet. Otherwise the new name keeps its
@@ -612,7 +476,6 @@ class AccountSessionContextStore {
     const targetCtx = this.contexts[toKey];
     if (targetCtx || !moveIfTargetFree) {
       delete this.contexts[fromKey];
-      this.sessionIds.delete(fromKey);
       this._save();
       return targetCtx || null;
     }
@@ -630,15 +493,6 @@ class AccountSessionContextStore {
       ...oldCtx,
       keyHash: toKey,
       accountLabel,
-      cookies: {
-        __dcfduid: oldCtx.cookies?.__dcfduid || existingNewCtx.cookies?.__dcfduid || null,
-        __sdcfduid: oldCtx.cookies?.__sdcfduid || existingNewCtx.cookies?.__sdcfduid || null,
-        extra: {
-          ...(existingNewCtx.cookies?.extra || {}),
-          ...(oldCtx.cookies?.extra || {}),
-        },
-        rawHeader: oldCtx.cookies?.rawHeader || existingNewCtx.cookies?.rawHeader || '',
-      },
       contextProperties: {
         ...(existingNewCtx.contextProperties || {}),
         ...(oldCtx.contextProperties || {}),
@@ -654,16 +508,12 @@ class AccountSessionContextStore {
 
     this.contexts[toKey] = mergedCtx;
     delete this.contexts[fromKey];
-    const movedSession = this.sessionIds.get(fromKey);
-    this.sessionIds.delete(fromKey);
-    if (movedSession && !this.sessionIds.has(toKey)) this.sessionIds.set(toKey, movedSession);
     this._save();
     return mergedCtx;
   }
 
   getOrCreateContext(accountKey, profile = null, seed = {}) {
     const k = accountStoreKey(accountKey);
-    if (seed.sessionId) this.sessionIds.set(k, String(seed.sessionId).trim());
     const nowIso = new Date().toISOString();
     if (this.contexts[k] && !this.contexts[k].contextProperties) this.contexts[k].contextProperties = {};
     if (!this.contexts[k]) {
@@ -671,12 +521,6 @@ class AccountSessionContextStore {
         keyHash: k,
         accountLabel: String(accountKey || DEFAULT_ACCOUNT_KEY).slice(0, 64),
         profileId: profile?.profileId || null,
-        cookies: {
-          __dcfduid: seed.cookies?.__dcfduid || null,
-          __sdcfduid: seed.cookies?.__sdcfduid || null,
-          extra: seed.cookies?.extra && typeof seed.cookies.extra === 'object' ? { ...seed.cookies.extra } : {},
-          rawHeader: seed.cookies?.rawHeader || '',
-        },
         contextProperties: {
           location: seed.contextProperties?.location || 'Join Guild',
           locale: profile?.locale || seed.contextProperties?.locale || 'en-US',
@@ -711,23 +555,6 @@ class AccountSessionContextStore {
     const ctx = this.getOrCreateContext(accountKey, profile);
     const nowIso = new Date().toISOString();
     let changed = false;
-    if (patch.sessionId !== undefined) this.setSessionId(accountKey, patch.sessionId);
-    if (patch.cookies && typeof patch.cookies === 'object') {
-      const beforeCookies = cookieHeaderOf(ctx);
-      ctx.cookies = {
-        __dcfduid: patch.cookies.__dcfduid !== undefined ? patch.cookies.__dcfduid : ctx.cookies.__dcfduid,
-        __sdcfduid: patch.cookies.__sdcfduid !== undefined ? patch.cookies.__sdcfduid : ctx.cookies.__sdcfduid,
-        extra: {
-          ...(ctx.cookies.extra || {}),
-          ...(patch.cookies.extra && typeof patch.cookies.extra === 'object' ? patch.cookies.extra : {}),
-        },
-        rawHeader: patch.cookies.rawHeader !== undefined ? String(patch.cookies.rawHeader) : (ctx.cookies.rawHeader || ''),
-      };
-      if (cookieHeaderOf(ctx) !== beforeCookies) {
-        ctx.revision = (ctx.revision || 0) + 1;
-        changed = true;
-      }
-    }
     if (patch.contextProperties && typeof patch.contextProperties === 'object') {
       ctx.contextProperties = {
         ...(ctx.contextProperties || {}),
@@ -759,21 +586,8 @@ class AccountSessionContextStore {
 
   getSummary(accountKey, profile = null) {
     const ctx = this.getOrCreateContext(accountKey, profile);
-    const hasCookies = Boolean(
-      ctx.cookies?.rawHeader ||
-      ctx.cookies?.__dcfduid ||
-      ctx.cookies?.__sdcfduid ||
-      (ctx.cookies?.extra && Object.keys(ctx.cookies.extra).length > 0)
-    );
     return {
       profileId: ctx.profileId || profile?.profileId || null,
-      sessionId: this.sessionIds.get(accountStoreKey(accountKey)) || null,
-      hasCookies,
-      cookieKeys: [
-        ...(ctx.cookies?.__dcfduid ? ['__dcfduid'] : []),
-        ...(ctx.cookies?.__sdcfduid ? ['__sdcfduid'] : []),
-        ...Object.keys(ctx.cookies?.extra || {}),
-      ],
       contextProperties: { ...(ctx.contextProperties || {}) },
       proxyContext: {
         enabled: Boolean(ctx.proxyContext?.enabled),
@@ -942,54 +756,6 @@ class ClientProfileStore {
     return this._ensureContextStore().getSummary(accountKey, profile);
   }
 
-  /** Runs `work` for this account, or joins the refresh already running for it. See AccountSessionContextStore.beginRefresh. */
-  beginAccountRefresh(accountKey, work) {
-    return this._ensureContextStore().beginRefresh(accountKey, work);
-  }
-
-  /** Waits for the refresh of this account in progress, so that the values read after it are the new ones. */
-  waitForAccountRefresh(accountKey) {
-    return this._ensureContextStore().waitForRefresh(accountKey);
-  }
-
-  /** The Cookie header and session_id this account sends now, with the revision they have. */
-  liveAccountState(accountKey) {
-    return this._ensureContextStore().liveState(accountKey);
-  }
-
-  flushAccountContexts() {
-    return this._ensureContextStore().flush();
-  }
-
-  flushAccountContextsSync() {
-    this._ensureContextStore().flushSync();
-  }
-
-  setAccountSessionId(accountKey, sessionId) {
-    return this._ensureContextStore().setSessionId(accountKey, sessionId);
-  }
-
-  /** Keeps the Discord cookies that this answer sets, as a browser keeps them. Returns the names that changed. */
-  captureResponseCookies(accountKey, response) {
-    const found = cookiesFromResponse(response);
-    if (Object.keys(found).length === 0) return [];
-    return this._ensureContextStore().applyCookies(accountKey, found);
-  }
-
-  cookieUpdateCount() {
-    return this._ensureContextStore().stats.cookieUpdates;
-  }
-
-  updateAccountSessionId(accountKey, sessionId, hints = {}) {
-    const profile = this.getOrCreateProfile(accountKey, hints);
-    return this._ensureContextStore().updateContext(accountKey, { sessionId }, profile);
-  }
-
-  updateAccountCookies(accountKey, cookiesPatch = {}, hints = {}) {
-    const profile = this.getOrCreateProfile(accountKey, hints);
-    return this._ensureContextStore().updateContext(accountKey, { cookies: cookiesPatch }, profile);
-  }
-
   updateAccountProxyContext(accountKey, proxyPatch = {}, hints = {}) {
     const profile = this.getOrCreateProfile(accountKey, hints);
     return this._ensureContextStore().updateContext(accountKey, { proxyContext: proxyPatch }, profile);
@@ -1003,8 +769,6 @@ class ClientProfileStore {
   makeClientOptions(accountKey, baseOptions = {}, hints = {}) {
     const profile = this.getOrCreateProfile(accountKey, hints);
     const sessionCtx = this._ensureContextStore().getOrCreateContext(accountKey, profile, hints);
-    const cookieHeader = cookieHeaderOf(sessionCtx);
-
     const superProperties = {
       ...buildSuperPropertiesObject(profile),
       ...(baseOptions.ws && baseOptions.ws.properties ? baseOptions.ws.properties : {}),
@@ -1013,7 +777,6 @@ class ClientProfileStore {
     const mergedHeaders = buildHeadersForProfile(
       profile,
       {
-        ...(cookieHeader ? { Cookie: cookieHeader } : {}),
         ...(baseOptions.http && baseOptions.http.headers ? baseOptions.http.headers : {}),
         ...(baseOptions.headers || {}),
       },
@@ -1047,7 +810,6 @@ class ClientProfileStore {
     const key = accountStoreKey(accountKey);
     const contextStore = this._ensureContextStore();
     if (this.profiles[key]) { delete this.profiles[key]; this._save(); }
-    contextStore.sessionIds.delete(key);
     if (contextStore.contexts[key]) { delete contextStore.contexts[key]; contextStore._save(); }
   }
 
@@ -1390,9 +1152,6 @@ function createHumanBehaviorSuite(options = {}) {
     buildHeadersForProfile,
     buildSecChUaHeaders,
     buildAcceptLanguage,
-    cookiesFromResponse,
-    buildPageHeadersForProfile,
-    fetchDiscordWebCookies,
     isReservedAccountName,
   };
 }
@@ -1416,9 +1175,6 @@ module.exports = {
   buildHeadersForProfile,
   buildSecChUaHeaders,
   buildAcceptLanguage,
-  cookiesFromResponse,
-  buildPageHeadersForProfile,
-  fetchDiscordWebCookies,
   isReservedAccountName,
   loadCatalogOverride,
 };

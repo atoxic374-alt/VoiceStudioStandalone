@@ -2862,7 +2862,6 @@ test('connection failures show the Discord reason and honor the longest rate-lim
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
   const script = `
     let calls = 0;
-    // The Discord web page that sets the cookies is not an API call and is not counted.
     global.fetch = async (url) => {
       if (!String(url).startsWith('https://discord.com/api/')) return new Response('<html></html>', { status: 200 });
       calls += 1; return new Response(JSON.stringify({ message: 'You need to verify your account', code: 40002 }), { status: 403 });
@@ -3009,15 +3008,14 @@ test('humanBehaviorSuite honors dataDir, contextFilePath, queue options, and mig
   assert.equal(simPlain.loginQueue.minGapMs, 1100);
 
   // Empty migration returns false and never touches default-account.
-  suite.contextStore.getOrCreateContext('', null, { sessionId: 'default-sess' });
+  suite.contextStore.getOrCreateContext('');
   assert.equal(suite.profileStore.migrateAccountName('missing-a', 'missing-b'), false);
   assert.equal(suite.contextStore.migrate('', 'alice'), null);
-  assert.equal(suite.contextStore.liveState('').sessionId, 'default-sess');
 
   // Pre-login hashed key matches between stores without double hashing and migrates with readable labels.
   const tempHash = '0123456789abcdef';
   suite.profileStore.getOrCreateProfile(tempHash);
-  suite.contextStore.getOrCreateContext(tempHash, null, { sessionId: 'sess-1' });
+  suite.contextStore.getOrCreateContext(tempHash);
   assert.ok(suite.profileStore.profiles[tempHash]);
   assert.ok(suite.contextStore.contexts[tempHash]);
   assert.equal(suite.profileStore.migrateAccountName(tempHash, 'alice'), true);
@@ -3026,7 +3024,6 @@ test('humanBehaviorSuite honors dataDir, contextFilePath, queue options, and mig
   assert.equal(suite.profileStore.profiles[aliceKey].accountKey, 'alice');
   assert.equal(suite.contextStore.contexts[tempHash], undefined);
   assert.equal(suite.contextStore.contexts[aliceKey].accountLabel, 'alice');
-  assert.equal(suite.contextStore.liveState('alice').sessionId, 'sess-1');
 
   // Migrating to a hash string must keep the previous readable label.
   const nextHash = 'fedcba9876543210';
@@ -3268,7 +3265,6 @@ test('what is kept about an account has one key, follows a new name, and goes wi
   const alice = normalizeAccountKey('alice');
 
   profileStore.makeClientOptions('temp');
-  assert.equal(profileStore.getAccountContextSummary('temp').sessionId, null, 'only Discord assigns a session');
   simulator.stepDelayMs('temp', 'onStep');
   const pace = simulator.accountStates.get(normalizeAccountKey('temp'));
   suite.renameAccount('temp', 'alice');

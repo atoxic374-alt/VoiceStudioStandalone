@@ -12,9 +12,7 @@ const {
   buildHeadersForProfile,
   logNormalDelay,
   normalizeAccountKey,
-  cookiesFromResponse,
   isReservedAccountName,
-  fetchDiscordWebCookies,
   loadCatalogOverride,
 } = require('../humanBehaviorModule');
 const { applyFetchedVersionsToCatalog } = require('../scripts/update-device-catalog');
@@ -25,32 +23,16 @@ function tempDir(t, name) {
   return dir;
 }
 
-test('renaming onto a name that already has a device keeps that account\'s session and cookies', (t) => {
+test('renaming onto a name that already has a device keeps that account\'s device', (t) => {
   const suite = createHumanBehaviorSuite({ dataDir: tempDir(t, 'dev-sim-rename-') });
   suite.profiles.makeClientOptions('alice', {}, {});
-  suite.profiles.updateAccountSessionId('alice', 'SESSION-ALICE');
-  suite.profiles.updateAccountCookies('alice', { __dcfduid: 'DUID-ALICE' });
   suite.profiles.makeClientOptions('bob', {}, {});
-  suite.profiles.updateAccountSessionId('bob', 'SESSION-BOB');
-  suite.profiles.updateAccountCookies('bob', { __dcfduid: 'DUID-BOB' });
   const bobDevice = { ...suite.profiles.profiles[normalizeAccountKey('bob')] };
 
   suite.renameAccount('alice', 'bob');
 
-  const bobSummary = suite.profiles.getAccountContextSummary('bob');
   assert.equal(suite.profiles.profiles[normalizeAccountKey('bob')].browserUserAgent, bobDevice.browserUserAgent);
-  assert.equal(bobSummary.sessionId, 'SESSION-BOB');
-  const bobCtx = suite.profiles._ensureContextStore().contexts[normalizeAccountKey('bob')];
-  assert.equal(bobCtx.cookies.__dcfduid, 'DUID-BOB');
   assert.equal(suite.profiles._ensureContextStore().contexts[normalizeAccountKey('alice')], undefined);
-});
-
-test('renaming onto a free name moves the session with the device', (t) => {
-  const suite = createHumanBehaviorSuite({ dataDir: tempDir(t, 'dev-sim-free-') });
-  suite.profiles.makeClientOptions('carol', {}, {});
-  suite.profiles.updateAccountSessionId('carol', 'SESSION-CAROL');
-  suite.renameAccount('carol', 'carol-two');
-  assert.equal(suite.profiles.getAccountContextSummary('carol-two').sessionId, 'SESSION-CAROL');
 });
 
 test('Firefox and Safari profiles clear Sec-CH-UA the way the library expects, and send none of it', (t) => {
@@ -143,40 +125,6 @@ test('a name of the key shape is reserved, so it can never share the device of a
   assert.equal(suite.profiles.profiles[normalizeAccountKey('alice')], undefined);
 });
 
-test('the web page sets the Discord cookies, and only the cookies it actually sends are kept', async () => {
-  const calls = [];
-  const fakeFetch = async (url, init) => {
-    calls.push({ url, init });
-    return { headers: { getSetCookie: () => ['__dcfduid=web-duid; Path=/', '__sdcfduid=web-sduid; Path=/'] } };
-  };
-  const profile = PROFILE_CATALOG.find((entry) => entry.id === 'win10-chrome-131');
-  const cookies = await fetchDiscordWebCookies(profile, { fetchImpl: fakeFetch });
-  assert.deepEqual(cookies, { __dcfduid: 'web-duid', __sdcfduid: 'web-sduid' });
-  assert.equal(calls[0].url, 'https://discord.com/login');
-  assert.equal(calls[0].init.method, 'GET');
-  assert.equal(calls[0].init.redirect, 'manual');
-  assert.equal(calls[0].init.headers['sec-fetch-mode'], 'navigate');
-  assert.equal(calls[0].init.headers['User-Agent'], profile.browserUserAgent);
-  assert.equal(calls[0].init.headers.Authorization, undefined);
-  assert.equal(calls[0].init.headers['x-super-properties'], undefined);
-
-  const silent = await fetchDiscordWebCookies(profile, { fetchImpl: async () => ({ headers: { getSetCookie: () => [] } }) });
-  assert.deepEqual(silent, {});
-  const failing = await fetchDiscordWebCookies(profile, { fetchImpl: async () => { throw new Error('offline'); } });
-  assert.deepEqual(failing, {});
-  // The desktop profile's page load is not simulated (not verified), so it asks for no cookies here.
-  const desktop = PROFILE_CATALOG.find((entry) => entry.id === 'win10-discord-130');
-  assert.deepEqual(await fetchDiscordWebCookies(desktop, { fetchImpl: fakeFetch }), {});
-  assert.equal(calls.length, 1);
-});
-
-test('cookies stored for an account are sent on its API calls', (t) => {
-  const suite = createHumanBehaviorSuite({ dataDir: tempDir(t, 'dev-sim-cookie-header-') });
-  suite.profiles.updateAccountCookies('quinn', { __dcfduid: 'DUID-Q', __sdcfduid: 'SDUID-Q' });
-  const opts = suite.profiles.makeClientOptions('quinn', {}, {});
-  assert.equal(opts.http.headers.Cookie, '__dcfduid=DUID-Q; __sdcfduid=SDUID-Q');
-});
-
 test('rhythm changes inside the save window reach the file on flush, and at most one write waits', (t) => {
   const dir = tempDir(t, 'dev-sim-flush-');
   const file = path.join(dir, 'discord-client-profiles.json');
@@ -258,20 +206,6 @@ test('a catalog file replaces the built-in catalog only when it has usable entri
   fs.writeFileSync(file, JSON.stringify({ catalog: [] }));
   assert.deepEqual(loadCatalogOverride(file, (m) => warnings.push(m)), {});
   assert.equal(warnings.length, 2);
-});
-
-test('Discord cookies are read from Set-Cookie headers', () => {
-  const response = {
-    headers: {
-      getSetCookie: () => [
-        '__dcfduid=abc123; Max-Age=31536000; Path=/',
-        '__sdcfduid=def456; Path=/',
-        'other=1; Path=/',
-      ],
-    },
-  };
-  assert.deepEqual(cookiesFromResponse(response), { __dcfduid: 'abc123', __sdcfduid: 'def456' });
-  assert.deepEqual(cookiesFromResponse({}), {});
 });
 
 test('renaming onto a name that already has a device on disk keeps that account\'s saved rhythm', (t) => {

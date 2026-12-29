@@ -102,7 +102,7 @@ const MEDIA_RETRY_STATE_FILE = path.join(DATA_DIR, 'media-retry-state.json');
 const PORTABLE_BACKUP_FILE = path.join(DATA_DIR, 'voice-studio-portable-backup.json');
 const PORTABLE_BACKUP_MARKER = path.join(DATA_DIR, '.voice-studio-portable-backup-applied');
 fs.mkdirSync(DATA_DIR, { recursive: true });
-const { createHumanBehaviorSuite, cookiesFromResponse, fetchDiscordWebCookies, isReservedAccountName, loadCatalogOverride, PROFILE_CATALOG } = require('./humanBehaviorModule');
+const { createHumanBehaviorSuite, isReservedAccountName, loadCatalogOverride, PROFILE_CATALOG } = require('./humanBehaviorModule');
 const { loadStreamingLibrary, transportProblem, openGoLive, PictureSender } = require('./mediaTransport');
 const humanSuite = createHumanBehaviorSuite({
   dataDir: DATA_DIR,
@@ -137,12 +137,6 @@ function applyContextPayloadToAccount(accountKey, payload = {}) {
   const store = humanSuite?.profileStore;
   if (!store) return null;
   let updated = null;
-  if (payload.sessionId !== undefined && typeof store.updateAccountSessionId === 'function') {
-    updated = store.updateAccountSessionId(accountKey, payload.sessionId);
-  }
-  if (payload.cookies && typeof payload.cookies === 'object' && typeof store.updateAccountCookies === 'function') {
-    updated = store.updateAccountCookies(accountKey, payload.cookies);
-  }
   if (payload.contextProperties && typeof payload.contextProperties === 'object' && typeof store.updateAccountContextProperties === 'function') {
     updated = store.updateAccountContextProperties(accountKey, payload.contextProperties);
   }
@@ -1457,7 +1451,6 @@ async function dispatchPlayingButton(message, customId, details, canContinue = (
       logPlayingEvent('button.click.failed', { ...details, error });
       return { ok: false, skip: true, error };
     }
-    const session = await liveSessionFor(client);
     const nonce = SnowflakeUtil.generate();
     const interaction = Util.createPromiseInteraction(client, nonce, 5000, true, message);
     // Consume the waiter if Discord rejects the REST request before an app
@@ -1472,7 +1465,7 @@ async function dispatchPlayingButton(message, customId, details, canContinue = (
       channel_id: message.channelId,
       message_id: message.id,
       application_id: message.applicationId ?? message.author?.id,
-      session_id: session.sessionId,
+      session_id: client.sessionId,
       message_flags: message.flags?.bitfield ?? 0,
       data: { component_type: Constants.MessageComponentTypes.BUTTON, custom_id: button.customId },
     };
@@ -4875,11 +4868,6 @@ function takeAccountOffline(name, reason) {
   recordFailedAccount(name, token, new Error(reason), 'connection-failed');
   emitLive('account.offline', { name, error: reason });
 }
-/**
- * Discord sets __dcfduid and __sdcfduid when its web page loads, not on API answers.
- * An account that has none yet loads the page once, before its device options are
- * built, so that its API calls carry the cookies a browser would send.
- */
 const RESERVED_ACCOUNT_NAME_MESSAGE = 'A name of 16 hexadecimal characters is reserved for accounts without a name; choose another name';
 /** Says at start-up how old the device catalog check is, and how many saved devices still use an older revision. */
 function logDeviceCatalogStatus() {
@@ -4888,56 +4876,6 @@ function logDeviceCatalogStatus() {
   if (status.ageDays !== null && status.ageDays > 60) console.warn(`[devices] the catalog check is ${status.ageDays} days old; update device-catalog.json`);
   const older = humanSuite.profiles.devicesFromOlderCatalog().length;
   if (older > 0) console.log(`[devices] ${older} saved device(s) use an older revision; their version fields are refreshed when the account connects`);
-}
-// Set DISCORD_PAGE_COOKIES=off to skip the page load before the first connection,
-// for a test of whether Discord objects to that request.
-const PAGE_COOKIES_ENABLED = String(process.env.DISCORD_PAGE_COOKIES || '').trim().toLowerCase() !== 'off';
-// The account name of each connected client. A function, because a rename keeps the client.
-const accountNameOfClient = new WeakMap();
-/**
- * The library builds the headers of each request by copying this object, so a getter
- * is read at every request: each request sends the cookies that are in memory then.
- * An empty value is left out of the request by the library.
- */
-function applyLiveCookies(client, accountName) {
-  const headers = client?.options?.http?.headers;
-  if (!headers || !accountName) return;
-  Object.defineProperty(headers, 'Cookie', {
-    enumerable: true,
-    configurable: true,
-    get: () => humanSuite.profiles.liveAccountState(accountName).cookieHeader || undefined,
-  });
-}
-/**
- * Called before each request of a client. It waits for a cookie or session refresh
- * in progress, then takes the values from memory, so the request never carries the
- * values from before that refresh. Returns the session_id to send.
- */
-async function liveSessionFor(client) {
-  const accountName = accountNameOfClient.get(client)?.();
-  if (!accountName) return { sessionId: client?.sessionId || null, revision: 0 };
-  await humanSuite.profiles.waitForAccountRefresh(accountName);
-  const state = humanSuite.profiles.liveAccountState(accountName);
-  // Names and revision only: the values stay out of the logs.
-  if (process.env.DEBUG_SESSION_STATE === '1') console.log(`[session] ${accountName}: revision ${state.revision}; cookies ${state.cookieHeader ? 'set' : 'none'}; session_id ${state.sessionId ? 'set' : 'none'}`);
-  return { sessionId: state.sessionId || client.sessionId || null, revision: state.revision };
-}
-async function warmUpDiscordCookies(accountName) {
-  if (!PAGE_COOKIES_ENABLED) return;
-  // Two connections of one account at the same time share one page load.
-  // Never throws: a missing page cookie must not stop the connection.
-  await humanSuite.profiles.beginAccountRefresh(accountName, async () => {
-    try {
-      const profiles = humanSuite.profiles;
-      if (profiles.getAccountContextSummary(accountName).cookieKeys.includes('__dcfduid')) return;
-      const pageCookies = await fetchDiscordWebCookies(profiles.getOrCreateProfile(accountName));
-      if (Object.keys(pageCookies).length > 0) profiles.updateAccountCookies(accountName, pageCookies);
-      // Names only: the values are session identifiers and stay out of the logs.
-      console.log(`[cookies] Discord web page set: ${Object.keys(pageCookies).join(', ') || 'none'}`);
-    } catch (error) {
-      console.warn(`[cookies] Discord web page cookies skipped: ${error.message}`);
-    }
-  }).catch(() => {});
 }
 /** Asks Discord whose token this is: the cheapest way to see whether it is still accepted. */
 function requestTokenOwner(token, clientOptions) {
@@ -5018,13 +4956,6 @@ function connectionFailureMessage(error, { saved = false } = {}) {
   }
   const detail = discordErrorDetails(error, 'Unknown connection error').slice(0, 400);
   return `${refused ? 'رفض Discord الاتصال' : 'فشل اتصال مؤقت مع Discord'}: ${detail}.${next}`;
-}
-// The session_id is kept in memory only, and follows the library: it is null once
-// Discord ends the Gateway session, and a new one comes with READY or RESUMED.
-function rememberGatewaySession(accountName, client) {
-  const key = accountNameOfClient.get(client)?.() || accountName;
-  try { humanSuite?.profiles?.setAccountSessionId?.(key, client?.sessionId || null); }
-  catch (error) { console.warn('[discord] unable to update session id:', redact(error?.message || error)); }
 }
 // A longer limit is not waited for: it can last an hour, and meanwhile no other
 // account could connect and `time` could not start. The account is tried later.
@@ -6100,11 +6031,6 @@ async function connectOne(token, name) {
   let requiredAction = null;
   let onRequiredAction = () => {};
   try {
-    // A page load is one more request from this server: it waits its turn in the
-    // login queue, which spaces the requests of many accounts apart.
-    if (PAGE_COOKIES_ENABLED && !humanSuite.profiles.getAccountContextSummary(profileAccountName).cookieKeys.includes('__dcfduid')) {
-      await humanSuite.loginQueue.enqueue(() => warmUpDiscordCookies(profileAccountName), { accountName: profileAccountName });
-    }
     clientOptions = humanSuite.profiles.makeClientOptions(
       profileAccountName,
       {
@@ -6121,22 +6047,6 @@ async function connectOne(token, name) {
       }
     );
     client = new Client(clientOptions);
-    // The cookies and the page load are kept under the profile name, as before.
-    accountNameOfClient.set(client, () => profileAccountName);
-    applyLiveCookies(client, profileAccountName);
-    // Every answer of Discord can set cookies, as a browser keeps them. The library
-    // hands over a copy of each answer: only its headers are read, and its body is
-    // cancelled, so the copy is not kept in memory.
-    client.on?.('apiResponse', (_request, response) => {
-      try {
-        const changed = humanSuite.profiles.captureResponseCookies(profileAccountName, response);
-        // Names only: the values are session identifiers and stay out of the logs.
-        if (changed.length > 0 && process.env.DEBUG_SESSION_STATE === '1') console.log(`[cookies] ${profileAccountName}: Discord set ${changed.join(', ')}`);
-      } catch {
-        // Ignore: a cookie that cannot be read must not affect the answer itself.
-      }
-      response?.body?.cancel?.()?.catch?.(() => {});
-    });
     // Discord tells it at the login and when it changes; nothing means it is done.
     client.on('raw', (packet) => {
       if (packet?.t !== 'READY' && packet?.t !== 'USER_REQUIRED_ACTION_UPDATE') return;
@@ -6151,11 +6061,6 @@ async function connectOne(token, name) {
         // Validate through REST first. Revoked tokens fail here without allocating
         // a Gateway/WebSocket session, which is much cheaper during bulk restore.
         const response = await requestTokenOwner(normalizedToken, clientOptions);
-        // Any cookie that this answer sets is kept with the device too, as a browser keeps it.
-        const setCookies = cookiesFromResponse(response);
-        if (Object.keys(setCookies).length > 0) {
-          humanSuite.profiles.updateAccountCookies(profileAccountName, setCookies);
-        }
         if (!response.ok) throw await discordPreflightError(response);
         await client.login(normalizedToken);
         await humanSuite.behavior.pauseAfterReady(profileAccountName);
@@ -6223,7 +6128,6 @@ async function connectOne(token, name) {
   const isCurrentClient = () => clients.get(finalName) === entry;
   clearConnectedAccountCache(finalName);
   clients.set(finalName, entry);
-  rememberGatewaySession(finalName, client);
   removeAccountRecordByName(failedAccountRecords, finalName);
   persistConnectedAccounts();
   // Discord refused something of this account: is it the token itself?
@@ -6264,7 +6168,6 @@ async function connectOne(token, name) {
     if (!isCurrentClient()) return;
     entry.lastError = null;
     reportGatewayHealth();
-    rememberGatewaySession(finalName, client);
     try { await flushPendingVoiceLeavesForAccount(finalName); }
     catch (error) { logMediaEvent('warn', 'voice.leave_retry_failed', { account: finalName, error: error?.message || String(error) }); }
     if (!newSession || !isCurrentClient()) return;
@@ -6276,8 +6179,6 @@ async function connectOne(token, name) {
   const runGatewayReady = (newSession) => onGatewayReady(newSession).catch((error) => logMediaEvent('warn', 'voice.restore.failed', { account: finalName, error: error?.message || String(error) }));
   client.on?.('shardReady', () => runGatewayReady(true));
   client.on?.('shardResume', () => runGatewayReady(false));
-  // The library clears its session id when Discord ends the session; so does the copy here.
-  client.on?.('shardReconnecting', () => { if (isCurrentClient()) rememberGatewaySession(finalName, client); });
   const onShardDisconnect = (event) => {
     if (!isCurrentClient()) return;
     entry.lastError = `Gateway disconnected with code ${Number(event?.code ?? event?.closeCode ?? 0) || 'unknown'}`;
@@ -6811,8 +6712,7 @@ async function postDiscordInvite(client, inviteCode, extra = {}) {
   };
   client.on('apiResponse', onResponse);
   try {
-    const session = await liveSessionFor(client);
-    return await client.api.invites(inviteCode).post({ DiscordContext: { location: 'Markdown Link' }, data: { session_id: session.sessionId }, ...extra });
+    return await client.api.invites(inviteCode).post({ DiscordContext: { location: 'Markdown Link' }, data: { session_id: client.sessionId }, ...extra });
   } catch (error) {
     if (retryAfterMs) error.retryAfterMs = retryAfterMs;
     throw error;
@@ -7014,7 +6914,6 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
     if (incomingContext && typeof incomingContext === 'object') {
       applyContextPayloadToAccount(account, incomingContext);
     }
-    rememberGatewaySession(account, client);
     const invite = options.invite || await resolveInviteCached(client, inviteCode);
     const guildId = String(invite?.guild?.id || '').trim();
     const inviteGuildName = String(invite?.guild?.name || 'Discord server');
