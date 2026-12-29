@@ -86,6 +86,7 @@ test('every text of the page exists in Arabic and English', async () => {
     'activity.tone': ['all', 'success', 'warn', 'error'],
     'dashboard.sort': ['account', 'server', 'members'],
     mediaLog: ['started', 'failed', 'interrupted'],
+    rotation: ['title.bio', 'title.status', 'start.bio', 'start.status'],
     ...Object.fromEntries(['tab', 'note', 'example', 'apply', 'remove', 'removeText'].map((family) => [`nickname.${family}`, matches(html, /data-text-field="([^"]+)"/g)])),
   };
   const wanted = [...written, ...Object.entries(built).flatMap(([family, names]) => names.map((name) => `${family}.${name}`))];

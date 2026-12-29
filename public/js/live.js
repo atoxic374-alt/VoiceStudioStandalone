@@ -1,6 +1,6 @@
 // Loads the data and keeps it current with the server's live events.
 import { logActivity } from './activity-log.js';
-import { api, emit, readStorage, refresh, store, titleOf, writeStorage } from './core.js';
+import { api, emit, findClient, readStorage, refresh, store, titleOf, writeStorage } from './core.js';
 import { list, serverText, t } from './i18n.js';
 import { toast } from './ui.js';
 
@@ -157,6 +157,12 @@ const handlers = {
     if (event.status === 'done') snapshotSoon();
   },
   'profile.text.list': (event) => { store.texts.lists[event.field] = event.list; refresh(); },
+  'profile.rotations': ({ rotations, changed }) => {
+    store.texts.rotations = rotations;
+    const texts = changed && findClient(changed.account)?.texts;
+    if (texts) texts[changed.field] = changed.text;
+    refresh();
+  },
 };
 function handle(event) {
   if (handlers[event.type]) handlers[event.type](event);

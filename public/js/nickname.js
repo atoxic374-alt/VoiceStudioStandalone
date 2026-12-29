@@ -1,22 +1,25 @@
 // The card that changes the nickname, the bio or the status of the chosen accounts.
 // All three work alike and each has a list of its own. The rows show what every
 // account gets, and exactly that is sent: the server makes nothing up.
-import { findClient, on, post, refresh, store, titleOf } from './core.js';
+import { findClient, on, post, readStorage, refresh, store, titleOf, writeStorage } from './core.js';
 import { count, isolate, serverText, t } from './i18n.js';
 import { loadSnapshot } from './live.js';
 import { runOperation } from './operations.js';
 import { createPicker } from './picker.js';
-import { suggestTexts } from './profile-ideas.js';
+import { KINDS, quotesOf, suggestTexts } from './profile-ideas.js';
+import { rotationOf } from './profile-rotation.js';
 import { avatar, byId, confirmAction, empty, errorText, feedback, h, iconButton, nameLine, renderList, setDisabled, setText, showFailure, withBusy } from './ui.js';
 
 const FIELDS = ['nickname', 'bio', 'status'];
+const KINDS_KEY = 'profile-kinds';
 const state = Object.fromEntries(FIELDS.map((name) => [name, {
   root: null,
   picker: null, // the owner's own list
   adding: '', // what is written in the box and not in the list yet
   texts: new Map(), // account → its new text; an empty one leaves the account as it is
   typed: new Set(), // the accounts whose text was written by hand
-  source: '', // what was ticked when the texts were dealt out
+  kinds: KINDS, // which quotes a bio or a status is taken from when nothing is ticked
+  source: '', // what they were taken from when the texts were dealt out
   replaced: new Map(), // account → what the last change took away
 }]));
 let field = FIELDS[0];
@@ -34,22 +37,22 @@ function fillIn({ again = false } = {}) {
   const own = state[field];
   const { texts, typed } = own;
   const ticked = own.picker.value();
-  const source = ticked.join('\n');
+  const source = (ticked.length ? ticked : own.kinds).join('\n');
   if (again) typed.clear();
   if (again || source !== own.source) for (const name of [...texts.keys()]) if (!typed.has(name)) texts.delete(name);
   own.source = source;
   const missing = accounts.filter((name) => !texts.has(name));
   if (!missing.length) return;
   const given = accounts.filter((name) => texts.has(name)).map((name) => texts.get(name));
-  suggestTexts(field, missing.length, { own: ticked, given, taken: allTextsNow() }).forEach((text, index) => texts.set(missing[index], text));
+  suggestTexts(field, missing.length, { own: ticked, kinds: own.kinds, given, taken: allTextsNow() }).forEach((text, index) => texts.set(missing[index], text));
 }
 function another(name) {
-  const { picker, texts, typed } = state[field];
+  const { picker, kinds, texts, typed } = state[field];
   const present = texts.get(name) || '';
   const ticked = picker.value();
   const others = ticked.filter((text) => text !== present);
   const given = accounts.filter((other) => other !== name).map((other) => texts.get(other) || '');
-  const [text] = suggestTexts(field, 1, { own: others.length ? others : ticked, given, taken: [present, ...allTextsNow()] });
+  const [text] = suggestTexts(field, 1, { own: others.length ? others : ticked, kinds, given, taken: [present, ...allTextsNow()] });
   texts.set(name, text);
   typed.delete(name);
   refresh();
@@ -57,6 +60,15 @@ function another(name) {
 const changes = () => accounts
   .map((account) => ({ account, text: (state[field].texts.get(account) || '').trim() }))
   .filter(({ account, text }) => text && text !== textNow(field, account));
+
+/** What a rotation starts with: the texts of the rows, and all those that it takes from later. */
+export function rotationSource() {
+  const { picker, kinds, texts, typed } = state[field];
+  const changes = accounts.map((account) => ({ account, text: (texts.get(account) || '').trim() }));
+  const ticked = picker.value();
+  const byHand = changes.filter(({ account, text }) => text && typed.has(account)).map(({ text }) => text);
+  return { field, accounts, changes, texts: [...new Set([...byHand, ...(ticked.length ? ticked : quotesOf(kinds))])] };
+}
 
 function accountRow(name) {
   const { texts, typed } = state[field];
@@ -166,17 +178,29 @@ async function deleteFromList() {
   } catch (error) { showFailure(byId('nicknameFeedback'), t('nickname.delete'), errorText(error)); }
 }
 
+const kindBoxes = () => [...byId('nicknameKinds').querySelectorAll('input')];
+function chooseKinds() {
+  const kinds = kindBoxes().filter((box) => box.checked).map((box) => box.value);
+  if (kinds.length) state[field].kinds = kinds; // One of them always stays.
+  writeStorage(KINDS_KEY, { bio: state.bio.kinds, status: state.status.kinds });
+  refresh();
+}
+
 export function initNickname() {
+  const saved = readStorage(KINDS_KEY, null) || {};
   for (const name of FIELDS) {
     const root = h('div');
     byId('nicknameLists').append(root);
     state[name].root = root;
     state[name].picker = createPicker(root, { noun: 'choice', label: 'nickname.list', emptyText: 'nickname.listEmpty', onChange: () => refresh() });
+    const kinds = KINDS.filter((kind) => Array.isArray(saved[name]) && saved[name].includes(kind));
+    if (kinds.length) state[name].kinds = kinds;
   }
   for (const tab of tabs()) {
     tab.addEventListener('click', () => { field = tab.dataset.textField; feedback(byId('nicknameFeedback')); refresh(); });
   }
   byId('nicknameAdd').addEventListener('input', (event) => { state[field].adding = event.target.value; });
+  byId('nicknameKinds').addEventListener('input', chooseKinds);
   byId('nicknameShuffle').addEventListener('click', () => { fillIn({ again: true }); refresh(); });
   const press = (id, action) => byId(id).addEventListener('click', (event) => withBusy(event.currentTarget, action).finally(refresh));
   press('nicknameAddButton', addToList);
@@ -189,7 +213,7 @@ export function initNickname() {
 function sourceText(ticked, ready) {
   if (!accounts.length) return '';
   if (!ready) return t('nickname.same');
-  if (!ticked) return t('nickname.auto');
+  if (!ticked) return t(field === 'nickname' ? 'nickname.auto' : 'nickname.quotes');
   return t(ticked < accounts.length ? 'nickname.repeats' : 'nickname.fromList');
 }
 export function drawNickname(chosen) {
@@ -206,6 +230,11 @@ export function drawNickname(chosen) {
   if (box.value !== own.adding) box.value = own.adding;
   box.placeholder = t(`nickname.example.${field}`);
   setDisabled(byId('nicknameDelete'), !ticked);
+  byId('nicknameKinds').hidden = field === 'nickname';
+  for (const box of kindBoxes()) { box.checked = own.kinds.includes(box.value); box.disabled = ticked > 0; }
+  const rotating = accounts.filter((name) => rotationOf(name, field)).length;
+  byId('nicknameRotates').hidden = !rotating;
+  setText(byId('nicknameRotates'), t('nickname.rotates', { count: count(rotating, 'account') }));
 
   fillIn();
   const ready = changes().length;

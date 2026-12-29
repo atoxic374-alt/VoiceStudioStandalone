@@ -323,7 +323,7 @@ function portableBackupPayload() {
     'automation-tasks.json': JSON.stringify({ version: 1, ...tasks, savedAt: Date.now() }, null, 2),
     'playing-sessions.json': JSON.stringify([...playingSessions.values()].map(({ timer, running, ...session }) => session), null, 2),
     // Only with something in it: an older version refuses a backup with a file that it does not know.
-    ...(Object.values(profileTextLists).some((list) => list.length) ? { 'profile-texts.json': JSON.stringify(profileTextLists, null, 2) } : {}),
+    ...(profileRotations.size || Object.values(profileTextLists).some((list) => list.length) ? { 'profile-texts.json': profileTextsFile() } : {}),
   };
   const files = Object.entries(contents).map(([name, text]) => {
     const data = Buffer.from(text);
@@ -4844,6 +4844,7 @@ function removeAccount(name, source) {
   cancelAccountOperation(name);
   if (timedRoomAccountLocked(name)) detachTimedRoomAccount(name);
   stopTasksForAccount(name);
+  if (leaveProfileRotations([name])) saveProfileRotations();
   playingSessions.delete(name);
   playingSafety.delete(name);
   persistPlayingSessions();
@@ -5973,6 +5974,7 @@ function renamePersistedAccount(oldName, newName) {
   }
   profileNitroCache.delete(oldName.toLocaleLowerCase());
   profileNitroCache.delete(newName.toLocaleLowerCase());
+  renameInProfileRotations(oldName, newName);
   persistSessions();
   persistAutomationTasks();
   persistPlayingSessions();
@@ -8050,7 +8052,7 @@ async function restoreAutomationTasks(saved = loadAutomationTasks()) {
  * back at every start what was removed since.
  */
 function setMergedCopiesAside() {
-  const savers = { 'accounts.enc': persistConnectedAccounts, 'voice-sessions.json': persistSessions, 'automation-tasks.json': persistAutomationTasks, 'playing-sessions.json': persistPlayingSessions, 'profile-texts.json': persistProfileTextLists };
+  const savers = { 'accounts.enc': persistConnectedAccounts, 'voice-sessions.json': persistSessions, 'automation-tasks.json': persistAutomationTasks, 'playing-sessions.json': persistPlayingSessions, 'profile-texts.json': () => persistProfileTexts() };
   const folder = path.join(DATA_DIR, `.merged-copies-${Date.now()}`);
   for (const [name, save] of Object.entries(savers)) {
     const copies = listDataFiles(name).filter((file) => file.name !== name);
@@ -8266,7 +8268,7 @@ app.get('/api/profile/status', (_req, res) => {
     nitro[key] = val;
   }
   const limits = Object.fromEntries(Object.entries(PROFILE_TEXTS).map(([field, { limit }]) => [field, limit]));
-  return ok(res, { nitro, texts: { limits, lists: profileTextLists } });
+  return ok(res, { nitro, texts: { limits, lists: profileTextLists, shortest: PROFILE_ROTATION_MIN_MS, rotations: publicProfileRotations() } });
 });
 
 app.post('/api/profile/nitro/check', async (req, res) => {
@@ -8491,23 +8493,29 @@ function refusedValueReasons(errors) {
 
 // The owner's own nicknames, bios and statuses, to choose from in the page.
 const PROFILE_LIST_MAX = 1000;
+// A rotation does not change the texts more often than this.
+const PROFILE_ROTATION_MIN_MS = { bio: 10 * 60_000, status: 5 * 60_000 };
+// What a rotation keeps for each account. Renaming and removing an account both use this list.
+const PROFILE_ROTATION_ACCOUNT_FIELDS = ['first', 'had', 'problems'];
 const cleanProfileLines = (lines) => [...new Set((Array.isArray(lines) ? lines : [])
   .map((line) => (typeof line === 'string' ? line.replace(/\s+/g, ' ').trim() : '')).filter(Boolean))];
-const profileTextLists = loadProfileTextLists();
-function loadProfileTextLists() {
-  const lists = { nickname: [], bio: [], status: [] };
-  for (const file of listDataFiles('profile-texts.json')) {
-    try {
-      const saved = JSON.parse(fs.readFileSync(file.fullPath, 'utf8').replace(/^\uFEFF/, '').trim());
-      for (const field of Object.keys(lists)) lists[field] = cleanProfileLines([...lists[field], ...cleanProfileLines(saved?.[field])]).slice(0, PROFILE_LIST_MAX);
-    } catch (error) { console.warn(`[profile] the saved lists could not be read from ${file.name}:`, error.message); }
-  }
-  return lists;
+const profileTextLists = { nickname: [], bio: [], status: [] };
+const profileRotations = new Map(); // id → rotation, see below
+for (const file of listDataFiles('profile-texts.json')) {
+  try {
+    const saved = JSON.parse(fs.readFileSync(file.fullPath, 'utf8').replace(/^\uFEFF/, '').trim());
+    for (const [field, list] of Object.entries(profileTextLists)) profileTextLists[field] = cleanProfileLines([...list, ...cleanProfileLines(saved?.[field])]).slice(0, PROFILE_LIST_MAX);
+    for (const turn of Array.isArray(saved?.turns) ? saved.turns : []) restoreProfileRotation(turn);
+  } catch (error) { console.warn(`[profile] the saved texts could not be read from ${file.name}:`, error.message); }
 }
-function persistProfileTextLists(lists = profileTextLists) {
+/** The lists and the rotations; not as `rotations`, because a file with that name in it is taken for the tasks. */
+function profileTextsFile(lists = profileTextLists) {
+  return JSON.stringify({ ...lists, turns: [...profileRotations.values()].map(({ timer, runTick, running, ...turn }) => turn) }, null, 2);
+}
+function persistProfileTexts(lists) {
   const temp = `${PROFILE_TEXTS_FILE}.tmp`;
-  try { fs.writeFileSync(temp, JSON.stringify(lists, null, 2), { mode: 0o600 }); fs.renameSync(temp, PROFILE_TEXTS_FILE); return true; }
-  catch (error) { try { fs.rmSync(temp, { force: true }); } catch {} console.warn('[profile] unable to save the lists:', error.message); return false; }
+  try { fs.writeFileSync(temp, profileTextsFile(lists), { mode: 0o600 }); fs.renameSync(temp, PROFILE_TEXTS_FILE); return true; }
+  catch (error) { try { fs.rmSync(temp, { force: true }); } catch {} console.warn('[profile] unable to save the texts:', error.message); return false; }
 }
 
 // Adds and removes single lines, so that two open pages do not undo each other.
@@ -8522,16 +8530,16 @@ app.post('/api/profile/texts/list', (req, res) => {
   const added = lines.filter((text) => !known.has(text));
   const list = [...added, ...kept];
   if (added.length && list.length > PROFILE_LIST_MAX) return fail(res, new Error(`القائمة لا تتسع لأكثر من ${PROFILE_LIST_MAX} نص`), 400);
-  if (!persistProfileTextLists({ ...profileTextLists, [field]: list })) return fail(res, new Error('تعذر حفظ القائمة على الخادم'), 500);
+  if (!persistProfileTexts({ ...profileTextLists, [field]: list })) return fail(res, new Error('تعذر حفظ القائمة على الخادم'), 500);
   profileTextLists[field] = list;
   emitLive('profile.text.list', { field, list });
   return ok(res, { list, added: added.length, known: lines.length - added.length - tooLong.length, tooLong });
 });
 
-async function setProfileText(name, field, text, identity) {
+async function setProfileText(name, field, text, identity, { quiet = false } = {}) {
   const { limit, endpoint, key, value, keep } = PROFILE_TEXTS[field];
   const base = { account: name, field };
-  const progress = (status, details) => emitLive('profile.text.progress', { ...base, status, ...details });
+  const progress = (status, details) => { if (!quiet) emitLive('profile.text.progress', { ...base, status, ...details }); };
   const clientNow = () => clients.get(currentIdentityName(identity))?.client;
   progress('running');
   try {
@@ -8564,7 +8572,7 @@ async function setProfileText(name, field, text, identity) {
     const waitMs = error?.status === 429 ? discordRetryAfterMs(error) : 0;
     const message = waitMs ? `Discord يحد من هذا التغيير الآن؛ أعد المحاولة بعد ${Math.ceil(waitMs / 1000)} ثانية`
       : refusedValueReasons(error?.rawError?.errors).join(' — ') || discordErrorDetails(error, 'فشل التغيير');
-    const result = { ok: false, ...base, error: redact(message) };
+    const result = { ok: false, ...base, error: redact(message), retryAfterMs: waitMs, needsOwner: !!extractCaptchaPayload(error) };
     progress('failed', result);
     return result;
   }
@@ -8594,6 +8602,192 @@ app.post('/api/profile/texts/apply', async (req, res) => {
   return ok(res, { results, summary });
 });
 
+// --- Rotation of bio and status --------------------------------------------
+// Gives each account another text every so often. The nickname is not in it: the owner
+// wants it to stay until it is changed by hand. The page sends the texts to take from.
+const PROFILE_ROTATION_FAILURES = 3; // in a row; then the account waits for the owner
+function cleanProfileRotation({ id, field, accounts, texts, intervalMs, randomOrder, nextAt, paused, first, had, problems }) {
+  const { limit } = PROFILE_TEXTS[field];
+  return {
+    id: String(id), field, accounts: cleanAccounts(accounts),
+    texts: cleanProfileLines(texts).filter((text) => [...text].length <= limit).slice(0, PROFILE_LIST_MAX),
+    intervalMs: Math.max(PROFILE_ROTATION_MIN_MS[field], taskIntervalMs(intervalMs, 3_600_000)),
+    randomOrder: randomOrder !== false, nextAt: Number(nextAt) || Date.now(), paused: paused === true,
+    first: { ...first }, // account → the text that it gets before those from `texts`
+    had: { ...had }, // account → the numbers of the texts it had in this round, the last one at the end
+    problems: { ...problems }, // account → { error, at, failures, until, held }
+  };
+}
+function restoreProfileRotation(saved) {
+  if (!saved?.id || profileRotations.has(saved.id) || !Object.hasOwn(PROFILE_ROTATION_MIN_MS, String(saved.field))) return;
+  const rotation = cleanProfileRotation(saved);
+  if (rotation.accounts.length && rotation.texts.length > 1) profileRotations.set(rotation.id, rotation);
+}
+/** For the page: how many texts there are instead of all of them. */
+function publicProfileRotations() {
+  return [...profileRotations.values()].map(({ id, field, accounts, texts, intervalMs, randomOrder, nextAt, paused, running, problems }) => (
+    { id, field, accounts, texts: texts.length, intervalMs, randomOrder, nextAt, paused, running: !!running, problems }));
+}
+/** `changed` is what an account shows from now on. */
+function announceProfileRotations(changed) { emitLive('profile.rotations', { rotations: publicProfileRotations(), changed }); }
+function saveProfileRotations() { persistProfileTexts(); announceProfileRotations(); }
+function endProfileRotation(rotation) {
+  clearTimeout(rotation.timer);
+  profileRotations.delete(rotation.id);
+}
+/** Takes accounts out; a rotation without any account ends. Returns whether something changed. */
+function leaveProfileRotations(names, isMeant = () => true) {
+  let changed = false;
+  for (const rotation of [...profileRotations.values()].filter(isMeant)) {
+    const rest = rotation.accounts.filter((name) => !names.includes(name));
+    if (rest.length === rotation.accounts.length) continue;
+    changed = true;
+    rotation.accounts = rest;
+    for (const field of PROFILE_ROTATION_ACCOUNT_FIELDS) for (const name of names) delete rotation[field][name];
+    if (!rest.length) endProfileRotation(rotation);
+  }
+  return changed;
+}
+function renameInProfileRotations(oldName, newName) {
+  const own = [...profileRotations.values()].filter((rotation) => rotation.accounts.includes(oldName));
+  for (const rotation of own) {
+    rotation.accounts = rotation.accounts.map((name) => (name === oldName ? newName : name));
+    for (const field of PROFILE_ROTATION_ACCOUNT_FIELDS) {
+      if (rotation[field][oldName] === undefined) continue;
+      rotation[field][newName] = rotation[field][oldName];
+      delete rotation[field][oldName];
+    }
+  }
+  if (own.length) saveProfileRotations();
+}
+function scheduleProfileRotation(rotation, earliestAt = 0) {
+  clearTimeout(rotation.timer);
+  if (rotation.paused || rotation.running || profileRotations.get(rotation.id) !== rotation) return;
+  rotation.nextAt = Math.max(rotation.nextAt, earliestAt);
+  rotation.runTick = () => runProfileRotation(rotation);
+  startTaskTimer(rotation, timerDelay(rotation.nextAt - Date.now()));
+}
+/** The saved ones go on once the accounts are connected again, but not all at the first moment. */
+function startSavedProfileRotations() {
+  for (const rotation of profileRotations.values()) scheduleProfileRotation(rotation, Date.now() + 60_000);
+}
+
+// Each account goes through all the texts before one comes again. In a random order it
+// gets, if possible, none that another account of the rotation shows.
+function takeProfileText(rotation, name) {
+  const { texts, first, accounts } = rotation;
+  const shownBy = (account) => profileTextsOf(getClient(account))[rotation.field];
+  const now = shownBy(name);
+  if (first[name]) {
+    const text = first[name];
+    delete first[name];
+    if (texts.includes(text)) rotation.had[name] = [texts.indexOf(text)];
+    if (text !== now) return text;
+  }
+  const had = (Array.isArray(rotation.had[name]) ? rotation.had[name] : []).filter((number) => Number.isInteger(number) && number >= 0 && number < texts.length);
+  if (!rotation.randomOrder) {
+    const next = (had.length ? had.at(-1) + 1 : accounts.indexOf(name)) % texts.length;
+    rotation.had[name] = [next];
+    return texts[next];
+  }
+  const others = new Set(accounts.filter((account) => account !== name).map(shownBy));
+  const numbers = texts.map((_, number) => number).filter((number) => texts[number] !== now);
+  const fresh = numbers.filter((number) => !had.includes(number));
+  const free = fresh.length ? fresh : numbers;
+  const own = free.filter((number) => !others.has(texts[number]));
+  const from = own.length ? own : free;
+  const next = from[crypto.randomInt(from.length)];
+  rotation.had[name] = fresh.length ? [...had, next] : [next];
+  return texts[next];
+}
+async function changeByRotation(rotation, name) {
+  const { field, problems } = rotation;
+  const text = takeProfileText(rotation, name);
+  if (text === profileTextsOf(getClient(name))[field]) return; // It shows this one already.
+  const result = await setProfileText(name, field, text, captureAccountIdentity(name), { quiet: true });
+  if (!rotation.accounts.includes(name)) return;
+  if (result.ok) delete problems[name];
+  else if (clients.has(name)) {
+    // Waiting for Discord's limit is no failure. What only the owner can confirm is not tried again.
+    const failures = (problems[name]?.failures || 0) + (result.retryAfterMs ? 0 : 1);
+    problems[name] = {
+      error: result.error, at: Date.now(), failures,
+      until: result.retryAfterMs ? Date.now() + result.retryAfterMs : 0,
+      held: result.needsOwner || failures >= PROFILE_ROTATION_FAILURES,
+    };
+  }
+  announceProfileRotations(result.ok ? { account: name, field, text: result.text } : undefined);
+}
+async function runProfileRotation(rotation) {
+  const isCurrent = () => profileRotations.get(rotation.id) === rotation && !rotation.paused;
+  if (rotation.running || !isCurrent()) return;
+  // One timer cannot wait longer than 24 days.
+  if (rotation.nextAt - Date.now() > 1000) { scheduleProfileRotation(rotation); return; }
+  const isDue = (name) => rotation.accounts.includes(name) && clients.has(name) && !rotation.problems[name]?.held && !(rotation.problems[name]?.until > Date.now());
+  const startedAt = Date.now();
+  const names = rotation.accounts.filter(isDue);
+  const anyConnected = rotation.accounts.some((name) => clients.has(name));
+  rotation.running = true;
+  if (names.length) announceProfileRotations();
+  try {
+    for (const [index, name] of names.entries()) {
+      if (index && !await applyHumanStepPause(name, 'profileStep', 550, isCurrent)) break;
+      if (isDue(name)) await changeByRotation(rotation, name);
+    }
+  } finally {
+    rotation.running = false;
+    // `next` was pressed or the rotation was continued meanwhile: then that time counts.
+    if (rotation.nextAt <= startedAt) rotation.nextAt = Math.max(startedAt + (anyConnected ? rotation.intervalMs : 0), Date.now() + 60_000);
+    scheduleProfileRotation(rotation);
+    saveProfileRotations();
+  }
+}
+
+app.post('/api/profile/rotation/start', (req, res) => {
+  const { field, changes, texts, intervalMs, randomOrder } = req.body || {};
+  if (!Object.hasOwn(PROFILE_ROTATION_MIN_MS, String(field))) return fail(res, new Error('التدوير للبايو والستاتس فقط، والنيكنيم يبقى ثابتًا'), 400);
+  const wanted = (Array.isArray(changes) ? changes : []).filter((change) => change?.account);
+  const accounts = cleanAccounts(wanted.map(({ account }) => account));
+  if (!accounts.length) return fail(res, new Error('حدد حساباً واحداً على الأقل'), 400);
+  if (taskIntervalMs(intervalMs, 0) < PROFILE_ROTATION_MIN_MS[field]) return fail(res, new Error(`أقصر فاصل لهذا التدوير ${PROFILE_ROTATION_MIN_MS[field] / 60_000} دقائق`), 400);
+  // What the rows of the page show comes first.
+  const first = Object.fromEntries(wanted.map(({ account, text }) => [String(account).trim(), cleanProfileLines([text])[0]])
+    .filter(([, text]) => text && [...text].length <= PROFILE_TEXTS[field].limit));
+  const rotation = cleanProfileRotation({ id: crypto.randomUUID(), field, accounts, texts, intervalMs, randomOrder, first });
+  if (rotation.texts.length < 2) return fail(res, new Error('التدوير يحتاج نصين مختلفين على الأقل'), 400);
+  // An account is in one rotation of a kind; the new one replaces the old one.
+  leaveProfileRotations(accounts, (other) => other.field === field);
+  profileRotations.set(rotation.id, rotation);
+  scheduleProfileRotation(rotation);
+  saveProfileRotations();
+  return ok(res, { rotations: publicProfileRotations() });
+});
+/** The addresses that change a running rotation. */
+function changeProfileRotation(path, change) {
+  app.post(path, (req, res) => {
+    const rotation = profileRotations.get(String(req.body?.id || ''));
+    if (!rotation) return fail(res, new Error('هذا التدوير لم يعد موجودًا'), 404);
+    change(rotation, req.body);
+    saveProfileRotations();
+    return ok(res, { rotations: publicProfileRotations() });
+  });
+}
+changeProfileRotation('/api/profile/rotation/pause', (rotation, { paused }) => {
+  rotation.paused = paused !== false;
+  if (rotation.paused) clearTimeout(rotation.timer);
+  else scheduleProfileRotation(rotation);
+});
+// Now instead of at the next step, also for the accounts that waited for the owner.
+changeProfileRotation('/api/profile/rotation/next', (rotation) => {
+  for (const [name, problem] of Object.entries(rotation.problems)) if (problem?.held) delete rotation.problems[name];
+  if (rotation.running) return;
+  rotation.paused = false;
+  rotation.nextAt = Date.now();
+  scheduleProfileRotation(rotation);
+});
+changeProfileRotation('/api/profile/rotation/stop', endProfileRotation);
+changeProfileRotation('/api/profile/rotation/remove-accounts', (rotation, { accounts }) => leaveProfileRotations(cleanAccounts(accounts), (other) => other === rotation));
+
 // The dashboard reads every API answer as JSON, also for a wrong address, a
 // broken body or an unexpected error.
 app.use('/api', (_req, res) => fail(res, new Error('Unknown API address'), 404));
@@ -8610,7 +8804,7 @@ if (require.main === module) {
   app.listen(PORT, '0.0.0.0', (error) => {
     // Going on would log every account in a second time, without a page to control it.
     if (error) { console.error(`Voice Studio cannot listen on port ${PORT}: ${error.message}`); process.exit(1); }
-    console.log(`Voice Studio listening on http://localhost:${PORT}`); logDeviceCatalogStatus(); refreshWebBuildNumber().then((build) => console.log('[devices] Discord web build: ' + (build ?? 'not read, fallback in use'))); setInterval(() => refreshWebBuildNumber(), 6 * 60 * 60 * 1000).unref?.(); console.log(`[storage] dataDir=${DATA_DIR}; accountFile=${resolveDataFile('accounts.enc')}; activeTokensFile=${ACTIVE_TOKENS_FILE}; failedTokensFile=${FAILED_TOKENS_FILE}`); persistAccountSnapshots(); setInterval(() => { try { reconcileVoiceSessions(); } catch (error) { console.warn('[voice] session reconciliation failed:', error.message); } }, VOICE_RECONCILE_INTERVAL_MS).unref?.(); startVoiceWatchdog(); startupRestorePromise = restoreStartupState(); startupRestorePromise.catch((error) => console.warn('[restore] restore failed:', redact(error?.message || error)));
+    console.log(`Voice Studio listening on http://localhost:${PORT}`); logDeviceCatalogStatus(); refreshWebBuildNumber().then((build) => console.log('[devices] Discord web build: ' + (build ?? 'not read, fallback in use'))); setInterval(() => refreshWebBuildNumber(), 6 * 60 * 60 * 1000).unref?.(); console.log(`[storage] dataDir=${DATA_DIR}; accountFile=${resolveDataFile('accounts.enc')}; activeTokensFile=${ACTIVE_TOKENS_FILE}; failedTokensFile=${FAILED_TOKENS_FILE}`); persistAccountSnapshots(); setInterval(() => { try { reconcileVoiceSessions(); } catch (error) { console.warn('[voice] session reconciliation failed:', error.message); } }, VOICE_RECONCILE_INTERVAL_MS).unref?.(); startVoiceWatchdog(); startupRestorePromise = restoreStartupState(); startupRestorePromise.catch((error) => console.warn('[restore] restore failed:', redact(error?.message || error))).then(startSavedProfileRotations);
   });
   const persistBeforeExit = () => { try { humanSuite.flushRhythm(); humanSuite.profiles.flushAccountContextsSync(); persistConnectedAccounts(); persistAccountSnapshots(); persistSessions(); persistAutomationTasks(); persistPlayingSessions(); } catch (error) { console.warn('[storage] final persistence failed:', error.message); } };
   process.once('SIGTERM', () => { persistBeforeExit(); process.exit(0); });

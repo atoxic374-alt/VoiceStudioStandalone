@@ -362,6 +362,19 @@ code { color: var(--gold); font-family: ui-monospace, Consolas, monospace; font-
 .text-row .row-text { flex: 1 1 130px; }
 .text-row .input { flex: 2 1 170px; width: auto; min-width: 0; }
 #nicknameRows { max-height: 480px; padding: 2px 4px; overflow-y: auto; }
+#rotationList:empty { display: none; }
+#rotationList .member .icon-button { min-width: 30px; height: 30px; min-height: 0; margin-inline-end: -9px; padding: 0; border-color: transparent; border-radius: 50%; }
+#rotationList .member .icon-button .icon { width: 14px; height: 14px; }
+#currentList { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .8fr) minmax(0, 1.4fr) minmax(0, 1.2fr) auto; }
+#currentList > * { grid-column: 1 / -1; }
+.now-row { display: grid; grid-template-columns: subgrid; align-items: start; }
+.now-who { display: grid; gap: 6px; min-width: 0; }
+.now-cell { min-width: 0; line-height: 1.5; }
+.now-cell > small { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; }
+.now-cell p { overflow-wrap: anywhere; white-space: pre-line; font-size: 14.5px; }
+.now-cell .is-none { color: var(--faint); }
+.now-next { display: inline-flex; align-items: center; gap: 4px; color: var(--gold); }
+.now-next .icon { width: 13px; height: 13px; }
 
 .tag-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr)); gap: 8px; }
 .tag-list:empty { display: none; }
@@ -469,6 +482,9 @@ dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(3px); }
   .topbar-text p { font-size: 13.5px; }
   .card { padding: 16px; }
   .stats:not(.stats-three) { grid-template-columns: 1fr 1fr; }
+  #currentList { grid-template-columns: minmax(0, 1fr) auto; }
+  .now-row > .now-cell { grid-column: 1 / -1; }
+  .now-row > .icon-button { grid-column: 2; grid-row: 1; }
 }
 @media (max-width: 560px) {
   h1 { font-size: 20px; }

@@ -11,7 +11,8 @@ export const store = {
   playingLoaded: false,
   commands: { settings: null, timedRoom: null, recent: [] }, // written in Discord
   nitro: new Map(), // lower-case account name → Nitro and tag details
-  texts: { limits: {}, lists: {} }, // the owner's own nicknames, bios and statuses, and how long each may be
+  // The owner's own nicknames, bios and statuses, how long each may be, how often it may change by itself, and what does.
+  texts: { limits: {}, lists: {}, shortest: {}, rotations: [] },
   mediaLog: null, // what became of every Video and Stream; loaded with the Voice section
   joins: new Map(), // account → how joining a server went, or is going
   joinRun: null, // the accounts that join one after another

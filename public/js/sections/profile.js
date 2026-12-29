@@ -1,13 +1,16 @@
-// The accounts of the section, their Nitro and the server tag they show. The card for
-// nickname, bio and status is in nickname.js.
+// The accounts of the section, their Nitro and the server tag they show. The other cards
+// are in nickname.js, profile-rotation.js and profile-current.js.
 import { on, post, refresh, store, titleOf } from '../core.js';
 import { alphabetical, count, ltr, serverText, t } from '../i18n.js';
 import { loadProfile } from '../live.js';
-import { drawNickname, initNickname } from '../nickname.js';
+import { drawNickname, initNickname, rotationSource } from '../nickname.js';
 import { runOperation } from '../operations.js';
 import { accountItems, createPicker } from '../picker.js';
+import { drawCurrent, initCurrent } from '../profile-current.js';
+import { drawRotation, initRotation } from '../profile-rotation.js';
 import { byId, empty, errorText, feedback, guildIcon, h, nameLine, renderList, setDisabled, setText, showFailure, withBusy } from '../ui.js';
 
+let tab = 'change';
 let picker = null;
 let tags = null; // the last lookup: { accounts, list, unresolved }
 
@@ -121,13 +124,22 @@ export const profile = {
     press('tagsButton', findTags);
     press('tagRemoveButton', () => changeTag(null, picker.value()));
     initNickname();
+    initRotation();
+    initCurrent((account) => { picker.set([account]); tab = 'change'; this.render(); window.scrollTo(0, 0); });
+    for (const node of document.querySelectorAll('[data-profile-tab]')) {
+      node.addEventListener('click', () => { tab = node.dataset.profileTab; this.render(); });
+    }
   },
   show() { loadProfile().catch(() => {}); },
   render() {
     picker.setItems(accountItems(store.clients, { tags: accountTags }));
     const chosen = picker.value();
     setDisabled(byId('nitroButton'), !chosen.length);
+    for (const node of document.querySelectorAll('[data-profile-tab]')) node.setAttribute('aria-selected', String(node.dataset.profileTab === tab));
+    for (const node of document.querySelectorAll('[data-profile-panel]')) node.hidden = node.dataset.profilePanel !== tab;
     drawNickname(chosen);
+    drawRotation(rotationSource());
+    drawCurrent(accountTags);
     renderTags(chosen);
   },
 };

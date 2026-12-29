@@ -1,5 +1,6 @@
-// Where the new nicknames, bios and statuses come from: the owner's own list, or
-// ideas that are made up here. Nothing in this file touches the page.
+// Where the new nicknames, bios and statuses come from: the owner's own list, names
+// that are made up here, or known quotes. Nothing in this file touches the page.
+import { QUOTES } from './quotes.js';
 
 const WORDS = [
   'Majesty', 'Royal', 'Legacy', 'Eternal', 'Serenity', 'Destiny', 'Harmony', 'Victory', 'Noble', 'Prestige', 'Elegance', 'Infinity',
@@ -15,43 +16,14 @@ const NAMES = [
   'Anas', 'Badr', 'Yazeed', 'Sami', 'Adel', 'Osama', 'Basel', 'Fares', 'Mansour', 'Meshari', 'Hazem', 'Karim',
 ];
 const LETTERS = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'];
-const BIOS = {
-  en: [
-    'Stay focused', 'Quiet, but present', 'Living one day at a time', 'Coffee first, then everything else', 'Dream big, move quietly',
-    'Just here to vibe', 'Less talk, more action', 'Good things take time', 'Calm mind, clear goals', 'Here for good company',
-    'Always learning', 'Keep it simple', 'Night owl', 'Music on, world off', 'Small steps, every day', 'Somewhere between games and sleep',
-    'Making my own luck', 'No rush, no stress', 'Loyal to the few', 'Better every day',
-  ],
-  ar: [
-    'هدوء وثقة', 'أحب التركيز والهدوء', 'نعيش اللحظة', 'القهوة أولًا', 'كل شيء في وقته', 'الصمت أحيانًا إجابة', 'خطوة كل يوم',
-    'راحة البال أهم', 'القليل يكفي', 'أتعلم كل يوم', 'صحبة طيبة وسوالف', 'أحلام كبيرة وخطوات هادئة', 'بين السهر والقهوة',
-    'البساطة أجمل', 'لا استعجال ولا قلق', 'أصنع حظي بنفسي', 'الوقت كفيل بكل شيء', 'اليوم أفضل من أمس', 'على راحتي دائمًا', 'القادم أجمل',
-  ],
+const NICKNAMES = {
+  first: [...WORDS, ...NAMES, ...LETTERS.map((letter) => `Only ${letter}`)],
+  // For many accounts: only when `first` has nothing left.
+  more: () => [...[...WORDS, ...NAMES].map((word) => `Only ${word}`), ...WORDS.flatMap((word) => LETTERS.map((letter) => `${word} ${letter}`))],
 };
-const STATUSES = {
-  en: [
-    'Busy building', 'Listening to music', 'Taking a break', 'Online and focused', 'In my zone', 'Be right back', 'Chilling',
-    'Out for coffee', 'Deep focus', 'Half asleep', 'Good vibes only', 'Working on it', 'Gaming tonight', 'Just looking around',
-    'Back later', 'Thinking', 'On the road', 'Studying', 'Weekend mode', 'Here and there',
-  ],
-  ar: [
-    'مشغول الآن', 'في الاستراحة', 'أستمع للموسيقى', 'راجع بعد قليل', 'مع القهوة', 'مزاج رايق', 'أشتغل على شيء جديد', 'سهران',
-    'وقت اللعب', 'في الطريق', 'أذاكر', 'هدوء تام', 'نص نايم', 'أفكر', 'موجود', 'إجازة', 'يوم جميل', 'على الهادي', 'بعيد عن الجوال', 'نرجع لكم',
-  ],
-};
-
-// Two texts of one language in a line; both keep their reading order.
-const pairs = (texts) => texts.flatMap((one) => texts.filter((other) => other !== one).map((other) => `${one} · ${other}`));
-const phrases = ({ en, ar }) => ({ first: [...en, ...ar], more: () => [...pairs(en), ...pairs(ar)] });
-// `more` is for many accounts: only when `first` has nothing left.
-const IDEAS = {
-  nickname: {
-    first: [...WORDS, ...NAMES, ...LETTERS.map((letter) => `Only ${letter}`)],
-    more: () => [...[...WORDS, ...NAMES].map((word) => `Only ${word}`), ...WORDS.flatMap((word) => LETTERS.map((letter) => `${word} ${letter}`))],
-  },
-  bio: phrases(BIOS),
-  status: phrases(STATUSES),
-};
+/** What a bio or a status can be made of. */
+export const KINDS = Object.keys(QUOTES);
+export const quotesOf = (kinds) => kinds.flatMap((kind) => QUOTES[kind]);
 
 function shuffled(texts) {
   const result = [...texts];
@@ -73,10 +45,9 @@ function deal(own, number, given) {
     return text;
   });
 }
-function invent(field, number, avoid) {
+function invent({ first, more = () => [] }, number, avoid) {
   const used = new Set(avoid.map((text) => text.toLowerCase()));
   const free = (texts) => shuffled(texts.filter((text) => !used.has(text.toLowerCase())));
-  const { first, more } = IDEAS[field];
   const texts = free(first);
   if (texts.length < number) texts.push(...free(more()));
   while (texts.length < number) texts.push(...shuffled(first));
@@ -84,10 +55,12 @@ function invent(field, number, avoid) {
 }
 
 /**
- * New texts for `number` accounts. `own` is what the owner chose from the list; without
- * it the texts are made up. `given` stands in the other rows already, and `taken` is what
- * accounts show now: a made-up text is another one, as long as there are any left.
+ * New texts for `number` accounts. `own` is what the owner chose from the list. Without
+ * it a nickname is made up, and a bio or status is a quote of one of the `kinds`. `given`
+ * stands in the other rows already, and `taken` is what accounts show now: a new text is
+ * another one, as long as there are any left.
  */
-export function suggestTexts(field, number, { own = [], given = [], taken = [] } = {}) {
-  return own.length ? deal(own, number, given) : invent(field, number, [...given, ...taken]);
+export function suggestTexts(field, number, { own = [], kinds = KINDS, given = [], taken = [] } = {}) {
+  if (own.length) return deal(own, number, given);
+  return invent(field === 'nickname' ? NICKNAMES : { first: quotesOf(kinds) }, number, [...given, ...taken]);
 }
