@@ -5512,6 +5512,7 @@ function buildClientSnapshots() {
       voice: voice ? { guildId: voice.guildId, guildName: guild?.name || voice.guildId, guildIcon: guild?.iconURL?.({ size: 64 }) || null, channelId: voice.channelId, channelName: channel?.name || voice.channelId, selfMute: !!voice.selfMute, selfDeaf: !!voice.selfDeaf, selfVideo: !!voice.selfVideo, selfStream: !!voice.selfStream } : null,
       off: voice ? null : roomAfterOff(entry.client),
       texts: profileTextsOf(entry.client),
+      serverNicknames: serverNicknamesOf(entry.client),
     };
   });
   const connectedNames = new Set(snapshots.map((item) => item.name.toLocaleLowerCase()));
@@ -8533,22 +8534,30 @@ app.post('/api/profile/tags/apply', async (req, res) => {
 // The three texts of a profile. They work alike, but every request changes only
 // one of them, so that a new nickname can never overwrite a bio. `key` is what
 // Discord calls it, `value` writes a text the way Discord wants it (an empty one
-// removes it), and `keep` stores the answer in the connection of the account. An emoji
-// counts as two of `limit` or more, as in the boxes of the page: the login library fails
-// at a longer status, also when it comes from Discord, and that would end the server.
+// removes it), and `read` and `keep` are for what the connection of the account knows. An
+// emoji counts as two of `limit` or more, as in the boxes of the page: the login library
+// fails at a longer status, also when it comes from Discord, and that would end the server.
 const PROFILE_TEXTS = {
-  nickname: { limit: 32, endpoint: '/users/@me', key: 'global_name', value: (text) => text || null, keep: (client, value) => { client.user.globalName = value; } },
-  bio: { limit: 190, endpoint: '/users/@me/profile', key: 'bio', value: (text) => text, keep: (client, value) => { client.user.bio = value; } },
+  nickname: { limit: 32, endpoint: '/users/@me', key: 'global_name', value: (text) => text || null, read: (client) => client?.user?.globalName, keep: (client, value) => { client.user.globalName = value; } },
+  bio: { limit: 190, endpoint: '/users/@me/profile', key: 'bio', value: (text) => text, read: (client) => client?.user?.bio, keep: (client, value) => { client.user.bio = value; } },
   status: {
     limit: 128,
     endpoint: '/users/@me/settings',
     key: 'custom_status',
     value: (text) => (text ? { text, emoji_id: null, emoji_name: null, expires_at: null } : null),
+    read: (client) => client?.settings?.customStatus,
     // Others see the status that the connection of the account shows, so it is told as well,
     // as the login library does.
     keep: (client, value) => { client.settings._patch({ custom_status: value }); },
   },
 };
+// A server can show another nickname for the account than the rest of Discord does.
+const ownMember = (client, guildId) => client?.guilds?.cache?.get?.(guildId)?.members?.cache?.get?.(client.user?.id);
+const nicknameIn = (guildId) => ({
+  ...PROFILE_TEXTS.nickname, endpoint: `/guilds/${guildId}/members/@me`, key: 'nick',
+  read: (client) => ownMember(client, guildId)?.nickname,
+  keep: (client, value) => { const member = ownMember(client, guildId); if (member) member.nickname = value; },
+});
 /** The text in Discord's form of a value, '' for none; undefined when Discord did not say. */
 function profileTextOf(value) {
   if (value === undefined) return undefined;
@@ -8558,11 +8567,12 @@ function profileTextOf(value) {
 }
 /** What the account shows now, as far as its own connection knows it. */
 function profileTextsOf(client) {
-  return {
-    nickname: profileTextOf(client?.user?.globalName),
-    bio: profileTextOf(client?.user?.bio),
-    status: profileTextOf(client?.settings?.customStatus),
-  };
+  return Object.fromEntries(Object.entries(PROFILE_TEXTS).map(([field, { read }]) => [field, profileTextOf(read(client))]));
+}
+/** The nicknames that the account has in single servers, by the id of the server. */
+function serverNicknamesOf(client) {
+  return Object.fromEntries([...(client?.guilds?.cache?.keys?.() || [])]
+    .map((guildId) => [guildId, profileTextOf(ownMember(client, guildId)?.nickname)]).filter(([, nickname]) => nickname));
 }
 /** The reasons in Discord's answer to a value it does not accept, without the JSON around them. */
 function refusedValueReasons(errors) {
@@ -8616,18 +8626,20 @@ app.post('/api/profile/texts/list', (req, res) => {
   return ok(res, { list, added: added.length, known: lines.length - added.length - tooLong.length, tooLong });
 });
 
-async function setProfileText(name, field, text, identity, { quiet = false } = {}) {
-  const { limit, endpoint, key, value, keep } = PROFILE_TEXTS[field];
-  const base = { account: name, field };
+/** `guildId`: the nickname changes only in this server. */
+async function setProfileText(name, field, text, identity, { quiet = false, guildId = '' } = {}) {
+  const { limit, endpoint, key, value, read, keep } = guildId ? nicknameIn(guildId) : PROFILE_TEXTS[field];
+  const base = { account: name, field, ...(guildId && { guildId }) };
   const progress = (status, details) => { if (!quiet) emitLive('profile.text.progress', { ...base, status, ...details }); };
   const clientNow = () => clients.get(currentIdentityName(identity))?.client;
   progress('running');
   try {
     if (!identity) throw new Error(`Account is not connected: ${name}`);
     if (text.length > limit) throw new Error(`النص أطول من المسموح (${limit} حرفًا كحد أقصى)`);
+    if (guildId && !isGuildMember(identity.name, guildId)) throw new Error('الحساب ليس عضوًا في هذا السيرفر');
     let before;
     const answer = await withProfileWriteLock(identity.name, () => {
-      before = profileTextsOf(clientNow())[field];
+      before = profileTextOf(read(clientNow()));
       return discordUserRest(name, endpoint, {
         identity,
         method: 'PATCH',
@@ -8651,27 +8663,41 @@ async function setProfileText(name, field, text, identity, { quiet = false } = {
   } catch (error) {
     const waitMs = error?.status === 429 ? discordRetryAfterMs(error) : 0;
     const message = waitMs ? `Discord يحد من هذا التغيير الآن؛ أعد المحاولة بعد ${Math.ceil(waitMs / 1000)} ثانية`
-      : refusedValueReasons(error?.rawError?.errors).join(' — ') || discordErrorDetails(error, 'فشل التغيير');
+      : guildId && Number(error?.code) === 50013 ? 'السيرفر لا يسمح لهذا الحساب بتغيير النيكنيم'
+        : refusedValueReasons(error?.rawError?.errors).join(' — ') || discordErrorDetails(error, 'فشل التغيير');
     const result = { ok: false, ...base, error: redact(message), retryAfterMs: waitMs, needsOwner: !!extractCaptchaPayload(error) };
     progress('failed', result);
     return result;
   }
 }
 
+// After so many accounts in a row that Discord wants a CAPTCHA from, it wants one from all.
+const PROFILE_CAPTCHAS_MAX = 3;
 app.post('/api/profile/texts/apply', async (req, res) => {
   const { field, changes } = req.body || {};
   if (!Object.hasOwn(PROFILE_TEXTS, String(field))) return fail(res, new Error('اختر النيكنيم أو البايو أو الستاتس'), 400);
   // An empty text removes what the account has, so a missing one is no change at all.
-  const texts = new Map((Array.isArray(changes) ? changes : []).filter((change) => typeof change?.text === 'string')
-    .map(({ account, text }) => [String(account || '').trim(), text.trim()]));
-  const accounts = cleanAccounts([...texts.keys()]);
+  const wanted = new Map((Array.isArray(changes) ? changes : []).filter((change) => typeof change?.text === 'string')
+    .map(({ account, text, guildId }) => [String(account || '').trim(), { text: text.trim(), guildId: field === 'nickname' ? String(guildId || '') : '' }]));
+  const accounts = cleanAccounts([...wanted.keys()]);
   if (!accounts.length) return fail(res, new Error('حدد حساباً واحداً على الأقل'), 400);
+  if ([...wanted.values()].some(({ guildId }) => guildId && !/^\d+$/.test(guildId))) return fail(res, new Error('السيرفر المختار غير صالح'), 400);
 
   const results = [];
   const identities = accounts.map((name) => captureAccountIdentity(name));
+  let captchas = 0; // in a row
   for (let i = 0; i < accounts.length; i += 1) {
     const name = accounts[i];
-    results.push(await setProfileText(name, field, texts.get(name), identities[i]));
+    const { text, guildId } = wanted.get(name);
+    if (captchas >= PROFILE_CAPTCHAS_MAX) {
+      const result = { ok: false, account: name, field, notTried: true, error: 'لم نجرّب هذا الحساب لأن Discord طلب التحقق (CAPTCHA) من الحسابات التي قبله' };
+      emitLive('profile.text.progress', { ...result, status: 'failed' });
+      results.push(result);
+      continue;
+    }
+    const result = await setProfileText(name, field, text, identities[i], { guildId });
+    results.push(result);
+    captchas = result.needsOwner ? captchas + 1 : 0;
     if (i < accounts.length - 1) await applyHumanStepPause(name, 'profileStep', 550);
   }
   const summary = {

@@ -11,21 +11,27 @@ let edit = () => {};
 
 function rowData(client, tagsOf) {
   const online = isOnline(client);
+  const { voice, serverNicknames } = client;
+  const here = voice && serverNicknames?.[voice.guildId];
   return {
     name: client.name, title: accountTitle(client), avatar: client.avatar,
     tags: online ? tagsOf(client) : [{ text: t(`status.${accountStatus(client)}`), tone: 'warn' }],
     cells: FIELDS.map((field) => {
       const rotation = rotationOf(client.name, field);
-      return { field, text: client.texts?.[field], rotation: rotation && { paused: rotation.paused, nextAt: rotation.nextAt } };
+      return {
+        field, text: client.texts?.[field], rotation: rotation && { paused: rotation.paused, nextAt: rotation.nextAt },
+        here: field === 'nickname' && here ? { server: voice.guildName, text: here } : null, // in the server of its room
+      };
     }),
   };
 }
 // Without a text there is none; a dash says that it is not known.
-function cell({ field, text, rotation }) {
+function cell({ field, text, rotation, here }) {
   return h('div', { class: 'now-cell' },
     h('small', {}, t(`nickname.tab.${field}`),
       rotation && h('span', { class: 'now-next', title: t(`rotation.title.${field}`) }, icon('rotate'), rotation.paused ? t('task.paused') : countdown(rotation.nextAt))),
-    text ? h('p', {}, h('bdi', {}, text)) : h('p', { class: 'is-none' }, text === '' ? t('current.none') : '—'));
+    text ? h('p', {}, h('bdi', {}, text)) : h('p', { class: 'is-none' }, text === '' ? t('current.none') : '—'),
+    here && h('small', {}, t('nickname.nowIn', here)));
 }
 function currentRow({ name, title, tags, cells }) {
   return h('div', { class: 'row now-row' },
