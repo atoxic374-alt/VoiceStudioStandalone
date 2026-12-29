@@ -6052,7 +6052,10 @@ function connectionConflict(message) {
 async function connectOne(token, name) {
   if (typeof token !== 'string' || !token.trim()) throw new Error('A Discord token is required');
   let finalName = String(name || '').trim().slice(0, 48);
-  const normalizedToken = token.trim();
+  // The same cleaning as the one that matches saved accounts and refused tokens, so
+  // a token pasted between quotes is sent to Discord as the bare value.
+  const normalizedToken = normalizeDiscordTokenInput(token);
+  if (!normalizedToken) throw new Error('A Discord token is required');
   const tokenConnectionKey = connectionTokenKey(normalizedToken);
   const requestedNameKey = finalName.toLocaleLowerCase();
   const startedAt = Date.now();
