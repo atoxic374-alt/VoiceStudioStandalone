@@ -127,6 +127,69 @@ describe('accounts and their tokens', { concurrency: 32 }, () => {
     await removed('works');
   });
 
+  test('a refused token is not sent again and again, and is used again once Discord accepts it', async () => {
+    await linkNew('paused');
+    const entry = clients.get('paused');
+    const sent = () => discord.requests.filter(({ user }) => user === 'paused').length;
+    refuseRequests('paused');
+    await assert.rejects(entry.client.fetchInvite('anything'), { httpStatus: 401 });
+    await until(() => entry.requestsRefusedUntil, 'the refusal to be confirmed');
+    assert.equal((await shown('paused')).health.requestsRefused, true, 'the page says so');
+
+    const before = sent();
+    for (let attempt = 0; attempt < 20; attempt += 1) await assert.rejects(entry.client.fetchInvite('anything'), { httpStatus: 401 });
+    const { ok, error } = (await post('/api/profile/tags/apply', { accounts: ['paused'], guildId: HUB })).results[0];
+    assert.deepEqual([ok, /الصق له توكنًا جديدًا/.test(error)], [false, true]);
+    assert.equal(sent(), before, 'nothing reached Discord');
+
+    // After the pause one request asks again.
+    entry.requestsRefusedUntil = Date.now() - 1;
+    await assert.rejects(entry.client.fetchInvite('anything'), { httpStatus: 401 });
+    await until(() => entry.requestsRefusedUntil > Date.now(), 'the next pause');
+    assert.equal(sent(), before + 2, 'the request and the question about the token');
+
+    entry.requestsRefusedUntil = Date.now() - 1;
+    refusing.delete('paused');
+    assert.equal((await post('/api/profile/tags/apply', { accounts: ['paused'], guildId: HUB })).results[0].ok, true);
+    assert.equal((await shown('paused')).health.requestsRefused, false);
+    assert.equal(clients.get('paused'), entry, 'all on the same connection');
+  });
+
+  test('a new token continues an account that is still connected with a refused one', async () => {
+    const user = discord.addUser('swapped', { guilds: [HUB] });
+    const tokenOf = (part) => `${Buffer.from(user.id).toString('base64')}.${part}.x`;
+    user.token = tokenOf('old');
+    assert.equal((await post('/api/discord/connect', { name: 'Kept name', token: tokenOf('old') })).success, true);
+    await startPlaying('Kept name');
+    const rotation = await startRotation('Kept name');
+    const room = atDiscord('swapped');
+    const old = clients.get('Kept name');
+
+    // While Discord accepts the old token, a second one is still a mistake.
+    user.token = tokenOf('new');
+    const early = await post('/api/discord/connect', { token: tokenOf('new') });
+    assert.deepEqual([early.success, /متصل مسبقًا/.test(early.error)], [false, true]);
+    await assert.rejects(old.client.fetchInvite('anything'), { httpStatus: 401 });
+    await until(() => old.requestsRefusedUntil, 'the refusal to be confirmed');
+
+    for (const [name, part] of [['', 'new'], ['Kept name', 'newer']]) {
+      user.token = tokenOf(part);
+      const current = clients.get('Kept name');
+      current.requestsRefusedUntil ||= Date.now() + 60_000;
+      const answer = await post('/api/discord/connect', { name, token: tokenOf(part) });
+      assert.deepEqual([answer.success, answer.name], [true, 'Kept name'], answer.error);
+      assert.notEqual(clients.get('Kept name'), current);
+      assert.equal(server.loadAccounts().filter(({ name: saved }) => saved === 'Kept name').map(({ token }) => token).join(), tokenOf(part));
+      assert.equal((await snapshot()).clients.filter(({ id }) => id === user.id).length, 1, 'one entry');
+      await until(() => atDiscord('swapped')?.room === room.room, 'the account to return to its room');
+      assert.deepEqual(rotation.accounts, ['Kept name']);
+      assert.equal(playingSessions.get('Kept name').active, true);
+      assert.equal((await shown('Kept name')).health.requestsRefused, false);
+    }
+    await nextStep(rotation);
+    assert.equal(rotation.accountStatus['Kept name'].ok, true);
+  });
+
   test('a lost connection that comes back removes nobody, also while requests are refused', async () => {
     await linkNew('blips');
     const { client } = clients.get('blips');
