@@ -160,7 +160,8 @@ const handlers = {
   'profile.rotations': ({ rotations, changed }) => {
     store.texts.rotations = rotations;
     const texts = changed && findClient(changed.account)?.texts;
-    if (texts) texts[changed.field] = changed.text;
+    if (changed?.guildId) snapshotSoon();
+    else if (texts) texts[changed.field] = changed.text;
     refresh();
   },
 };

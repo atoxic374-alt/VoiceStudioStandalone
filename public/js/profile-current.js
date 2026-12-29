@@ -1,6 +1,7 @@
 // What every account has now: nickname, bio and status side by side.
 import { accountStatus, accountTitle, findClient, isOnline, refresh, store } from './core.js';
 import { alphabetical, t } from './i18n.js';
+import { shownInServer } from './nickname.js';
 import { rotationOf } from './profile-rotation.js';
 import { avatar, byId, chip, countdown, empty, h, icon, iconButton, nameLine, renderList } from './ui.js';
 
@@ -11,8 +12,7 @@ let edit = () => {};
 
 function rowData(client, tagsOf) {
   const online = isOnline(client);
-  const { voice, serverNicknames } = client;
-  const here = voice && serverNicknames?.[voice.guildId];
+  const { server, texts } = shownInServer(client.name);
   return {
     name: client.name, title: accountTitle(client), avatar: client.avatar,
     tags: online ? tagsOf(client) : [{ text: t(`status.${accountStatus(client)}`), tone: 'warn' }],
@@ -20,7 +20,7 @@ function rowData(client, tagsOf) {
       const rotation = rotationOf(client.name, field);
       return {
         field, text: client.texts?.[field], rotation: rotation && { paused: rotation.paused, nextAt: rotation.nextAt },
-        here: field === 'nickname' && here ? { server: voice.guildName, text: here } : null, // in the server of its room
+        here: texts[field] ? { server, text: texts[field] } : null, // what the server shows instead
       };
     }),
   };
@@ -42,7 +42,7 @@ function currentRow({ name, title, tags, cells }) {
     cells.map(cell),
     iconButton(t('current.edit', { account: title }), 'edit', { dataset: { act: 'edit' }, onclick: () => edit(name) }));
 }
-const matches = (client, query) => [accountTitle(client), client.name, client.username, ...FIELDS.map((field) => client.texts?.[field])]
+const matches = (client, query) => [accountTitle(client), client.name, client.username, ...FIELDS.map((field) => client.texts?.[field]), ...Object.values(shownInServer(client.name).texts)]
   .some((value) => String(value || '').toLocaleLowerCase().includes(query));
 
 /** `onEdit` gets the account whose texts should be changed. */

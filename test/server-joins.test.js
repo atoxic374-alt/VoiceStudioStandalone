@@ -240,13 +240,15 @@ describe('several accounts', () => {
     assert.equal(eventsOf('join.run').at(-1).run.active, false);
   });
 
-  test('stop when Discord finds three joins in a row suspicious', async () => {
+  test('go on to the last account, however many Discord refuses in a row', async () => {
     serverFor('watched');
-    await link('w1', 'w2', 'w3', 'w4', 'w5');
-    refuse('watched', () => FakeDiscord.json(403, { message: 'Unknown Message', code: 10008 }));
-    await start(['w1', 'w2', 'w3', 'w4', 'w5'], 'watched');
+    const names = ['w1', 'w2', 'w3', 'w4', 'w5'];
+    await link(...names);
+    refuse('watched', () => (invitesUsed('w5') ? undefined : FakeDiscord.json(403, { message: 'Unknown Message', code: 10008 })));
+    await start(names, 'watched');
     const end = await finished();
-    assert.deepEqual([end.run.refused, statuses(end)], [true, ['w1:failed', 'w2:failed', 'w3:failed', 'w4:stopped', 'w5:stopped']]);
+    assert.deepEqual([end.run.done, statuses(end)], [5, ['w1:failed', 'w2:failed', 'w3:failed', 'w4:failed', 'w5:done']]);
+    assert.deepEqual(names.map(invitesUsed), [1, 1, 1, 1, 1], 'a refused account is not asked again');
   });
 
   test('a stop cuts the wait of an account that Discord limited', async () => {

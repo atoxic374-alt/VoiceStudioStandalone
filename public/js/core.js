@@ -91,6 +91,13 @@ export function writeStorage(key, value) {
 export const findClient = (name) => store.clients.find((client) => client.name === name);
 export const accountTitle = (client) => client?.nickname || client?.displayName || client?.username || client?.name || '';
 export const titleOf = (name) => accountTitle(findClient(name)) || name;
+/** The nickname, bio or status that an account shows in a server, or without one in all of Discord. Undefined: not known. */
+export function profileText(name, field, guildId = '') {
+  const client = findClient(name);
+  if (!guildId) return client?.texts?.[field];
+  const none = field === 'nickname' && client?.serverTexts ? '' : undefined; // Discord does not tell a server's bio.
+  return client?.serverTexts?.[guildId]?.[field] ?? none;
+}
 export const isOnline = (client) => !!client?.id;
 export const onlineClients = () => store.clients.filter(isOnline);
 

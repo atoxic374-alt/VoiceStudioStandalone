@@ -183,15 +183,13 @@
               <p class="feedback" id="profileFeedback" role="status" hidden></p>
             </div>
             <div class="card">
-              <div class="card-head">
-                <h2 data-i18n="nickname.title"></h2>
-                <div class="tabs" role="group" data-i18n-label="nickname.tabs">
-                  <button type="button" data-text-field="nickname" data-i18n="nickname.tab.nickname"></button>
-                  <button type="button" data-text-field="bio" data-i18n="nickname.tab.bio"></button>
-                  <button type="button" data-text-field="status" data-i18n="nickname.tab.status"></button>
-                </div>
+              <div class="card-head"><h2 data-i18n="nickname.title"></h2></div>
+              <label class="field"><span data-i18n="nickname.place"></span><button class="input menu" type="button" id="nicknamePlace"></button></label>
+              <div class="tabs" role="group" data-i18n-label="nickname.tabs">
+                <button type="button" data-text-field="nickname" data-i18n="nickname.tab.nickname"></button>
+                <button type="button" data-text-field="bio" data-i18n="nickname.tab.bio"></button>
+                <button type="button" data-text-field="status" data-i18n="nickname.tab.status"></button>
               </div>
-              <label class="field" id="nicknamePlaceField"><span data-i18n="nickname.place"></span><button class="input menu" type="button" id="nicknamePlace"></button></label>
               <p class="note" id="nicknameNote"></p>
               <div class="columns">
                 <div class="stack">
@@ -219,7 +217,8 @@
               <p class="hint" id="nicknameRotates" hidden></p>
               <p class="feedback" id="nicknameFeedback" role="status" hidden></p>
               <div class="actions">
-                <button class="button primary" type="button" id="nicknameApply"><svg class="icon" aria-hidden="true"><use href="#i-edit"/></svg><span></span></button>
+                <button class="button primary" type="button" id="nicknameApplyAll"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span></span></button>
+                <button class="button" type="button" id="nicknameApply"><svg class="icon" aria-hidden="true"><use href="#i-edit"/></svg><span></span></button>
                 <button class="button" type="button" id="nicknameUndo" hidden><svg class="icon" aria-hidden="true"><use href="#i-rotate"/></svg><span></span></button>
                 <button class="button ghost" type="button" id="nicknameRemove"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg><span></span></button>
               </div>

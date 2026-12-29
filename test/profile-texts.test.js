@@ -15,11 +15,15 @@ const { clients, rotations, playingSessions } = server;
 const HOUR = 3_600_000;
 const { json } = FakeDiscord;
 const user = (name) => discord.users.get(name);
-const onDiscord = (name) => ({ nickname: user(name).globalName, bio: user(name).bio, status: user(name).customStatus?.text || null });
+/** The nickname is the one in the server HUB; bio and status are those of all Discord. */
+const onDiscord = (name) => ({ nickname: user(name).members.get(HUB)?.nick || null, bio: user(name).bio, status: user(name).customStatus?.text || null });
 /** The status that other people see beside the account. */
 const seenByOthers = (name) => (discord.presences.get(user(name).id) || []).find(({ type }) => type === 4)?.state || null;
-const onPage = async (name) => (await get('/api/dashboard/snapshot')).clients.find((client) => client.name === name)?.texts;
-const apply = (field, texts) => post('/api/profile/texts/apply', { field, changes: Object.entries(texts).map(([account, text]) => ({ account, text })) });
+async function onPage(name) {
+  const { texts, serverTexts } = (await get('/api/dashboard/snapshot')).clients.find((client) => client.name === name);
+  return { ...texts, nickname: serverTexts[HUB]?.nickname || '' };
+}
+const apply = (field, texts, guildId = field === 'nickname' ? HUB : '') => post('/api/profile/texts/apply', { field, changes: Object.entries(texts).map(([account, text]) => ({ account, text, guildId })) });
 const requestsOf = (name) => discord.requests.filter((request) => request.user === name && request.method === 'PATCH');
 const savedFile = () => JSON.parse(fs.readFileSync(path.join(app.DATA_DIR, 'profile-texts.json'), 'utf8'));
 function answerOnce(matches, response) {
@@ -41,7 +45,7 @@ test('a nickname, a bio and a status reach Discord, each alone, and others see t
   user('quiet-one').quiet = true;
   for (const name of ['writer', 'quiet-one']) {
     const steps = [
-      ['nickname', 'Majesty', '/users/@me', { global_name: 'Majesty' }],
+      ['nickname', 'Majesty', `/guilds/${HUB}/members/@me`, { nick: 'Majesty' }],
       ['bio', 'إن مع العسر يسرا', '/users/@me/profile', { bio: 'إن مع العسر يسرا' }],
       ['status', 'Only A 🌙', '/users/@me/settings', { custom_status: { text: 'Only A 🌙', emoji_id: null, emoji_name: null, expires_at: null } }],
     ];
@@ -63,9 +67,11 @@ test('a nickname, a bio and a status reach Discord, each alone, and others see t
       assert.deepEqual([result.ok, result.text, result.before], [true, '', expected[field]], result.error);
     }
     assert.deepEqual(onDiscord(name), { nickname: null, bio: '', status: null });
+    assert.equal(user(name).globalName, name, 'the name that all of Discord shows was never touched');
     assert.equal(seenByOthers(name), null);
     assert.deepEqual(await onPage(name), { nickname: '', bio: '', status: '' });
   }
+  assert.equal((await apply('nickname', { writer: 'Majesty' }, '')).status, 400, 'a nickname needs a server');
 });
 
 // The login library fails at a status with more than 128 letters, wherever it comes from,
@@ -91,10 +97,10 @@ test('the longest texts are set, and a longer one is refused before Discord is a
 
 test('one account that Discord refuses does not stop the others, and the reason is shown', async () => {
   connect('fine-a', 'refused-b', 'limited-c', 'captcha-d', 'ignored-e', 'fine-f');
-  answerOnce(({ user: name }) => name === 'refused-b', () => json(400, { message: 'Invalid Form Body', code: 50035, errors: { global_name: { _errors: [{ code: 'X', message: 'This name is not allowed' }] } } }));
+  answerOnce(({ user: name }) => name === 'refused-b', () => json(400, { message: 'Invalid Form Body', code: 50035, errors: { nick: { _errors: [{ code: 'X', message: 'This name is not allowed' }] } } }));
   answerOnce(({ user: name }) => name === 'limited-c', () => json(429, { message: 'You are being rate limited.', retry_after: 0.1, global: false }, { 'retry-after': '0.1' }));
   answerOnce(({ user: name }) => name === 'captcha-d', () => json(400, { captcha_key: ['captcha-required'], captcha_sitekey: 'x', captcha_service: 'hcaptcha' }));
-  answerOnce(({ user: name }) => name === 'ignored-e', () => json(200, { global_name: 'ignored-e' }));
+  answerOnce(({ user: name }) => name === 'ignored-e', () => json(200, { nick: null }));
   const names = ['fine-a', 'refused-b', 'limited-c', 'captcha-d', 'ignored-e', 'fine-f', 'not-connected'];
   const { results, summary } = await apply('nickname', Object.fromEntries(names.map((name) => [name, `New ${name}`])));
   assert.deepEqual(results.map(({ account, ok }) => [account, ok]), [['fine-a', true], ['refused-b', false], ['limited-c', true], ['captcha-d', false], ['ignored-e', false], ['fine-f', true], ['not-connected', false]]);
@@ -102,7 +108,7 @@ test('one account that Discord refuses does not stop the others, and the reason 
   assert.equal(results[1].error, 'This name is not allowed');
   assert.equal(results[3].needsOwner, true);
   for (const name of ['fine-a', 'limited-c', 'fine-f']) assert.equal(onDiscord(name).nickname, `New ${name}`);
-  assert.equal(onDiscord('refused-b').nickname, 'refused-b');
+  assert.equal(onDiscord('refused-b').nickname, null);
   // The page follows every account, and the token in Discord's answer never leaves the server.
   assert.ok(names.every((name) => eventsOf('profile.text.progress').some((event) => event.account === name && ['done', 'failed'].includes(event.status))));
   assert.doesNotMatch(JSON.stringify([results, eventsOf('profile.text.progress')]), /fake\.token/);
@@ -148,7 +154,7 @@ test('a rotation sets every status and bio of its list on Discord, and the nickn
     for (const name of names) assert.deepEqual([...had[name]].sort(), [...texts].sort(), 'each text once before one comes again');
     if (field === 'status') for (const name of names) assert.equal(seenByOthers(name), had[name].at(-1));
     assert.deepEqual((await rotationNow(id)).problems, {});
-    assert.deepEqual(names.map((name) => onDiscord(name).nickname), names);
+    assert.deepEqual(names.map((name) => [onDiscord(name).nickname, user(name).globalName]), names.map((name) => [null, name]));
   }
   assert.match((await post('/api/profile/rotation/start', { field: 'nickname', changes: [{ account: 'turn-a' }], texts: ['a', 'b'], intervalMs: HOUR })).error, /النيكنيم يبقى ثابتًا/);
 });

@@ -5512,7 +5512,8 @@ function buildClientSnapshots() {
       voice: voice ? { guildId: voice.guildId, guildName: guild?.name || voice.guildId, guildIcon: guild?.iconURL?.({ size: 64 }) || null, channelId: voice.channelId, channelName: channel?.name || voice.channelId, selfMute: !!voice.selfMute, selfDeaf: !!voice.selfDeaf, selfVideo: !!voice.selfVideo, selfStream: !!voice.selfStream } : null,
       off: voice ? null : roomAfterOff(entry.client),
       texts: profileTextsOf(entry.client),
-      serverNicknames: serverNicknamesOf(entry.client),
+      serverTexts: serverTextsOf(entry.client),
+      serverBio: hasServerBio(entry.client),
     };
   });
   const connectedNames = new Set(snapshots.map((item) => item.name.toLocaleLowerCase()));
@@ -6587,7 +6588,7 @@ const pendingServerJoins = new Set();
 // How joining went for each account. It is kept here because the person leaves the
 // page to finish a step in the Discord app, and phones pause a page in the background.
 const joinProcesses = new Map(); // lower-case account name -> its latest process
-let joinRun = null; // the accounts that join one after another: { id, active, stopping, refused, guild, total, done, current }
+let joinRun = null; // the accounts that join one after another: { id, active, stopping, guild, total, done, current }
 let joinRunStop = null; // aborts the waits of the account that is joining now
 const inviteResolutionCache = new Map();
 const INVITE_CACHE_TTL_MS = Math.max(5000, Number(process.env.TS_INVITE_CACHE_TTL_MS || 45_000));
@@ -7096,13 +7097,13 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
 
 // --- Several accounts ----------------------------------------------------------
 // One after another and on the server: the page only follows the live events, so
-// it can be closed meanwhile.
+// it can be closed meanwhile. An account that Discord refuses does not stop the others,
+// however many there are; the owner can stop the run.
 const JOIN_PAUSE_MS = 2000;
-const JOIN_REFUSALS_BEFORE_STOP = 3;
 function startServerJoins(accountNames, { inviteCode, invite, context, postJoin }) {
   const guild = { id: String(invite.guild.id), name: String(invite.guild.name || 'Discord server') };
   const wanted = wantedSteps(postJoin);
-  const run = { id: crypto.randomUUID(), active: true, stopping: false, refused: false, guild, total: accountNames.length, done: 0, current: null };
+  const run = { id: crypto.randomUUID(), active: true, stopping: false, guild, total: accountNames.length, done: 0, current: null };
   const changed = () => emitLive('join.run', { run: { ...run } });
   joinRun = run;
   const stop = new AbortController();
@@ -7118,7 +7119,6 @@ function startServerJoins(accountNames, { inviteCode, invite, context, postJoin 
   changed();
 
   const work = async () => {
-    let refusals = 0;
     let requested = false;
     for (const { name: requestedName, identity } of queue) {
       const name = currentIdentityName(identity) || requestedName;
@@ -7131,9 +7131,6 @@ function startServerJoins(accountNames, { inviteCode, invite, context, postJoin 
       if (result.verified) await runPostJoinSteps(name, result, postJoin, identity);
       requested = !result.alreadyJoined;
       run.done += 1;
-      // Discord finds these joins suspicious. Going on would put more accounts at risk.
-      refusals = result.needs === 'byHand' ? refusals + 1 : 0;
-      if (refusals >= JOIN_REFUSALS_BEFORE_STOP && run.done < run.total) Object.assign(run, { stopping: true, refused: true });
     }
   };
   work().catch((error) => console.error('[join] run failed:', redact(error?.message || error))).finally(() => {
@@ -8537,8 +8534,10 @@ app.post('/api/profile/tags/apply', async (req, res) => {
 // removes it), and `read` and `keep` are for what the connection of the account knows. An
 // emoji counts as two of `limit` or more, as in the boxes of the page: the login library
 // fails at a longer status, also when it comes from Discord, and that would end the server.
+// The nickname has no address here: it changes only inside a server, because Discord wants
+// a CAPTCHA for the name that all of Discord shows.
 const PROFILE_TEXTS = {
-  nickname: { limit: 32, endpoint: '/users/@me', key: 'global_name', value: (text) => text || null, read: (client) => client?.user?.globalName, keep: (client, value) => { client.user.globalName = value; } },
+  nickname: { limit: 32, value: (text) => text || null, read: (client) => client?.user?.globalName },
   bio: { limit: 190, endpoint: '/users/@me/profile', key: 'bio', value: (text) => text, read: (client) => client?.user?.bio, keep: (client, value) => { client.user.bio = value; } },
   status: {
     limit: 128,
@@ -8551,13 +8550,22 @@ const PROFILE_TEXTS = {
     keep: (client, value) => { client.settings._patch({ custom_status: value }); },
   },
 };
-// A server can show another nickname for the account than the rest of Discord does.
+// What a server can show instead of the text of all Discord: a nickname, and with Nitro a
+// bio. A status is one for all of Discord. `property` is where the member of the account has
+// it; the bio is there only after it was set here, because Discord does not send it.
+const SERVER_TEXTS = { nickname: { key: 'nick', property: 'nickname' }, bio: { key: 'bio', property: 'bio' } };
+const hasServerBio = (client) => describeNitroTier(client?.user?.premiumType).tier === 'nitro';
 const ownMember = (client, guildId) => client?.guilds?.cache?.get?.(guildId)?.members?.cache?.get?.(client.user?.id);
-const nicknameIn = (guildId) => ({
-  ...PROFILE_TEXTS.nickname, endpoint: `/guilds/${guildId}/members/@me`, key: 'nick',
-  read: (client) => ownMember(client, guildId)?.nickname,
-  keep: (client, value) => { const member = ownMember(client, guildId); if (member) member.nickname = value; },
-});
+/** How a text is read and changed in one server, or without a server in all of Discord. */
+function profileTextIn(field, guildId) {
+  if (!guildId) return PROFILE_TEXTS[field];
+  const { key, property } = SERVER_TEXTS[field];
+  return {
+    ...PROFILE_TEXTS[field], key, endpoint: `/guilds/${guildId}/members/@me`,
+    read: (client) => ownMember(client, guildId)?.[property],
+    keep: (client, value) => { const member = ownMember(client, guildId); if (member) member[property] = value; },
+  };
+}
 /** The text in Discord's form of a value, '' for none; undefined when Discord did not say. */
 function profileTextOf(value) {
   if (value === undefined) return undefined;
@@ -8569,10 +8577,16 @@ function profileTextOf(value) {
 function profileTextsOf(client) {
   return Object.fromEntries(Object.entries(PROFILE_TEXTS).map(([field, { read }]) => [field, profileTextOf(read(client))]));
 }
-/** The nicknames that the account has in single servers, by the id of the server. */
-function serverNicknamesOf(client) {
-  return Object.fromEntries([...(client?.guilds?.cache?.keys?.() || [])]
-    .map((guildId) => [guildId, profileTextOf(ownMember(client, guildId)?.nickname)]).filter(([, nickname]) => nickname));
+const shownText = (client, field, guildId) => profileTextOf(profileTextIn(field, guildId).read(client));
+/** What single servers show instead, by the id of the server. A nickname that is not in it does not exist, a bio is unknown. */
+function serverTextsOf(client) {
+  const servers = {};
+  for (const guildId of client?.guilds?.cache?.keys?.() || []) {
+    const nickname = shownText(client, 'nickname', guildId);
+    const bio = shownText(client, 'bio', guildId);
+    if (nickname || bio !== undefined) servers[guildId] = { ...(nickname && { nickname }), ...(bio !== undefined && { bio }) };
+  }
+  return servers;
 }
 /** The reasons in Discord's answer to a value it does not accept, without the JSON around them. */
 function refusedValueReasons(errors) {
@@ -8586,7 +8600,7 @@ const PROFILE_LIST_MAX = 1000;
 // A rotation does not change the texts more often than this.
 const PROFILE_ROTATION_MIN_MS = { bio: 10 * 60_000, status: 5 * 60_000 };
 // What a rotation keeps for each account. Renaming and removing an account both use this list.
-const PROFILE_ROTATION_ACCOUNT_FIELDS = ['first', 'had', 'problems'];
+const PROFILE_ROTATION_ACCOUNT_FIELDS = ['first', 'had', 'problems', 'servers'];
 const cleanProfileLines = (lines) => [...new Set((Array.isArray(lines) ? lines : [])
   .map((line) => (typeof line === 'string' ? line.replace(/\s+/g, ' ').trim() : '')).filter(Boolean))];
 const profileTextLists = { nickname: [], bio: [], status: [] };
@@ -8626,9 +8640,9 @@ app.post('/api/profile/texts/list', (req, res) => {
   return ok(res, { list, added: added.length, known: lines.length - added.length - tooLong.length, tooLong });
 });
 
-/** `guildId`: the nickname changes only in this server. */
+/** `guildId`: the text changes only in this server. */
 async function setProfileText(name, field, text, identity, { quiet = false, guildId = '' } = {}) {
-  const { limit, endpoint, key, value, read, keep } = guildId ? nicknameIn(guildId) : PROFILE_TEXTS[field];
+  const { limit, endpoint, key, value, read, keep } = profileTextIn(field, guildId);
   const base = { account: name, field, ...(guildId && { guildId }) };
   const progress = (status, details) => { if (!quiet) emitLive('profile.text.progress', { ...base, status, ...details }); };
   const clientNow = () => clients.get(currentIdentityName(identity))?.client;
@@ -8649,11 +8663,11 @@ async function setProfileText(name, field, text, identity, { quiet = false, guil
       });
     });
     // Discord may tidy a text up, so its answer is what the account shows now. It
-    // failed only if the old text is still there. The answer can also hold the
+    // failed only if the old text is still there, or none. The answer can also hold the
     // token of the account: nothing else of it is used.
     const shown = answer?.[key] === undefined ? value(text) : answer[key];
     const now = profileTextOf(shown);
-    if (now !== text && now === before) throw new Error('استلم Discord الطلب لكنه لم يغيّر النص');
+    if (now !== text && (now === before || !now)) throw new Error('استلم Discord الطلب لكنه لم يغيّر النص');
     // The page shows the new text at once, not only after the event from Discord.
     const client = clientNow();
     if (client?.user) keep(client, shown);
@@ -8663,41 +8677,32 @@ async function setProfileText(name, field, text, identity, { quiet = false, guil
   } catch (error) {
     const waitMs = error?.status === 429 ? discordRetryAfterMs(error) : 0;
     const message = waitMs ? `Discord يحد من هذا التغيير الآن؛ أعد المحاولة بعد ${Math.ceil(waitMs / 1000)} ثانية`
-      : guildId && Number(error?.code) === 50013 ? 'السيرفر لا يسمح لهذا الحساب بتغيير النيكنيم'
+      : field === 'nickname' && Number(error?.code) === 50013 ? 'السيرفر لا يسمح لهذا الحساب بتغيير النيكنيم'
         : refusedValueReasons(error?.rawError?.errors).join(' — ') || discordErrorDetails(error, 'فشل التغيير');
     const result = { ok: false, ...base, error: redact(message), retryAfterMs: waitMs, needsOwner: !!extractCaptchaPayload(error) };
+    console.warn(`[profile] the ${field} of ${name}${guildId ? ` in the server ${guildId}` : ''} was not changed: ${result.error}`);
     progress('failed', result);
     return result;
   }
 }
 
-// After so many accounts in a row that Discord wants a CAPTCHA from, it wants one from all.
-const PROFILE_CAPTCHAS_MAX = 3;
 app.post('/api/profile/texts/apply', async (req, res) => {
   const { field, changes } = req.body || {};
   if (!Object.hasOwn(PROFILE_TEXTS, String(field))) return fail(res, new Error('اختر النيكنيم أو البايو أو الستاتس'), 400);
   // An empty text removes what the account has, so a missing one is no change at all.
   const wanted = new Map((Array.isArray(changes) ? changes : []).filter((change) => typeof change?.text === 'string')
-    .map(({ account, text, guildId }) => [String(account || '').trim(), { text: text.trim(), guildId: field === 'nickname' ? String(guildId || '') : '' }]));
+    .map(({ account, text, guildId }) => [String(account || '').trim(), { text: text.trim(), guildId: Object.hasOwn(SERVER_TEXTS, field) ? String(guildId || '') : '' }]));
   const accounts = cleanAccounts([...wanted.keys()]);
   if (!accounts.length) return fail(res, new Error('حدد حساباً واحداً على الأقل'), 400);
-  if ([...wanted.values()].some(({ guildId }) => guildId && !/^\d+$/.test(guildId))) return fail(res, new Error('السيرفر المختار غير صالح'), 400);
+  // A nickname always belongs to a server.
+  if ([...wanted.values()].some(({ guildId }) => (guildId ? !/^\d+$/.test(guildId) : field === 'nickname'))) return fail(res, new Error('اختر السيرفر أولًا'), 400);
 
   const results = [];
   const identities = accounts.map((name) => captureAccountIdentity(name));
-  let captchas = 0; // in a row
   for (let i = 0; i < accounts.length; i += 1) {
     const name = accounts[i];
     const { text, guildId } = wanted.get(name);
-    if (captchas >= PROFILE_CAPTCHAS_MAX) {
-      const result = { ok: false, account: name, field, notTried: true, error: 'لم نجرّب هذا الحساب لأن Discord طلب التحقق (CAPTCHA) من الحسابات التي قبله' };
-      emitLive('profile.text.progress', { ...result, status: 'failed' });
-      results.push(result);
-      continue;
-    }
-    const result = await setProfileText(name, field, text, identities[i], { guildId });
-    results.push(result);
-    captchas = result.needsOwner ? captchas + 1 : 0;
+    results.push(await setProfileText(name, field, text, identities[i], { guildId }));
     if (i < accounts.length - 1) await applyHumanStepPause(name, 'profileStep', 550);
   }
   const summary = {
@@ -8705,6 +8710,7 @@ app.post('/api/profile/texts/apply', async (req, res) => {
     ok: results.filter((r) => r.ok).length,
     failed: results.filter((r) => !r.ok).length,
   };
+  console.log(`[profile] ${field}: ${summary.ok} of ${summary.total} accounts changed`);
   return ok(res, { results, summary });
 });
 
@@ -8712,7 +8718,7 @@ app.post('/api/profile/texts/apply', async (req, res) => {
 // Gives each account another text every so often. The nickname is not in it: the owner
 // wants it to stay until it is changed by hand. The page sends the texts to take from.
 const PROFILE_ROTATION_FAILURES = 3; // in a row; then the account waits for the owner
-function cleanProfileRotation({ id, field, accounts, texts, intervalMs, randomOrder, nextAt, paused, first, had, problems }) {
+function cleanProfileRotation({ id, field, accounts, texts, intervalMs, randomOrder, nextAt, paused, first, had, problems, servers }) {
   const { limit } = PROFILE_TEXTS[field];
   return {
     id: String(id), field, accounts: cleanAccounts(accounts),
@@ -8722,6 +8728,7 @@ function cleanProfileRotation({ id, field, accounts, texts, intervalMs, randomOr
     first: { ...first }, // account → the text that it gets before those from `texts`
     had: { ...had }, // account → the numbers of the texts it had in this round, the last one at the end
     problems: { ...problems }, // account → { error, at, failures, until, held }
+    servers: { ...servers }, // account → the server in which its bio changes; the others change in all of Discord
   };
 }
 function restoreProfileRotation(saved) {
@@ -8731,8 +8738,8 @@ function restoreProfileRotation(saved) {
 }
 /** For the page: how many texts there are instead of all of them. */
 function publicProfileRotations() {
-  return [...profileRotations.values()].map(({ id, field, accounts, texts, intervalMs, randomOrder, nextAt, paused, running, problems }) => (
-    { id, field, accounts, texts: texts.length, intervalMs, randomOrder, nextAt, paused, running: !!running, problems }));
+  return [...profileRotations.values()].map(({ id, field, accounts, texts, intervalMs, randomOrder, nextAt, paused, running, problems, servers }) => (
+    { id, field, accounts, texts: texts.length, intervalMs, randomOrder, nextAt, paused, running: !!running, problems, servers }));
 }
 /** `changed` is what an account shows from now on. */
 function announceProfileRotations(changed) { emitLive('profile.rotations', { rotations: publicProfileRotations(), changed }); }
@@ -8778,11 +8785,12 @@ function startSavedProfileRotations() {
   for (const rotation of profileRotations.values()) scheduleProfileRotation(rotation, Date.now() + 60_000);
 }
 
+const shownInRotation = ({ field, servers }, name) => shownText(getClient(name), field, servers[name]);
 // Each account goes through all the texts before one comes again. In a random order it
 // gets, if possible, none that another account of the rotation shows.
 function takeProfileText(rotation, name) {
   const { texts, first, accounts } = rotation;
-  const shownBy = (account) => profileTextsOf(getClient(account))[rotation.field];
+  const shownBy = (account) => shownInRotation(rotation, account);
   const now = shownBy(name);
   if (first[name]) {
     const text = first[name];
@@ -8807,10 +8815,11 @@ function takeProfileText(rotation, name) {
   return texts[next];
 }
 async function changeByRotation(rotation, name) {
-  const { field, problems } = rotation;
+  const { field, problems, servers } = rotation;
+  const guildId = servers[name];
   const text = takeProfileText(rotation, name);
-  if (text === profileTextsOf(getClient(name))[field]) return; // It shows this one already.
-  const result = await setProfileText(name, field, text, captureAccountIdentity(name), { quiet: true });
+  if (text === shownInRotation(rotation, name)) return; // It shows this one already.
+  const result = await setProfileText(name, field, text, captureAccountIdentity(name), { quiet: true, guildId });
   if (!rotation.accounts.includes(name)) return;
   if (result.ok) delete problems[name];
   else if (clients.has(name)) {
@@ -8822,7 +8831,7 @@ async function changeByRotation(rotation, name) {
       held: result.needsOwner || failures >= PROFILE_ROTATION_FAILURES,
     };
   }
-  announceProfileRotations(result.ok ? { account: name, field, text: result.text } : undefined);
+  announceProfileRotations(result.ok ? { account: name, field, text: result.text, guildId } : undefined);
 }
 async function runProfileRotation(rotation) {
   const isCurrent = () => profileRotations.get(rotation.id) === rotation && !rotation.paused;
@@ -8859,7 +8868,8 @@ app.post('/api/profile/rotation/start', (req, res) => {
   // What the rows of the page show comes first.
   const first = Object.fromEntries(wanted.map(({ account, text }) => [String(account).trim(), cleanProfileLines([text])[0]])
     .filter(([, text]) => text && text.length <= PROFILE_TEXTS[field].limit));
-  const rotation = cleanProfileRotation({ id: crypto.randomUUID(), field, accounts, texts, intervalMs, randomOrder, first });
+  const servers = Object.fromEntries(wanted.filter(({ guildId }) => field === 'bio' && /^\d+$/.test(guildId)).map(({ account, guildId }) => [String(account).trim(), String(guildId)]));
+  const rotation = cleanProfileRotation({ id: crypto.randomUUID(), field, accounts, texts, intervalMs, randomOrder, first, servers });
   if (rotation.texts.length < 2) return fail(res, new Error('التدوير يحتاج نصين مختلفين على الأقل'), 400);
   // An account is in one rotation of a kind; the new one replaces the old one.
   leaveProfileRotations(accounts, (other) => other.field === field);

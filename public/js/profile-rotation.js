@@ -1,7 +1,7 @@
 // The rotation of bio and status: the form that starts one and the ones that run. The
 // nickname has none, because it changes only by hand.
 import { logActivity } from './activity-log.js';
-import { findClient, isOnline, post, refresh, store, titleOf } from './core.js';
+import { findClient, isOnline, post, profileText, refresh, store, titleOf } from './core.js';
 import { alphabetical, count, formatInterval, list, serverText, t } from './i18n.js';
 import { loadProfile } from './live.js';
 import { fillUnits, readInterval } from './menu.js';
@@ -45,12 +45,12 @@ function rotationState({ paused, running, accounts }) {
   return accounts.some((name) => isOnline(findClient(name))) ? { text: t('task.active'), tone: 'success' } : { text: t('rotation.allOffline'), tone: 'warn' };
 }
 function rotationData(rotation) {
-  const { id, field, accounts, texts, intervalMs, randomOrder, nextAt, paused, problems } = rotation;
+  const { id, field, accounts, texts, intervalMs, randomOrder, nextAt, paused, problems, servers } = rotation;
   return {
     id, field, nextAt, paused, state: rotationState(rotation), all: opened.has(id),
     summary: [t('task.every', { interval: formatInterval(intervalMs) }), count(texts, 'text'), t(randomOrder ? 'task.random' : 'task.inOrder')].join(' · '),
     accounts: alphabetical(accounts, titleOf).map((name) => ({
-      name, title: titleOf(name), avatar: findClient(name)?.avatar, now: findClient(name)?.texts?.[field] || '',
+      name, title: titleOf(name), avatar: findClient(name)?.avatar, now: profileText(name, field, servers[name]) || '',
       error: problems[name]?.error || '', held: !!problems[name]?.held,
     })),
   };

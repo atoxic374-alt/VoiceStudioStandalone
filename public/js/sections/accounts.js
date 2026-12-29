@@ -124,7 +124,7 @@ function runSummary(run) {
     text: [
       isolate(run.guild.name),
       ...totals.map((status) => t(`join.total.${status}`, { number: number(status) })),
-      left && t(run.refused ? 'join.refused' : 'join.stopped', { count: count(left, 'account') }),
+      left && t('join.stopped', { count: count(left, 'account') }),
     ].filter(Boolean).join(' — '),
     tone: number('failed') ? 'error' : left || ['guest', 'unfinished', 'pending'].some(number) ? 'warn' : 'success',
   };

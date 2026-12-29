@@ -55,6 +55,7 @@ class FakeDiscord {
     const user = {
       id: String(800000000000000000n + BigInt(this.users.size + 1)), token: `fake.token.${name}`, username: name, guilds: new Set(guilds),
       globalName: name, bio: '', customStatus: null, premiumType, primaryGuild: null, ignoreVoice: false, refuseServerJump: false,
+      members: new Map(), // server id → what only this server shows: { nick, bio }
     };
     this.users.set(name, user);
     return user;
@@ -71,7 +72,7 @@ class FakeDiscord {
   memberPayload(user, guild) {
     return {
       user: { id: user.id, username: user.username, global_name: user.username, discriminator: '0', avatar: null },
-      roles: [], joined_at: JOINED_AT, nick: null, deaf: false, mute: false, communication_disabled_until: null, pending: !!guild?.pending.has(user.id),
+      roles: [], joined_at: JOINED_AT, nick: user.members.get(guild?.id)?.nick || null, deaf: false, mute: false, communication_disabled_until: null, pending: !!guild?.pending.has(user.id),
     };
   }
   voicePayload(userId, state) {
@@ -303,6 +304,18 @@ class FakeDiscord {
       user.customStatus = status && { ...status, text: status.text.trim() };
       if (session && !user.quiet) this.dispatch(session, 'USER_SETTINGS_UPDATE', { custom_status: user.customStatus });
       return json(200, { locale: 'ar', status: 'online', custom_status: user.customStatus });
+    }
+    const [, guildId] = endpoint.match(/^\/guilds\/(\d+)\/members\/@me$/) || [];
+    if (guildId) {
+      if (!user.guilds.has(guildId)) return json(403, { message: 'Missing Access', code: 50001 });
+      const refused = tooLong('nick', body.nick, 32) || tooLong('bio', body.bio, 190);
+      if (refused) return refused;
+      // Only an account with Nitro has a bio of its own in a server.
+      if ('bio' in body && user.premiumType !== 2) return json(403, { message: 'Missing Permissions', code: 50013 });
+      user.members.set(guildId, { ...user.members.get(guildId), ...body });
+      const member = this.memberPayload(user, this.guilds.get(guildId));
+      if (session && !user.quiet) this.dispatch(session, 'GUILD_MEMBER_UPDATE', { guild_id: guildId, ...member });
+      return json(200, { ...member, bio: user.members.get(guildId).bio || '' });
     }
     if (endpoint !== '/users/@me' && endpoint !== '/users/@me/profile') return null;
     const refused = tooLong('global_name', body.global_name, 32) || tooLong('bio', body.bio, 190);
