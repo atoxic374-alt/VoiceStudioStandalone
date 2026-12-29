@@ -371,3 +371,56 @@ describe('commands for all accounts', () => {
     assert.equal((await settings()).timedRoom, null);
   });
 });
+
+describe('commands of an account whose requests Discord refuses', () => {
+  /** Every request about the reactions of this message, in order. */
+  const reactionsBy = (messageId) => discord.requests.filter(({ endpoint }) => endpoint.includes(`/messages/${messageId}/reactions/`))
+    .map(({ user, method, endpoint }) => `${user} ${method} ${decodeURIComponent(endpoint.split('/').at(-2))}`);
+  function drop(...names) {
+    for (const name of names) { clients.get(name).client.destroy(); clients.delete(name); }
+  }
+  before(() => drop(...clients.keys()));
+
+  test('one other account in the channel shows the result with one request, and the refused token is not used again', async () => {
+    discord.addUser('only-friends', { guilds: [FRIENDS] });
+    await link('only-friends', 'barred', 'helper', 'idle');
+    discord.answers.push(({ user }) => (user === 'barred' ? app.FakeDiscord.json(401, { message: '401: Unauthorized', code: 0 }) : undefined));
+
+    const first = await say('barred', `rot ${LOUNGE} ${GAMING}`);
+    assert.deepEqual([first.ok, first.reactions], [true, '✅'], 'the command works and its result is seen');
+    assert.ok([LOUNGE, GAMING].includes(roomOf('barred')));
+    assert.deepEqual(reactionsBy(first.messageId).filter((step) => !step.startsWith('barred')), ['helper PUT ✅']);
+
+    await until(() => clients.get('barred').requestsRefused, 'the refusal to be confirmed');
+    const second = await say('barred', 'rot');
+    assert.deepEqual([second.ok, second.reactions], [false, '❌']);
+    assert.deepEqual(reactionsBy(second.messageId), ['helper PUT ❌'], 'one request, and none with the refused token');
+    const inOtherServer = await say('barred', 'rot', FRIENDS_CHAT);
+    assert.deepEqual(reactionsBy(inOtherServer.messageId), ['only-friends PUT ❌'], 'only an account that is in the channel');
+    assert.equal(clients.has('barred'), true, 'the account stays');
+  });
+
+  test('two accounts are tried at most, and without one the command still works', async () => {
+    const helpers = ['helper', 'idle', 'third'];
+    await link('third');
+    drop('only-friends');
+    let limited = true;
+    discord.answers.push(({ user, endpoint }) => (limited && helpers.includes(user) && endpoint.includes('/reactions/') ? app.FakeDiscord.json(403, { message: 'Missing Permissions', code: 50013 }) : undefined));
+    const blocked = await say('barred', 'rot');
+    assert.deepEqual(reactionsBy(blocked.messageId), ['helper PUT ❌', 'idle PUT ❌']);
+    limited = false;
+
+    // The app learns from the answers of Discord which token is not taken, one account at a time.
+    discord.answers.push(({ user }) => (user === 'helper' ? app.FakeDiscord.json(401, { message: '401: Unauthorized', code: 0 }) : undefined));
+    const learning = await say('barred', 'rot');
+    assert.deepEqual([learning.reactions, reactionsBy(learning.messageId)], ['❌', ['helper PUT ❌', 'idle PUT ❌']]);
+    await until(() => clients.get('helper').requestsRefused, 'the refusal of the helper to be confirmed');
+    assert.deepEqual(reactionsBy((await say('barred', 'rot')).messageId), ['idle PUT ❌'], 'a refused helper is not chosen again');
+    assert.equal(clients.has('helper'), true, 'and it stays connected');
+
+    drop(...helpers);
+    const alone = await say('barred', 'off');
+    assert.deepEqual([alone.ok, alone.reactions, reactionsBy(alone.messageId)], [true, '', []]);
+    assert.equal(roomOf('barred'), null);
+  });
+});

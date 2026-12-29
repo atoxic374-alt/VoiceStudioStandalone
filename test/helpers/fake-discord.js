@@ -12,7 +12,7 @@ const JOINED_AT = '2024-01-01T00:00:00.000Z';
 const bits = (...positions) => String(positions.reduce((sum, position) => sum | (1n << BigInt(position)), 0n));
 const CONNECT = 20;
 const VIEW_CHANNEL = 10;
-const EVERYONE_PERMISSIONS = bits(9, VIEW_CHANNEL, 11, 16, CONNECT, 21, 25);
+const EVERYONE_PERMISSIONS = bits(6, 9, VIEW_CHANNEL, 11, 16, CONNECT, 21, 25);
 const RULES = { field_type: 'TERMS', label: 'Read and agree to the server rules', description: null, automations: null, required: true, values: ['Be kind', 'No spam'] };
 const FORM_VERSION = '2026-01-01T00:00:00.000000+00:00';
 

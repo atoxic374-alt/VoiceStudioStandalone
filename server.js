@@ -1747,12 +1747,50 @@ function logPlayingCommand(event, details = {}, level = 'info') {
   else if (level === 'warn') console.warn(line);
   else console.log(line);
 }
+const REACTION_HELPERS_TRIED = 2; // the second only when Discord does not take the reaction of the first
+/**
+ * Connected accounts that may react to a message of this channel in place of the account
+ * with this client. Read from what the Gateway already told; nothing is asked from Discord.
+ */
+function reactionHelpers(channelId, client) {
+  return [...clients].filter(([, entry]) => {
+    if (entry.client === client || entry.requestsRefused) return false;
+    const channel = entry.client?.channels?.cache?.get?.(String(channelId || ''));
+    if (typeof channel?.messages?.react !== 'function') return false;
+    // A private conversation has no permissions.
+    return typeof channel.permissionsFor !== 'function' || !!channel.permissionsFor(entry.client.user)?.has(['VIEW_CHANNEL', 'READ_MESSAGE_HISTORY', 'ADD_REACTIONS']);
+  }).slice(0, REACTION_HELPERS_TRIED);
+}
+/**
+ * Discord refuses the requests of the account that wrote the command, so its reaction
+ * cannot be set with its token. Another account of the owner that is in the same
+ * channel sets it, so that the result of the command is still seen. Only the result: that
+ * is one request for a command, where "⏳" would make three of it.
+ */
+async function reactWithAnotherAccount(message, emoji, command, messageKey) {
+  if (emoji === '⏳') return false;
+  const { channelId, id: messageId } = message;
+  for (const [name, { client }] of reactionHelpers(channelId, message.client)) {
+    try {
+      await withTimeout(client.channels.cache.get(String(channelId)).messages.react(messageId, emoji), 2500, 'Discord reaction request timed out');
+      logPlayingCommand('reaction_added', { command, emoji, messageId: messageKey || null, helper: name });
+      const remove = () => client.api.channels(channelId).messages(messageId).reactions(encodeURIComponent(emoji), '@me').delete();
+      return { users: { remove } };
+    } catch (error) {
+      logPlayingCommand('reaction_failed', { command, emoji, messageId: messageKey || null, helper: name, error: redact(error?.message || error).slice(0, 500) }, 'warn');
+    }
+  }
+  logPlayingCommand('reaction_unavailable', { command, emoji, messageId: messageKey || null, reason: 'Discord refuses the token of this account, and no other connected account can react here' }, 'warn');
+  return false;
+}
 async function reactToPlayingCommand(message, emoji, command, messageKey) {
   if (typeof message?.react !== 'function') {
     logPlayingCommand('reaction_unavailable', { command, emoji, messageId: messageKey || null, reason: 'message.react is not a function' }, 'warn');
     console.warn(`[playing-command] cannot add ${emoji}: Discord message has no react() method command=${command} message=${messageKey || 'unknown'}`);
     return false;
   }
+  const writer = message.client && [...clients.values()].find((entry) => entry.client === message.client);
+  if (writer?.requestsRefused) return reactWithAnotherAccount(message, emoji, command, messageKey);
   const transientCodes = new Set(['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'ECONNREFUSED', 'UND_ERR_SOCKET']);
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
@@ -1773,6 +1811,7 @@ async function reactToPlayingCommand(message, emoji, command, messageKey) {
         retryable, code: code || null, status: status || null,
         error: redact(error?.message || error).slice(0, 500),
       }, retryable && attempt < 3 ? 'warn' : 'error');
+      if (status === 401 && message.client) return reactWithAnotherAccount(message, emoji, command, messageKey);
       if (!retryable || attempt === 3) {
         console.warn(`[playing-command] unable to add ${emoji} command=${command} message=${messageKey || 'unknown'} attempts=${attempt}:`, redact(error?.message || error));
         return false;
@@ -6195,16 +6234,15 @@ async function connectOne(token, name) {
   // token dead. `client.ws.status` cannot tell: it stays "ready" after that close.
   let closedForGood = false;
   let checkingToken = false;
-  let refusedWhileOpen = false;
   entry.checkToken = async () => {
-    if (checkingToken || !isCurrentClient() || (refusedWhileOpen && !closedForGood)) return;
+    if (checkingToken || !isCurrentClient() || (entry.requestsRefused && !closedForGood)) return;
     checkingToken = true;
     const confirmed = await refusalIsConfirmed(normalizedToken, clientOptions);
     checkingToken = false;
     if (!isCurrentClient()) return;
     if (!closedForGood) {
       if (!confirmed) return;
-      refusedWhileOpen = true; // said once for each connection
+      entry.requestsRefused = true; // for the rest of this connection
       console.warn(`[accounts] ${finalName}: Discord refuses its requests (401), but its connection is open; the account is kept`);
     } else if (confirmed) removeAccountsOfRefusedToken(normalizedToken);
     else takeAccountOffline(finalName, UNCONFIRMED_REFUSAL);
