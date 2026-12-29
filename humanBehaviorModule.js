@@ -706,12 +706,14 @@ class ClientProfileStore {
     }
   }
 
+  // Every device sends the Chrome user agent: it is the most common browser, so it is the
+  // safest one to present. Only Chrome entries are chosen; OS and locale still vary per account.
   _pickCatalogEntry(accountKey, profileId) {
     const digest = hashKey(accountKey);
-    const selectableCatalog = this.catalog.filter((entry) => entry.selectable !== false);
-    const pool = selectableCatalog.length > 0 ? selectableCatalog : this.catalog;
+    const chromeCatalog = this.catalog.filter((entry) => entry.selectable !== false && entry.browser === 'Chrome');
+    const pool = chromeCatalog.length > 0 ? chromeCatalog : this.catalog;
     const base =
-      this.catalog.find((entry) => entry.id === profileId) ||
+      pool.find((entry) => entry.id === profileId) ||
       pool[parseInt(digest.slice(0, 8), 16) % pool.length];
     const { selectable: _selectable, ...picked } = base;
     // Only the desktop client entry carries its own build number; web entries use the live one.
@@ -719,8 +721,18 @@ class ClientProfileStore {
     return picked;
   }
 
-  _normalizeStoredProfile(profile) {
+  _normalizeStoredProfile(profile, accountKey) {
     if (!profile || typeof profile !== 'object') return profile;
+    const browserName = String(profile.browser || '').toLowerCase();
+    if (browserName && browserName !== 'chrome') {
+      // A device saved with another browser (or the old desktop client) moves to the Chrome entry.
+      const chrome = this._pickCatalogEntry(String(accountKey || '').trim() || DEFAULT_ACCOUNT_KEY, profile.profileId);
+      profile.profileId = chrome.id;
+      profile.browser = chrome.browser;
+      profile.browserVersion = chrome.browserVersion;
+      profile.browserUserAgent = chrome.browserUserAgent;
+      return profile;
+    }
     if (String(profile.browser || '').toLowerCase() === 'discord client') {
       const ua = String(profile.browserUserAgent || '');
       const electronVer = ua.match(/Electron\/([\d.]+)/i)?.[1];
@@ -758,7 +770,7 @@ class ClientProfileStore {
       };
     } else {
       const record = this.profiles[keyHash];
-      this._normalizeStoredProfile(record);
+      this._normalizeStoredProfile(record, accountKey);
       if (Number(record.catalogRevision || 0) < this.catalogRevision) {
         if (this._refreshDeviceVersions(record, accountKey)) {
           record.catalogRevision = this.catalogRevision;
