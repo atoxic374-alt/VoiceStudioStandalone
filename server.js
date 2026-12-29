@@ -4942,6 +4942,9 @@ function keepAccountsOfRefusedToken(token) {
   const key = connectionTokenKey(token);
   const names = new Set([...savedAccountRecords, ...clients].filter(([, account]) => connectionTokenKey(account.token) === key).map(([name]) => name));
   for (const name of names) {
+    // A Gateway that is still ready is proof that the token works: a refused request
+    // alone never takes a working, connected account offline.
+    if (clients.get(name)?.client?.ws?.status === 0) continue;
     console.warn(`[accounts] ${name}: Discord refused its token; the account stays saved and offline`);
     if (clients.has(name)) takeAccountOffline(name, REFUSED_TOKEN_REASON);
     const saved = savedAccountRecords.get(name);
@@ -6202,7 +6205,7 @@ async function connectOne(token, name) {
   const sendRequest = client.rest.request;
   client.rest.request = async (...args) => {
     try { return await sendRequest.apply(client.rest, args); }
-    catch (error) { if (error?.httpStatus === 401) entry.checkToken(); throw error; }
+    catch (error) { if (error?.httpStatus === 401 && client.ws?.status !== 0) entry.checkToken(); throw error; }
   };
   const markError = (error) => {
     if (!isCurrentClient()) return;
