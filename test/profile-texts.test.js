@@ -7,7 +7,6 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const app = require('./helpers/app');
-const { HumanBehaviorSimulator } = require('../humanBehaviorModule');
 const { FakeDiscord, discord, server, get, post, connect, atDiscord, join, until, eventsOf } = app;
 const { HUB, FRIENDS, LOUNGE, GAMING, CHAT } = app.places;
 const { clients, rotations, playingSessions } = server;
@@ -43,7 +42,6 @@ function answerOnce(matches, response) {
   discord.answers.push(answer);
 }
 
-HumanBehaviorSimulator.prototype.stepDelayMs = () => 0; // The tests skip only the waiting.
 before(app.start);
 after(app.stop);
 

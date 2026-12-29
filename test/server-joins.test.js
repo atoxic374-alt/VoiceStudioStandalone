@@ -8,10 +8,8 @@ const path = require('node:path');
 
 process.env.Limit = '100'; // accounts, read when the server starts
 const app = require('./helpers/app');
-const { HumanBehaviorSimulator } = require('../humanBehaviorModule');
 const { FakeDiscord, discord, server, get, post, join, until, eventsOf } = app;
 
-HumanBehaviorSimulator.prototype.stepDelayMs = () => 0; // The tests skip only the waiting.
 before(app.start);
 after(app.stop);
 
@@ -317,24 +315,6 @@ describe('several accounts', () => {
     const { run, processes } = await post('/api/ts/joins/clear');
     assert.deepEqual([run, processes], [null, []]);
   });
-});
-
-test('a removed account leaves no session data for the next one with its name', async () => {
-  const stored = () => Object.values(JSON.parse(fs.readFileSync(path.join(app.DATA_DIR, 'account-session-contexts.json'), 'utf8')).contexts).filter(({ accountLabel }) => accountLabel === 'shared');
-  const linkShared = (owner) => post('/api/discord/connect', { name: 'shared', token: discord.addUser(owner, { guilds: [app.places.HUB] }).token });
-  await linkShared('first-owner');
-  await until(() => stored().length === 1, 'the saved account of the first owner');
-  const firstSession = server.clients.get('shared').client.sessionId;
-  assert.ok(firstSession);
-  // The session_id is kept in memory only: nothing on disk holds it.
-  assert.ok(stored().every((ctx) => !('sessionId' in ctx)), 'session ids are not written to the disk');
-  discord.say('first-owner', 'disconnect', app.places.CHAT);
-  await until(() => !server.clients.has('shared'), 'the removal');
-  await until(() => stored().length === 0, 'the removed account leaves the saved file');
-  await linkShared('second-owner');
-  await until(() => server.clients.has('shared'), 'the second owner to connect');
-  assert.ok(server.clients.get('shared').client.sessionId);
-  assert.notEqual(server.clients.get('shared').client.sessionId, firstSession);
 });
 
 test('a connected account sends the cookies held in memory, read at each request', async () => {

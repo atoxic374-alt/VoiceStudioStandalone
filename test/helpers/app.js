@@ -41,10 +41,8 @@ discord.addGuild({ id: places.OWLS, name: 'Night Owls', features: ['GUILD_TAGS']
 discord.addUser('guest', { guilds: [places.HUB] });
 discord.install();
 
-// Logins wait for each other for seconds; the tests only skip that waiting.
-const { StaggeredLoginQueue, HumanBehaviorSimulator } = require('../../humanBehaviorModule');
-StaggeredLoginQueue.prototype.enqueue = async (login) => login();
-HumanBehaviorSimulator.prototype.pauseAfterReady = async () => {};
+// The steps of an account wait for fixed pauses; the tests skip only that waiting.
+process.env.STEP_PAUSE_SCALE ??= '0';
 
 const server = require('../../server');
 const { clients, rotations, stateCycles } = server;

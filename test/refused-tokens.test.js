@@ -8,7 +8,6 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const app = require('./helpers/app');
-const { HumanBehaviorSimulator } = require('../humanBehaviorModule');
 const { FakeDiscord, discord, server, get, post, atDiscord, join, nextStep, sleep, until, eventsOf } = app;
 const { HUB, FRIENDS, OWLS, LOUNGE, GAMING, MUSIC, CHAT } = app.places;
 const { clients, playingSessions, rotations, stateCycles, voiceSessions } = server;
@@ -47,7 +46,6 @@ async function startPlaying(...accounts) {
   await post('/api/playing/start', { accounts });
 }
 
-HumanBehaviorSimulator.prototype.stepDelayMs = () => 0; // The tests skip only the waiting.
 before(app.start);
 after(app.stop);
 

@@ -103,57 +103,17 @@ const MEDIA_RETRY_STATE_FILE = path.join(DATA_DIR, 'media-retry-state.json');
 const PORTABLE_BACKUP_FILE = path.join(DATA_DIR, 'voice-studio-portable-backup.json');
 const PORTABLE_BACKUP_MARKER = path.join(DATA_DIR, '.voice-studio-portable-backup-applied');
 fs.mkdirSync(DATA_DIR, { recursive: true });
-const { createHumanBehaviorSuite, isReservedAccountName, loadCatalogOverride, PROFILE_CATALOG, refreshWebBuildNumber } = require('./humanBehaviorModule');
 const { loadStreamingLibrary, transportProblem, openGoLive, PictureSender } = require('./mediaTransport');
-const humanSuite = createHumanBehaviorSuite({
-  dataDir: DATA_DIR,
-  filePath: path.join(DATA_DIR, 'discord-client-profiles.json'),
-  contextFilePath: path.join(DATA_DIR, 'account-session-contexts.json'),
-  // Optional: a newer device catalog without a code change (see README, "الأجهزة المحاكاة وحدودها").
-  ...loadCatalogOverride(path.join(DATA_DIR, 'device-catalog.json')),
-  loginQueueOptions: {
-    minGapMs: 1400,
-    maxGapMs: 3800,
-  },
-});
-const humanSimulator = humanSuite?.simulator || null;
-
-const humanContextStore = humanSuite?.contextStore || humanSuite?.profileStore?._ensureContextStore?.() || null;
-
-function sanitizeContextSummaryForAccount(accountKey, hints = {}) {
-  try {
-    if (humanSuite?.profileStore && typeof humanSuite.profileStore.getAccountContextSummary === 'function') {
-      return humanSuite.profileStore.getAccountContextSummary(accountKey, hints);
-    }
-    if (humanContextStore && typeof humanContextStore.getSummary === 'function') {
-      const profile = humanSuite?.profileStore?.getOrCreateProfile?.(accountKey, hints) || null;
-      return humanContextStore.getSummary(accountKey, profile);
-    }
-  } catch {}
-  return null;
-}
-
-function applyContextPayloadToAccount(accountKey, payload = {}) {
-  if (!payload || typeof payload !== 'object') return null;
-  const store = humanSuite?.profileStore;
-  if (!store) return null;
-  let updated = null;
-  if (payload.contextProperties && typeof payload.contextProperties === 'object' && typeof store.updateAccountContextProperties === 'function') {
-    updated = store.updateAccountContextProperties(accountKey, payload.contextProperties);
-  }
-  if (payload.proxyContext && typeof payload.proxyContext === 'object' && typeof store.updateAccountProxyContext === 'function') {
-    updated = store.updateAccountProxyContext(accountKey, payload.proxyContext);
-  }
-  return updated ? sanitizeContextSummaryForAccount(accountKey) : null;
-}
 
 
-async function applyHumanStepPause(accountKey, kind, fallbackMs, isStillValid = () => true) {
+
+// A fixed pause between two steps of one account, so Discord is not asked for several
+// writes in the same instant. The same length every time; nothing is randomized.
+// STEP_PAUSE_SCALE=0 skips the waiting; the test helper sets it.
+const STEP_PAUSE_SCALE = Math.max(0, Number(process.env.STEP_PAUSE_SCALE ?? 1) || 0);
+async function applyStepPause(accountKey, kind, fallbackMs, isStillValid = () => true) {
   if (!isStillValid()) return false;
-  const waitMs = humanSimulator && typeof humanSimulator.stepDelayMs === 'function'
-    ? humanSimulator.stepDelayMs(accountKey, kind, fallbackMs)
-    : Math.max(150, Number(fallbackMs) || 600);
-  await new Promise((resolve) => setTimeout(resolve, waitMs));
+  await new Promise((resolve) => setTimeout(resolve, Math.max(150, Number(fallbackMs) || 600) * STEP_PAUSE_SCALE));
   return isStillValid();
 }
 
@@ -713,7 +673,6 @@ function recordFailedAccount(name, token, error, status = 'failed') {
 function forgetPersistedAccount(name) {
   removeAccountRecordByName(savedAccountRecords, name);
   removeAccountRecordByName(failedAccountRecords, name);
-  humanSuite.forgetAccount(name);
 }
 
 app.set('trust proxy', 1);
@@ -2511,7 +2470,7 @@ function forgetRoomBeforeOff(name, guildId) {
 async function turnAccountOff(name, client) {
   const tasks = automationTasksForAccount(name);
   for (const task of tasks) setRotationAccountPaused(task, name, true);
-  const stillOff = await applyHumanStepPause(
+  const stillOff = await applyStepPause(
     name,
     'offStep',
     500,
@@ -2549,7 +2508,7 @@ async function turnAccountOn(name, client) {
   const resumesRotation = !!rotation && (paused.includes(rotation) || !current);
   if (resumesRotation && !await waitForRotationIdle(rotation)) return { ok: false, error: 'The room rotation did not finish its current move in time; send on again' };
   if (rotation ? resumesRotation : paused.length > 0) {
-    const canResume = await applyHumanStepPause(
+    const canResume = await applyStepPause(
       name,
       'onStep',
       750,
@@ -2629,8 +2588,8 @@ async function startDiscordAccountRotation(client, message, account, rawIds) {
       { selfMute: false, selfDeaf: false, selfVideo: false, selfStream: true },
     ],
   });
-  attachRotationRunner(rotation, { beforeStep: (name, isStillValid) => applyHumanStepPause(name, 'rotStep', 1100, isStillValid) });
-  attachStateCycleRunner(cycle, { beforeStep: (name, isStillValid) => applyHumanStepPause(name, 'rotStep', 950, isStillValid) });
+  attachRotationRunner(rotation, { beforeStep: (name, isStillValid) => applyStepPause(name, 'rotStep', 1100, isStillValid) });
+  attachStateCycleRunner(cycle, { beforeStep: (name, isStillValid) => applyStepPause(name, 'rotStep', 950, isStillValid) });
   const isRotationCurrent = () => rotations.get(rotation.id) === rotation;
   const isCycleCurrent = () => stateCycles.get(cycle.id) === cycle;
   const abandonIfSuperseded = () => {
@@ -2644,7 +2603,7 @@ async function startDiscordAccountRotation(client, message, account, rawIds) {
   persistAutomationTasks();
   emitLive('task.started', { id: rotation.id, taskType: 'rotation', accounts: [account], guildId, channels: rooms });
   try {
-    const canProceedFirstMove = await applyHumanStepPause(
+    const canProceedFirstMove = await applyStepPause(
       account,
       'rotStep',
       1200,
@@ -4954,15 +4913,6 @@ function takeAccountOffline(name, reason) {
   recordFailedAccount(name, token, new Error(reason), 'connection-failed');
   emitLive('account.offline', { name, error: reason });
 }
-const RESERVED_ACCOUNT_NAME_MESSAGE = 'A name of 16 hexadecimal characters is reserved for accounts without a name; choose another name';
-/** Says at start-up how old the device catalog check is, and how many saved devices still use an older revision. */
-function logDeviceCatalogStatus() {
-  const status = humanSuite.profiles.catalogStatus();
-  console.log(`[devices] catalog revision ${status.revision}; ${status.unverified ? 'values were not checked in full against Discord' : `values checked ${status.reviewedAt}`}`);
-  if (status.ageDays !== null && status.ageDays > 60) console.warn(`[devices] the catalog check is ${status.ageDays} days old; update device-catalog.json`);
-  const older = humanSuite.profiles.devicesFromOlderCatalog().length;
-  if (older > 0) console.log(`[devices] ${older} saved device(s) use an older revision; their version fields are refreshed when the account connects`);
-}
 /** Asks Discord whose token this is: the cheapest way to see whether it is still accepted. */
 function requestTokenOwner(token, clientOptions) {
   const headers = Object.entries(clientOptions.http?.headers || {}).filter(([, value]) => value !== undefined);
@@ -6091,12 +6041,11 @@ function normalizeConnectedAccountNames() {
   for (const [oldName, entry] of [...clients.entries()]) {
     if (!/^account-\d+$/i.test(oldName)) continue;
     const preferredRaw = String(entry.client?.user?.globalName || entry.client?.user?.username || entry.client?.user?.tag || entry.client?.user?.id || '').trim().slice(0, 48);
-    const preferred = isReservedAccountName(preferredRaw) ? `${preferredRaw}-acct` : preferredRaw;
+    const preferred = preferredRaw;
     if (!preferred || preferred === oldName || [...clients.keys()].some((name) => name !== oldName && name.toLocaleLowerCase() === preferred.toLocaleLowerCase())) continue;
     // The rename is cosmetic, so wait until nothing is running under the old name.
     if (accountHasWorkInProgress(oldName)) continue;
     if (!renamePersistedAccount(oldName, preferred)) continue;
-    humanSuite.renameAccount(oldName, preferred);
     entry.renameTo?.(preferred);
     clearConnectedAccountCache(oldName);
     renameJoinProcess(oldName, preferred);
@@ -6141,7 +6090,6 @@ async function connectOne(token, name) {
   if (requestedNameKey) connectingAccountNames.add(requestedNameKey);
   const knownSavedName = renewedName || offlineSavedAccountName(tokenUserId(normalizedToken), normalizedToken);
   const profileAccountName = knownSavedName || finalName || hashSecret(tokenConnectionKey).slice(0, 16);
-  let activeProfileName = profileAccountName;
   let clientOptions = null;
   let client = null;
   // What Discord asks the owner to do on this account, such as verifying a phone
@@ -6149,9 +6097,7 @@ async function connectOne(token, name) {
   let requiredAction = null;
   let onRequiredAction = () => {};
   try {
-    clientOptions = humanSuite.profiles.makeClientOptions(
-      profileAccountName,
-      {
+    clientOptions = {
         checkUpdate: false,
         fetchAllMembers: false,
         // Playing scans at most the newest 50 messages per channel. Bound this
@@ -6162,8 +6108,7 @@ async function connectOne(token, name) {
         // Discord can limit joining for hours. The library would wait in silence and
         // join much later; this way the person is told how long the limit lasts.
         rejectOnRateLimit: ({ method, route }) => method === 'post' && route.startsWith('/invites/'),
-      }
-    );
+    };
     client = new Client(clientOptions);
     // Discord tells it at the login and when it changes; nothing means it is done.
     client.on('raw', (packet) => {
@@ -6176,17 +6121,11 @@ async function connectOne(token, name) {
       console.warn(`[accounts] ${finalName || knownSavedName || 'a new account'}: ${next ? `Discord requires an action on this account (${next})` : 'Discord requires no action on this account any more'}`);
       onRequiredAction();
     });
-    await humanSuite.loginQueue.enqueue(
-      async () => {
-        // Validate through REST first. Revoked tokens fail here without allocating
-        // a Gateway/WebSocket session, which is much cheaper during bulk restore.
-        const response = await requestTokenOwner(normalizedToken, clientOptions);
-        if (!response.ok) throw await discordPreflightError(response);
-        await client.login(normalizedToken);
-        await humanSuite.behavior.pauseAfterReady(profileAccountName);
-      },
-      { accountName: profileAccountName }
-    );
+    // Validate through REST first. Revoked tokens fail here without allocating
+    // a Gateway/WebSocket session, which is much cheaper during bulk restore.
+    const response = await requestTokenOwner(normalizedToken, clientOptions);
+    if (!response.ok) throw await discordPreflightError(response);
+    await client.login(normalizedToken);
   } catch (error) {
     // login() can fail before the client reaches the ready state. Always
     // destroy that partially-created client so failed attempts do not retain
@@ -6201,7 +6140,6 @@ async function connectOne(token, name) {
   }
   if (wasRemovedSince(normalizedToken, startedAt)) {
     try { await client.destroy?.(); } catch {}
-    humanSuite.forgetAccount(profileAccountName);
     throw new Error(REMOVED_MEANWHILE);
   }
   // Another token of an already connected user would open a second Gateway
@@ -6220,12 +6158,6 @@ async function connectOne(token, name) {
   if (savedName) {
     const keepsName = !finalName || /^account-\d+$/i.test(finalName);
     if (keepsName || !renamePersistedAccount(savedName, finalName)) finalName = savedName;
-    else if (savedName !== activeProfileName && savedName !== finalName) {
-      humanSuite.renameAccount(savedName, finalName);
-    } else if (activeProfileName !== finalName) {
-      humanSuite.renameAccount(activeProfileName, finalName);
-      activeProfileName = finalName;
-    }
     savedAccountRecords.set(finalName, { ...savedAccountRecords.get(finalName), token: normalizedToken });
   }
   const generatedAlias = /^account-\d+$/i.test(finalName);
@@ -6233,18 +6165,13 @@ async function connectOne(token, name) {
     const discordName = client.user?.globalName || client.user?.username || client.user?.tag || client.user?.id;
     const previousName = finalName;
     const discordDerivedName = String(discordName || `account-${clients.size + 1}`).trim().slice(0, 48);
-    // A Discord name of the reserved shape would share the device of an unnamed account.
-    const preferredName = isReservedAccountName(discordDerivedName) ? `${discordDerivedName}-acct` : discordDerivedName;
+    const preferredName = discordDerivedName;
     if (generatedAlias && !renamePersistedAccount(previousName, preferredName)) {
       finalName = uniqueSavedAccountName(preferredName, normalizedToken);
       renamePersistedAccount(previousName, finalName);
     } else finalName = preferredName;
   }
   finalName = uniqueSavedAccountName(finalName, normalizedToken);
-  if (finalName && finalName !== activeProfileName) {
-    humanSuite.renameAccount(activeProfileName, finalName);
-    activeProfileName = finalName;
-  }
   const duplicateName = [...clients.keys()].find((accountName) => accountName.toLowerCase() === finalName.toLowerCase());
   if (duplicateName) {
     try { await client.destroy(); } catch {}
@@ -6719,8 +6646,7 @@ async function solveDiscordCaptcha(challenge, accountName, client) {
     throw new Error('CAPTCHA challenge detected but missing captcha_sitekey');
   }
   const pageUrl = 'https://discord.com/channels/@me';
-  const userAgent = client?.options?.http?.headers?.['User-Agent']
-    || PROFILE_CATALOG.find((entry) => entry.selectable !== false && entry.browserUserAgent)?.browserUserAgent;
+  const userAgent = client?.options?.http?.headers?.['User-Agent'];
   const deadline = Date.now() + CAPTCHA_TIMEOUT_MS;
 
   if (CAPTCHA_PROVIDER === 'capsolver' && CAPTCHA_API_KEY) {
@@ -7078,10 +7004,6 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
   pendingServerJoins.add(opKey);
 
   try {
-    const incomingContext = options.context || options.sessionContext || null;
-    if (incomingContext && typeof incomingContext === 'object') {
-      applyContextPayloadToAccount(account, incomingContext);
-    }
     const invite = options.invite || await resolveInviteCached(client, inviteCode);
     const guildId = String(invite?.guild?.id || '').trim();
     const inviteGuildName = String(invite?.guild?.name || 'Discord server');
@@ -7107,8 +7029,8 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
     if (existingGuild) return await memberResult(existingGuild, { alreadyJoined: true, attempts: 0 });
     if (features.includes('INVITES_DISABLED')) throw Object.assign(new Error(INVITES_DISABLED_TEXT), { explained: true });
 
-    // Human-like pause before joining; its pace is set by the simulator.
-    await applyHumanStepPause(account, 'joinStep', 900);
+    // A fixed pause before joining.
+    await applyStepPause(account, 'joinStep', 900);
 
     let lastError = null;
     let captchaRequired = false;
@@ -7160,7 +7082,7 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
               captchaRequired: true,
               captchaSolved: true,
             });
-            await applyHumanStepPause(account, 'captchaStep', 1200);
+            await applyStepPause(account, 'captchaStep', 1200);
             continue;
           } catch (solveError) {
             console.warn(`[join] CAPTCHA service failed for ${account}:`, redact(solveError?.message || String(solveError)));
@@ -7212,7 +7134,7 @@ async function joinServerForAccount(account, inviteCode, options = {}) {
 // One after another and on the server: the page only follows the live events, so
 // it can be closed meanwhile. An account that Discord refuses does not stop the others,
 // however many there are; the owner can stop the run.
-function startServerJoins(accountNames, { inviteCode, invite, context, postJoin, cooldownMs }) {
+function startServerJoins(accountNames, { inviteCode, invite, postJoin, cooldownMs }) {
   const guild = { id: String(invite.guild.id), name: String(invite.guild.name || 'Discord server') };
   const wanted = wantedSteps(postJoin);
   const run = { id: crypto.randomUUID(), active: true, stopping: false, guild, total: accountNames.length, done: 0, current: null, nextAt: null, cooldownMs };
@@ -7243,7 +7165,7 @@ function startServerJoins(accountNames, { inviteCode, invite, context, postJoin,
       if (!joinOf(name)) { run.done += 1; continue; } // The account was removed meanwhile.
       run.current = name;
       changed();
-      const result = await joinServerForAccount(name, inviteCode, { invite, context, postJoin, runId: run.id, signal: stop.signal });
+      const result = await joinServerForAccount(name, inviteCode, { invite, postJoin, runId: run.id, signal: stop.signal });
       if (result.verified) await runPostJoinSteps(name, result, postJoin, identity);
       requested = !result.alreadyJoined;
       run.done += 1;
@@ -7267,36 +7189,16 @@ app.post('/api/ts/joins/clear', (_req, res) => {
   return ok(res, { run: joinRun, processes: [...joinProcesses.values()] });
 });
 
-app.get('/api/accounts/:account/session-context', (req, res) => {
-  const account = String(req.params?.account || '').trim();
-  if (!account) return fail(res, new Error('account is required'), 400);
-  const context = sanitizeContextSummaryForAccount(account);
-  if (!context) return fail(res, new Error('Session context store unavailable'), 503);
-  return ok(res, { account, context });
-});
-
-app.put('/api/accounts/:account/session-context', (req, res) => {
-  const account = String(req.params?.account || '').trim();
-  if (!account) return fail(res, new Error('account is required'), 400);
-  if (pendingServerJoins.has(account.toLocaleLowerCase())) return fail(res, new Error('الحساب ينفذ عملية دخول الآن؛ عدّل بيانات الجلسة بعد انتهائها'), 409);
-  const payload = req.body && typeof req.body === 'object' ? req.body : {};
-  const context = applyContextPayloadToAccount(account, payload);
-  if (!context) return fail(res, new Error('Session context store unavailable'), 503);
-  return ok(res, { account, context });
-});
-
 app.post('/api/ts/join-server', async (req, res) => {
   try {
     const account = String(req.body?.account || req.body?.name || req.body?.email || '').trim();
     if (!account) return fail(res, new Error('account is required'), 400);
     const inviteCode = parseDiscordInviteCode(req.body?.inviteUrl || req.body?.inviteCode);
-    const context = req.body?.context && typeof req.body.context === 'object' ? req.body.context : null;
     const identity = captureAccountIdentity(account);
-    const result = await joinServerForAccount(account, inviteCode, { context, postJoin: req.body?.postJoin });
-    const contextSummary = sanitizeContextSummaryForAccount(account);
-    if (!result.ok) return fail(res, new Error(result.error), result.status || 400, { ...result, context: contextSummary });
+    const result = await joinServerForAccount(account, inviteCode, { postJoin: req.body?.postJoin });
+    if (!result.ok) return fail(res, new Error(result.error), result.status || 400, result);
     const postJoin = await runPostJoinSteps(account, result, req.body?.postJoin, identity);
-    return ok(res, { ...result, postJoin, context: contextSummary });
+    return ok(res, { ...result, postJoin });
   } catch (error) {
     return fail(res, new Error(discordErrorDetails(error, 'Discord invite join failed')), httpStatusOf(error) || 400);
   }
@@ -7320,20 +7222,19 @@ app.post('/api/ts/join-server-bulk', async (req, res) => {
     return fail(res, new Error(discordErrorDetails(error, 'Unable to resolve Discord invite')), httpStatusOf(error) || 400);
   }
 
-  const context = req.body?.context && typeof req.body.context === 'object' ? req.body.context : null;
   if (req.body?.background === true) {
     if (!invite?.guild?.id) return fail(res, new Error('This invite does not point to a Discord server'), 400);
     if (invite.guild.features?.includes('INVITES_DISABLED')) return fail(res, new Error(INVITES_DISABLED_TEXT), 400);
     if (joinRun?.active) return fail(res, new Error('يعمل دخول سيرفر آخر الآن. انتظر انتهاءه أو أوقفه.'), 409);
-    return ok(res, { inviteCode, run: startServerJoins(accountNames, { inviteCode, invite, context, postJoin: req.body?.postJoin, cooldownMs: cooldownMsOf(req.body?.cooldownSeconds) }) });
+    return ok(res, { inviteCode, run: startServerJoins(accountNames, { inviteCode, invite, postJoin: req.body?.postJoin, cooldownMs: cooldownMsOf(req.body?.cooldownSeconds) }) });
   }
   const concurrency = Math.max(1, Math.min(TS_JOIN_CONCURRENCY, Number(req.body?.concurrency || TS_JOIN_CONCURRENCY)));
   const results = await mapWithConcurrency(accountNames, concurrency, async (name) => {
-    await applyHumanStepPause(name, 'joinQueue', 600);
+    await applyStepPause(name, 'joinQueue', 600);
     const identity = captureAccountIdentity(name);
-    const item = await joinServerForAccount(name, inviteCode, { invite, context, postJoin: req.body?.postJoin });
+    const item = await joinServerForAccount(name, inviteCode, { invite, postJoin: req.body?.postJoin });
     const postJoin = await runPostJoinSteps(name, item, req.body?.postJoin, identity);
-    return { ...item, postJoin, context: sanitizeContextSummaryForAccount(name) };
+    return { ...item, postJoin };
   });
 
   const stats = {
@@ -7422,7 +7323,6 @@ app.post('/api/ts/check-membership', async (req, res) => {
 app.post('/api/discord/connect', async (req, res) => {
   const release = await acquireAutomationCommandLock(TIMED_ROOM_LIFECYCLE_LOCK);
   if (timedRoomOverride) { release(); return fail(res, new Error('الاتصال بحسابات جديدة متوقف أثناء أمر time؛ أنهِه أولًا'), 409); }
-  if (isReservedAccountName(req.body?.name)) { release(); return fail(res, new Error(RESERVED_ACCOUNT_NAME_MESSAGE), 400); }
   const reservation = reserveAccountConnectSlots(1);
   if (!reservation.accepted) { release(); return fail(res, new Error(reservation.message), 402, { accountLimit: limit, suggestedLimit: limit + 10 }); }
   try {
@@ -7448,10 +7348,6 @@ app.post('/api/discord/connect-bulk', async (req, res) => {
     while (cursor < acceptedItems.length) {
       const index = cursor++;
       const item = acceptedItems[index] || {};
-      if (isReservedAccountName(item.name)) {
-        results[index] = { ok: false, name: item.name, error: RESERVED_ACCOUNT_NAME_MESSAGE };
-        continue;
-      }
       results[index] = await connectOneWithRetry(item.token, item.name)
         .then((result) => ({ ok: true, ...result }))
         .catch((error) => ({ ok: false, name: item.name || `bulk-${index + 1}`, error: error.message }));
@@ -8634,7 +8530,7 @@ app.post('/api/profile/tags/apply', async (req, res) => {
     }
     results.push(await setAccountGuildTag(name, guildId, enabled, identities[i]));
     if (i < accounts.length - 1) {
-      await applyHumanStepPause(name, 'profileStep', 550);
+      await applyStepPause(name, 'profileStep', 550);
     }
   }
   const summary = {
@@ -8835,7 +8731,7 @@ function startProfileRun(wanted, cooldownMs) {
         run.current = nameNow();
         changed();
         for (const [step, { field, text, guildId }] of texts.entries()) {
-          if (step) await applyHumanStepPause(nameNow() || name, 'profileStep', 550);
+          if (step) await applyStepPause(nameNow() || name, 'profileStep', 550);
           results.push(await setProfileText(nameNow() || name, field, text, identity, { guildId }));
         }
       }
@@ -9096,9 +8992,9 @@ if (require.main === module) {
   app.listen(PORT, '0.0.0.0', (error) => {
     // Going on would log every account in a second time, without a page to control it.
     if (error) { console.error(`Voice Studio cannot listen on port ${PORT}: ${error.message}`); process.exit(1); }
-    console.log(`Voice Studio listening on http://localhost:${PORT}`); logDeviceCatalogStatus(); refreshWebBuildNumber().then((build) => console.log('[devices] Discord web build: ' + (build ?? 'not read, fallback in use'))); setInterval(() => refreshWebBuildNumber(), 6 * 60 * 60 * 1000).unref?.(); console.log(`[storage] dataDir=${DATA_DIR}; accountFile=${resolveDataFile('accounts.enc')}; activeTokensFile=${ACTIVE_TOKENS_FILE}; failedTokensFile=${FAILED_TOKENS_FILE}`); persistAccountSnapshots(); setInterval(() => { try { reconcileVoiceSessions(); } catch (error) { console.warn('[voice] session reconciliation failed:', error.message); } }, VOICE_RECONCILE_INTERVAL_MS).unref?.(); startVoiceWatchdog(); startupRestorePromise = restoreStartupState(); startupRestorePromise.catch((error) => console.warn('[restore] restore failed:', redact(error?.message || error))).then(startSavedProfileRotations);
+    console.log(`Voice Studio listening on http://localhost:${PORT}`); console.log(`[storage] dataDir=${DATA_DIR}; accountFile=${resolveDataFile('accounts.enc')}; activeTokensFile=${ACTIVE_TOKENS_FILE}; failedTokensFile=${FAILED_TOKENS_FILE}`); persistAccountSnapshots(); setInterval(() => { try { reconcileVoiceSessions(); } catch (error) { console.warn('[voice] session reconciliation failed:', error.message); } }, VOICE_RECONCILE_INTERVAL_MS).unref?.(); startVoiceWatchdog(); startupRestorePromise = restoreStartupState(); startupRestorePromise.catch((error) => console.warn('[restore] restore failed:', redact(error?.message || error))).then(startSavedProfileRotations);
   });
-  const persistBeforeExit = () => { try { humanSuite.flushRhythm(); persistConnectedAccounts(); persistAccountSnapshots(); persistSessions(); persistAutomationTasks(); persistPlayingSessions(); } catch (error) { console.warn('[storage] final persistence failed:', error.message); } };
+  const persistBeforeExit = () => { try { persistConnectedAccounts(); persistAccountSnapshots(); persistSessions(); persistAutomationTasks(); persistPlayingSessions(); } catch (error) { console.warn('[storage] final persistence failed:', error.message); } };
   process.once('SIGTERM', () => { persistBeforeExit(); process.exit(0); });
   process.once('SIGINT', () => { persistBeforeExit(); process.exit(0); });
 }

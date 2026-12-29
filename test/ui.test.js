@@ -144,7 +144,7 @@ test('the translated server messages are still what the server says', () => {
 
 test('everything the server says about joining a server can be read in English', () => {
   const between = (from, to) => server.slice(server.indexOf(from), server.indexOf(to));
-  const joining = between('function joinFailure(', "app.get('/api/accounts/:account/session-context'") + between("app.post('/api/ts/join-server'", "app.post('/api/discord/connect'");
+  const joining = between('function joinFailure(', "app.post('/api/ts/join-server'") + between("app.post('/api/ts/join-server'", "app.post('/api/discord/connect'");
   const arabic = joining.split('\n').flatMap((line) => matches(line, /['"`]([^'"`]*[\u0600-\u06FF][^'"`]*)['"`]/g))
     .filter((text) => !text.includes('كابتشا')) // only said by a CAPTCHA service that somebody set up
     .map((text) => text.replace(/\$\{[^}]*\}/g, '7'));
