@@ -15,15 +15,33 @@ function whereNow(task, client) {
   if (client.voice?.guildId !== task.guildId) return t('task.outside');
   return task.type === 'cycle' ? modeName(client.voice) : client.voice.channelName || roomName(task.guildId, client.voice.channelId);
 }
+// Reasons that say nothing any more once the account is connected or in a room again.
+const WAS_OFFLINE = /not connected|gateway not ready|no active gateway/i;
+const WAS_OUTSIDE = /not (?:currently )?in a voice channel/i;
+// The next step can be a day away. The reason why the last one failed counts only until
+// the account is where the task wants it, or until it was changed or paused by hand.
+function stillFailed(task, name, error, client) {
+  if (!isOnline(client)) return true;
+  if (WAS_OFFLINE.test(error)) return false;
+  const { voice } = client;
+  if (voice?.guildId !== task.guildId) return true;
+  if (WAS_OUTSIDE.test(error)) return false;
+  if (task.type === 'rotation') return !task.channels.includes(voice.channelId);
+  return modeOf(voice) !== modeOf(task.states[task.accountPendingStateIdx?.[name] ?? task.accountStateIdx?.[name]]);
+}
 // How one account stands in a task.
 export function accountInTask(task, name) {
+  const client = findClient(name);
   const last = task.accountStatus?.[name] || (task.lastResults || []).find((result) => result.name === name);
+  const error = last?.ok === false ? last.error || t('operation.failed') : '';
+  const paused = (task.pausedAccounts || []).includes(name);
+  const held = !!task.manualHolds?.[name];
   return {
-    paused: (task.pausedAccounts || []).includes(name),
-    held: !!task.manualHolds?.[name],
+    paused,
+    held,
     nextAt: Number(task.accountNextAt?.[name] || task.nextAt) || 0,
-    error: last?.ok === false ? last.error || t('operation.failed') : '',
-    now: whereNow(task, findClient(name)),
+    error: error && !paused && !held && stillFailed(task, name, error, client) ? error : '',
+    now: whereNow(task, client),
   };
 }
 export const modeName = (state) => (state ? t(`mode.${modeOf(state)}`) : '');

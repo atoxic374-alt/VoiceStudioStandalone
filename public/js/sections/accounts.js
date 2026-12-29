@@ -4,8 +4,9 @@ import { findClient, on, onlineClients, post, refresh, store, titleOf } from '..
 import { count, isolate, list, serverText, t } from '../i18n.js';
 import { loadCatalog, loadJoins, loadSnapshot } from '../live.js';
 import { accountItems, createPicker } from '../picker.js';
-import { avatar, byId, chip, countdown, empty, errorText, feedback, h, icon, nameLine, renderList, setDisabled, setText, toast, withBusy } from '../ui.js';
+import { avatar, byId, chip, countdown, empty, errorText, feedback, h, icon, nameLine, renderList, setDisabled, setText, showFailure, showMessage, toast, withBusy } from '../ui.js';
 
+const RESULTS_STAY_S = 180; // long enough to correct the tokens with the reasons in view
 let mode = 'one';
 let picker = null;
 let connectResults = [];
@@ -35,10 +36,7 @@ async function connectOne() {
     logActivity({ title: t('accounts.connectedTitle'), detail: name, tone: 'success', account: answer.name });
     limitNote(answer);
     await reload();
-  } catch (error) {
-    feedback(note, errorText(error), 'error');
-    logActivity({ title: t('accounts.connectFailed'), detail: errorText(error), tone: 'error' });
-  }
+  } catch (error) { showFailure(note, t('accounts.connectFailed'), errorText(error)); }
 }
 
 // Tokens that did not connect stay in the box so that they can be tried again.
@@ -46,9 +44,9 @@ async function connectMany() {
   const note = byId('connectFeedback');
   const input = byId('tokensInput');
   const lines = linesOf(input.value);
+  connectResults = [];
   if (!lines.length) { feedback(note, t('accounts.tokenMissing'), 'error'); input.focus(); return; }
   feedback(note, t('accounts.connectingMany', { count: count(lines.length, 'account') }), 'pending');
-  connectResults = [];
   refresh();
   try {
     const answer = await post('/api/discord/connect-bulk', { accounts: lines.map(accountIn) });
@@ -57,13 +55,13 @@ async function connectMany() {
     const left = lines.filter((_, index) => !results[index]?.ok);
     const connected = lines.length - left.length;
     input.value = left.join('\n');
-    feedback(note, left.length ? t('accounts.connectedPartly', { connected, left: left.length }) : t('accounts.connectedMany', { count: count(connected, 'account') }), left.length ? 'error' : 'success');
-    logActivity({ title: t('accounts.connectedTitle'), detail: count(connected, 'account'), tone: left.length ? 'warn' : 'success' });
+    const reasons = new Set(connectResults.filter(({ ok }) => !ok).map(({ error }) => serverText(error)));
+    if (left.length) feedback(note, t('accounts.connectedPartly', { connected, left: left.length }), 'error', RESULTS_STAY_S);
+    else feedback(note, t('accounts.connectedMany', { count: count(connected, 'account') }), 'success');
+    logActivity({ title: t('accounts.connectedTitle'), detail: [count(connected, 'account'), ...reasons].join(' — '), tone: left.length ? 'warn' : 'success' });
     limitNote(answer);
     await reload();
-  } catch (error) {
-    feedback(note, errorText(error), 'error');
-  }
+  } catch (error) { showFailure(note, t('accounts.connectFailed'), errorText(error)); }
 }
 
 // --- Joining a server ------------------------------------------------------
@@ -83,8 +81,10 @@ async function checkMembership() {
     const { results, summary } = await post('/api/ts/check-membership', request);
     await loadJoins();
     const unknown = results.filter((result) => !result.ok).map((result) => `${isolate(titleOf(result.name))}: ${serverText(result.error)}`);
-    feedback(note, [t('join.checked', summary), unknown.length && t('join.notChecked', { accounts: list(unknown) })].filter(Boolean).join(' — '), unknown.length ? 'error' : 'success');
-  } catch (error) { feedback(note, errorText(error), 'error'); }
+    const text = t('join.checked', summary);
+    if (unknown.length) showFailure(note, t('join.check'), `${text} — ${t('join.notChecked', { accounts: list(unknown) })}`);
+    else feedback(note, text, 'success');
+  } catch (error) { showFailure(note, t('join.check'), errorText(error)); }
 }
 
 // The accounts join on the server, one after another; the page only follows.
@@ -100,7 +100,7 @@ async function joinServer() {
     feedback(note);
     accounts.render();
     byId('joinRun').scrollIntoView({ block: 'nearest' });
-  } catch (error) { feedback(note, errorText(error), 'error'); }
+  } catch (error) { showFailure(note, t('join.title'), errorText(error)); }
 }
 async function stopJoining() {
   try { await post('/api/ts/joins/stop'); } catch (error) { toast(errorText(error), 'error'); }
@@ -135,7 +135,7 @@ function drawRun() {
   const { text, tone } = run.active
     ? { text: t(run.stopping ? 'join.stopping' : 'join.progress', { account: titleOf(run.current || ''), server: run.guild.name, index: run.done + 1, total: run.total }), tone: 'pending' }
     : runSummary(run);
-  if (byId('joinStatus').textContent !== text) feedback(byId('joinStatus'), text, tone);
+  showMessage(byId('joinStatus'), text, tone);
   byId('joinBar').hidden = !run.active;
   byId('joinBar').max = run.total;
   byId('joinBar').value = run.done;
@@ -202,7 +202,10 @@ export const accounts = {
       event.preventDefault();
       withBusy(byId('connectButton'), mode === 'one' ? connectOne : connectMany).finally(refresh);
     });
-    byId('tokensInput').addEventListener('input', () => this.render());
+    byId('tokensInput').addEventListener('input', (event) => {
+      if (connectResults.length) event.stopPropagation(); // The reasons stay while the tokens are corrected.
+      this.render();
+    });
     picker = createPicker(byId('joinAccounts'), { label: 'join.accounts', emptyText: 'common.noAccounts', onChange: () => this.render() });
     byId('joinForm').addEventListener('submit', (event) => {
       event.preventDefault();
@@ -225,7 +228,8 @@ export const accounts = {
     const lines = linesOf(byId('tokensInput').value).length;
     setText(byId('connectButton').lastElementChild, mode === 'many' && lines ? t('accounts.connectCount', { count: count(lines, 'account') }) : t('accounts.connect'));
     setText(byId('connectedCount'), t('accounts.connectedNow', { count: count(onlineClients().length, 'account') }));
-    renderList(byId('connectResults'), mode === 'many' ? connectResults : [], {
+    // They belong to the message above them and go away with it.
+    renderList(byId('connectResults'), mode === 'many' && !byId('connectFeedback').hidden ? connectResults : [], {
       key: (result) => result.index,
       render: (result) => h('div', { class: `row is-${result.ok ? 'success' : 'error'}` },
         icon(result.ok ? 'check' : 'alert'),

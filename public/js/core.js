@@ -59,6 +59,8 @@ export async function api(path, { method = 'GET', body } = {}) {
   }
   for (;;) {
     let response;
+    // A read that hangs would hold up every later one of its kind.
+    if (method === 'GET') options.signal = AbortSignal.timeout?.(60_000);
     try { response = await fetch(path, options); } catch { throw new ApiError(t('error.network')); }
     const payload = await response.json().catch(() => null);
     if (response.status === 401 && loginHandler) {

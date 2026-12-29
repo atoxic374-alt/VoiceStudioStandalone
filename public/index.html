@@ -297,7 +297,9 @@
               <div class="card">
                 <div class="card-head"><h2 data-i18n="playing.room"></h2></div>
                 <label class="field"><span data-i18n="voice.server"></span><select class="input" id="playingGuild"></select></label>
+                <p class="feedback" id="playingGuildFeedback" role="status" hidden></p>
                 <div id="playingRooms"></div>
+                <p class="feedback" id="playingRoomsFeedback" role="status" hidden></p>
               </div>
               <div class="card">
                 <div class="card-head"><h2 data-i18n="voice.accounts"></h2></div>
@@ -327,7 +329,6 @@
                 <button class="button primary" type="button" id="playingRun"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="playing.saveRun"></span></button>
                 <button class="button" type="button" id="playingSave"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span data-i18n="playing.save"></span></button>
               </div>
-              <p class="feedback" id="playingFeedback" role="status" hidden></p>
             </div>
           </form>
 

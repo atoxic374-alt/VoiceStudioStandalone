@@ -4,7 +4,7 @@ import { count, ltr, serverText, t } from '../i18n.js';
 import { loadProfile } from '../live.js';
 import { runOperation } from '../operations.js';
 import { accountItems, createPicker } from '../picker.js';
-import { byId, empty, errorText, feedback, guildIcon, h, nameLine, renderList, setDisabled, setText, withBusy } from '../ui.js';
+import { byId, empty, errorText, feedback, guildIcon, h, nameLine, renderList, setDisabled, setText, showFailure, withBusy } from '../ui.js';
 
 let picker = null;
 let tags = null; // the last lookup: { accounts, list, unresolved }
@@ -31,8 +31,9 @@ async function checkNitro() {
     const failed = results.filter((result) => !result.ok);
     const text = t('profile.nitroResult', { nitro: summary.nitro || 0, none: summary.noNitro || 0 });
     const errors = failed.map((result) => `${titleOf(result.name)}: ${serverText(result.error)}`).join(' — ');
-    feedback(note, errors ? `${text} ${errors}` : text, failed.length ? 'error' : 'success');
-  } catch (error) { feedback(note, errorText(error), 'error'); }
+    if (errors) showFailure(note, t('profile.checkNitro'), `${text} ${errors}`);
+    else feedback(note, text, 'success');
+  } catch (error) { showFailure(note, t('profile.checkNitro'), errorText(error)); }
 }
 
 // --- Server tags -----------------------------------------------------------
@@ -50,8 +51,9 @@ async function findTags() {
     const failed = (answer.accountSummaries || []).filter((item) => item.error);
     tags = { accounts, list: [...(answer.sharedTags || []), ...(answer.otherTags || [])], unresolved: answer.unresolved || [] };
     const errors = failed.map((item) => `${titleOf(item.name)}: ${serverText(item.error)}`).join(' — ');
-    feedback(note, errors || (tags.list.length ? '' : t('tags.none', { count: count(answer.sharedGuildCount || 0, 'server') })), errors ? 'error' : 'pending');
-  } catch (error) { feedback(note, errorText(error), 'error'); }
+    if (errors) showFailure(note, t('tags.title'), errors);
+    else feedback(note, tags.list.length ? '' : t('tags.none', { count: count(answer.sharedGuildCount || 0, 'server') }));
+  } catch (error) { showFailure(note, t('tags.title'), errorText(error)); }
 }
 
 const describeTag = (result) => {

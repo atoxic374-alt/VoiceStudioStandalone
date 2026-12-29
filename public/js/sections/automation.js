@@ -9,7 +9,7 @@ import { accountItems, createPicker } from '../picker.js';
 import { accountInTask, allTasks, findTask, modeName, tasksOf } from '../tasks.js';
 import {
   accountHeading, avatar, button, byId, chip, confirmAction, countdown, empty, errorText, feedback, fillSelect, h, icon, iconButton, openDialog, readInterval, renderList, setDisabled, setText,
-  showInterval, toast, withBusy,
+  showFailure, showInterval, toast, withBusy,
 } from '../ui.js';
 import { guildOptions, roomItems } from './voice.js';
 
@@ -286,7 +286,7 @@ async function startTask() {
     chosen.forEach((account) => logActivity({ title: t('task.startedToast'), detail: `${title} — ${isolate(guildName)}`, tone: 'success', account }));
     await loadTasks();
     byId('taskList').scrollIntoView({ behavior: 'smooth', block: 'center' });
-  } catch (error) { feedback(note, errorText(error), 'error'); }
+  } catch (error) { showFailure(note, t('task.new'), errorText(error)); }
 }
 
 export const automation = {

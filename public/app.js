@@ -2,7 +2,7 @@
 import { initChooser } from './js/choose.js';
 import { emit, on, onlineClients, post, refresh, setLoginHandler, store } from './js/core.js';
 import { applyTranslations, getLanguage, ltr, serverText, setLanguage, t } from './js/i18n.js';
-import { connectLive, keepFresh, loadAll } from './js/live.js';
+import { connectLive, everythingSoon, keepFresh, loadAll } from './js/live.js';
 import { accounts } from './js/sections/accounts.js';
 import { activity } from './js/sections/activity.js';
 import { automation } from './js/sections/automation.js';
@@ -13,7 +13,7 @@ import { profile } from './js/sections/profile.js';
 import { resources } from './js/sections/resources.js';
 import { voice } from './js/sections/voice.js';
 import { drawTimedRoom, initTimedRoom } from './js/timed-room.js';
-import { byId, errorText, feedback, forgetDrawn, icon, initDialogs, setText, startCountdowns, toast, withBusy } from './js/ui.js';
+import { byId, clearFeedback, errorText, feedback, forgetDrawn, icon, initDialogs, initFeedback, setText, startCountdowns, toast, withBusy } from './js/ui.js';
 
 const sections = { dashboard, accounts, profile, voice, automation, playing, commands, activity, resources };
 let current = '';
@@ -23,7 +23,7 @@ function openSection() {
   const wanted = location.hash.slice(1);
   const next = Object.hasOwn(sections, wanted) ? wanted : current || 'dashboard';
   if (next === current) return;
-  if (current) sections[current].hide?.();
+  if (current) { sections[current].hide?.(); clearFeedback(byId(current)); }
   current = next;
   for (const name of Object.keys(sections)) byId(name).hidden = name !== next;
   for (const link of document.querySelectorAll('.nav a')) {
@@ -149,7 +149,8 @@ async function start() {
   initChooser();
   initTimedRoom();
   for (const section of Object.values(sections)) section.init();
-  on('render', () => { drawShell(); sections[current].render(); });
+  on('render', drawShell);
+  on('render', () => sections[current].render());
   byId('themeButton').addEventListener('click', toggleTheme);
   byId('languageButton').addEventListener('click', toggleLanguage);
   byId('logoutButton').addEventListener('click', (event) => withBusy(event.currentTarget, logOut));
@@ -157,7 +158,8 @@ async function start() {
   window.addEventListener('hashchange', openSection);
   openSection();
   startCountdowns();
-  try { await loadAll(); } catch (error) { toast(errorText(error), 'error'); }
+  initFeedback();
+  try { await loadAll(); } catch (error) { toast(errorText(error), 'error'); everythingSoon(); }
   refresh();
   connectLive();
   keepFresh();

@@ -183,6 +183,30 @@ test('a task shows where the account really is after a manual change', () => {
   store.clients = [];
 });
 
+test('the error of a task goes away once the account is where the task wants it', () => {
+  const { store, VOICE_MODES } = core;
+  const failed = (error) => ({ accountStatus: { sara: { name: 'sara', ok: false, error } } });
+  const rotation = { id: 'r', type: 'rotation', guildId: 'g', accounts: ['sara'], channels: ['music', 'lounge'], ...failed('Voice channel is full') };
+  const cycle = { id: 'c', type: 'cycle', guildId: 'g', accounts: ['sara'], states: [VOICE_MODES.mute, VOICE_MODES.cam], accountPendingStateIdx: { sara: 1 }, ...failed('Camera failed') };
+  const errorIn = (task, voice, id = '1') => {
+    store.clients = [{ name: 'sara', id, voice: voice && { guildId: 'g', ...voice } }];
+    return tasks.accountInTask(task, 'sara').error;
+  };
+  assert.equal(errorIn(rotation, null), 'Voice channel is full');
+  assert.equal(errorIn(rotation, { channelId: 'staff' }), 'Voice channel is full');
+  assert.equal(errorIn(rotation, { channelId: 'lounge' }), '');
+  assert.equal(errorIn({ ...rotation, pausedAccounts: ['sara'] }, null), '');
+  assert.equal(errorIn({ ...rotation, manualHolds: { sara: { at: 1 } } }, null), '');
+  assert.equal(errorIn(cycle, { channelId: 'music', ...VOICE_MODES.mute }), 'Camera failed');
+  assert.equal(errorIn(cycle, { channelId: 'music', ...VOICE_MODES.cam }), '');
+  const outside = { ...cycle, ...failed('Account is not currently in a voice channel') };
+  assert.equal(errorIn(outside, null), 'Account is not currently in a voice channel');
+  assert.equal(errorIn(outside, { channelId: 'music', ...VOICE_MODES.mute }), '');
+  const offline = { ...rotation, ...failed('Account is not connected') };
+  assert.equal(errorIn(offline, null, null), 'Account is not connected');
+  assert.equal(errorIn(offline, null), '', 'it is connected again');
+  store.clients = [];
+});
 test('a room lists the accounts that may enter it', () => {
   const { store } = core;
   const entry = (account, rooms) => ({ account, guildId: 'g', guildName: 'Hub', voiceChannels: rooms.map(([id, members]) => ({ id, name: id, members, userLimit: 0 })) });

@@ -51,8 +51,18 @@ function fillForm() {
   byId('playingDelay').value = draft.accountDelay;
   rooms.set(draft.channelId ? [draft.channelId] : []);
 }
+// A list that could not be loaded says why, and is tried again while the section is open.
+let retry = 0;
+function loadFailed(note, error) {
+  feedback(note, errorText(error), 'error');
+  clearTimeout(retry);
+  retry = setTimeout(() => { if (byId('playing').offsetParent) loadPlaces(); }, 5000);
+}
 async function loadGuilds() {
-  try { guilds = (await api('/api/playing/channels')).guilds || []; } catch (error) { feedback(byId('playingFeedback'), errorText(error), 'error'); }
+  try {
+    guilds = (await api('/api/playing/channels')).guilds || [];
+    feedback(byId('playingGuildFeedback'));
+  } catch (error) { loadFailed(byId('playingGuildFeedback'), error); }
   refresh();
 }
 async function loadChannels() {
@@ -64,10 +74,11 @@ async function loadChannels() {
     const answer = await api(`/api/playing/channels?guildId=${encodeURIComponent(guildId)}`);
     if (draft.guildId !== guildId) return;
     channels = { guildId, list: answer.channels || [], at: Date.now() };
-    feedback(byId('playingFeedback'));
+    feedback(byId('playingRoomsFeedback'));
   } catch (error) {
+    if (draft.guildId !== guildId) return;
     channels.loading = false;
-    feedback(byId('playingFeedback'), errorText(error), 'error');
+    loadFailed(byId('playingRoomsFeedback'), error);
   }
   refresh();
 }
@@ -241,15 +252,20 @@ function sessionStatus(session) {
   if (!session.active) return 'stopped';
   return session.status === 'waiting' || session.status === 'starting' ? session.status : 'running';
 }
-function lastText({ lastResult, lastAction }) {
-  if (lastResult?.error && !lastResult.waiting) return serverText(lastResult.error);
-  if (lastResult?.waiting && lastResult.available?.length) return t('playing.available', { buttons: list(lastResult.available.slice(0, 6)) });
+// The last run counts only while the session goes on, or when it ended the session.
+const lastRun = ({ active, status, lastResult }) => ((active || status === 'error') && !lastResult?.stopped && lastResult) || {};
+function lastText(session) {
+  const { error, waiting, available } = lastRun(session);
+  const { lastAction } = session;
+  if (error && !waiting) return serverText(error);
+  if (waiting && available?.length) return t('playing.available', { buttons: list(available.slice(0, 6)) });
   if (!lastAction?.button) return '';
   const phrase = lastAction.phrase ? ` · ${t('playing.sentPhrase', { phrase: lastAction.phrase })}` : '';
   return `${t('playing.lastButton', { button: lastAction.button })}${phrase}${lastAction.noResponse ? ` · ${t('playing.noAnswer')}` : ''}`;
 }
 function sessionRow({ session, status, last }) {
   const name = session.account;
+  const { ok, waiting } = lastRun(session);
   const checkbox = h('input', {
     type: 'checkbox', checked: chosenSessions.has(name), 'aria-label': t('playing.choose', { account: titleOf(name) }), dataset: { act: 'choose' },
     onchange: () => {
@@ -270,7 +286,7 @@ function sessionRow({ session, status, last }) {
       press(t('playing.edit'), 'edit', 'ghost', () => editSession(session)),
       press(t('playing.copy'), 'copy', 'ghost', () => copySession(session)),
       press(t('playing.remove'), 'trash', 'ghost', () => removeSession(name))),
-    last && h('p', { class: status === 'error' || session.lastResult?.ok === false && !session.lastResult.waiting ? 'row-problem' : 'row-info' }, last));
+    last && h('p', { class: status === 'error' || (ok === false && !waiting) ? 'row-problem' : 'row-info' }, last));
 }
 
 // --- Event log -------------------------------------------------------------

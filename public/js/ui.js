@@ -1,5 +1,6 @@
 // Small building blocks for the page: elements, lists, dialogs and messages.
-import { accountTitle, findClient, titleOf } from './core.js';
+import { logActivity } from './activity-log.js';
+import { accountTitle, findClient, refresh, titleOf } from './core.js';
 import { formatDuration, serverText, t } from './i18n.js';
 
 export const byId = (id) => document.getElementById(id);
@@ -97,13 +98,41 @@ export function setText(node, text) {
   if (node && node.textContent !== String(text)) node.textContent = text;
 }
 
-// A message next to the control it belongs to.
-export function feedback(node, text = '', tone = '') {
+// How something stands now. Whoever draws it also changes it or takes it away.
+export function showMessage(node, text = '', tone = '') {
   node.hidden = !text;
   node.className = `feedback ${tone}`.trim();
-  node.textContent = text;
+  setText(node, text);
+}
+// A message next to the control it belongs to. A result goes away by itself: after
+// the time it takes to read, with the next change in its form, or when the section is
+// left. In a window it waits for the change, because it says why that is still open.
+const results = new Map(); // the message → how many seconds it still stays
+export function feedback(node, text = '', tone = '', seconds = Math.min(40, 8 + Math.round(text.length / 15))) {
+  showMessage(node, text, tone);
+  if (text && tone !== 'pending') results.set(node, node.closest('dialog') ? Infinity : seconds);
+  else results.delete(node);
+}
+export function clearFeedback(around) {
+  const gone = [...results.keys()].filter((node) => around.contains(node));
+  for (const node of gone) feedback(node);
+  if (gone.length) refresh();
+}
+export function initFeedback() {
+  document.addEventListener('input', ({ target }) => clearFeedback(target.closest('form, section, dialog') || target));
+  setInterval(() => {
+    for (const [node, seconds] of results) {
+      if (document.hidden || !node.offsetParent) continue; // Nobody can read it now.
+      if (seconds > 1) results.set(node, seconds - 1); else clearFeedback(node);
+    }
+  }, 1000);
 }
 export const errorText = (error) => serverText(error?.message || String(error || ''));
+/** What went wrong in an action. It goes away here, but it stays in the log. */
+export function showFailure(node, title, text) {
+  feedback(node, text, 'error');
+  logActivity({ title, detail: text, tone: 'error' });
+}
 
 export function toast(text, tone = '') {
   const region = byId('toasts');

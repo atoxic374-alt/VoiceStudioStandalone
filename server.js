@@ -710,6 +710,7 @@ function recordFailedAccount(name, token, error, status = 'failed') {
   });
   persistAccountSnapshots();
   scheduleAccountRetry();
+  emitLive('account.health.changed', { account: { name: normalizedName } });
 }
 function forgetPersistedAccount(name) {
   removeAccountRecordByName(savedAccountRecords, name);
@@ -1620,7 +1621,7 @@ function schedulePlaying(session, delayMs = null) {
     session.running = true;
     session.moreButtons = false;
     try { session.status = 'running'; session.lastResult = await withAccountLock(session.account, () => sendPlayingPhrase(session, canContinue)); if (session.lastResult?.stopped || (knownError && session.lastResult?.error === knownError)) return; logPlayingEvent(session.lastResult.skipped ? 'action.skipped' : session.lastResult.ok ? 'action.completed' : session.lastResult.waiting ? 'action.waiting' : 'action.failed', { account: session.account, result: session.lastResult, step: session.steps[session.currentIndex % session.steps.length]?.button }); }
-    catch (error) { session.lastResult = { ok: false, error: error.message || String(error) }; }
+    catch (error) { session.lastResult = { ok: false, error: error.message || String(error) }; logPlayingEvent('action.failed', { account: session.account, result: session.lastResult }); }
     finally { session.running = false; if (session.lastResult?.fatal) { session.active = false; session.status = 'error'; logPlayingEvent('paused', { account: session.account, reason: session.lastResult.error }); } else if (session.lastResult?.waiting) session.status = 'waiting'; schedulePlayingAfterRun(session, runToken); persistPlayingSessions(); }
   };
   clearTimeout(session.timer);
@@ -1676,6 +1677,11 @@ for (const saved of loadPlayingSessions()) {
     }
   }
 }
+/** What went wrong before does not count for a new start. */
+function startPlayingSession(session, startDelayMs = 0) {
+  Object.assign(session, { active: true, status: 'starting', lastResult: null, startDelayMs, updatedAt: Date.now() });
+  schedulePlaying(session);
+}
 function startAllPlayingSessions(reason = 'discord-start') {
   const results = [];
   for (const session of playingSessions.values()) {
@@ -1683,11 +1689,7 @@ function startAllPlayingSessions(reason = 'discord-start') {
       results.push({ account: session.account, ok: true, alreadyActive: true });
       continue;
     }
-    session.active = true;
-    session.status = 'starting';
-    session.startDelayMs = 0;
-    session.updatedAt = Date.now();
-    schedulePlaying(session);
+    startPlayingSession(session);
     results.push({ account: session.account, ok: true });
   }
   persistPlayingSessions();
@@ -2405,8 +2407,9 @@ function setRotationAccountPaused(task, name, paused) {
   }
   task.pausedAccounts = [...current].filter((account) => (task.accounts || []).includes(account));
   task.accountPauseState = Object.fromEntries((task.accounts || []).map((account) => [account, current.has(account)]));
-  const previous = task.accountStatus?.[name] || { name, ok: true, channelId: task.accountTargets?.[name] || null, attemptedChannels: [], retries: 0 };
-  const status = { ...previous, name, paused: !!paused, at: Date.now() };
+  const previous = task.accountStatus?.[name] || { name, channelId: task.accountTargets?.[name] || null, attemptedChannels: [], retries: 0 };
+  // What the last step could not do is over with this.
+  const status = { ...previous, name, ok: true, error: null, paused: !!paused, at: Date.now() };
   task.accountStatus = { ...(task.accountStatus || {}), [name]: status };
   if (!isCycle) {
     task.accountNextAt ||= {};
@@ -4554,6 +4557,8 @@ function taskResultSnapshot(result = {}) {
   return { name: result.name, ok: result.ok === true, verifiedActive: result.verifiedActive === true, error: result.ok === true ? null : (result.error || 'فشل التنفيذ'), channelId: result.channelId || null, attemptedChannels: result.attemptedChannels || [], retries: Number(result.retries || 0), at: Date.now() };
 }
 function recordTaskResult(task, result) {
+  // A newer action took over the account; the task did not fail.
+  if (result.stale) return result;
   const snapshot = taskResultSnapshot(result);
   task.accountStatus = { ...(task.accountStatus || {}), [snapshot.name]: snapshot };
   task.lastResults = [...(task.lastResults || []).filter((item) => item.name !== snapshot.name), snapshot];
@@ -6195,6 +6200,7 @@ async function connectOne(token, name) {
   onRequiredAction = () => { entry.requiredAction = requiredAction; reportGatewayHealth(); };
   const onGatewayReady = async (newSession) => {
     if (!isCurrentClient()) return;
+    entry.lastError = null;
     reportGatewayHealth();
     rememberGatewaySession(finalName, client);
     try { await flushPendingVoiceLeavesForAccount(finalName); }
@@ -6525,7 +6531,8 @@ app.get('/api/events', (req, res) => {
     blocked = false;
     if (pendingResync) { pendingResync = false; send({ type: 'resync.required', at: Date.now(), seq: liveEventSequence }); }
   };
-  const heartbeat = setInterval(() => { if (!blocked && !closed && !res.destroyed) res.write(': heartbeat\n\n'); }, 25000);
+  // An event and not a comment, so that the page notices when nothing arrives any more.
+  const heartbeat = setInterval(() => { if (!blocked) send({ type: 'heartbeat', at: Date.now() }); }, 25000);
   heartbeat.unref?.();
   const cleanup = () => {
     if (closed) return;
@@ -7471,7 +7478,7 @@ app.post('/api/playing/start', (req, res) => {
   const accounts = cleanAccounts(req.body?.accounts);
   const accountDelayMs = Math.max(0, Math.min(600000, Number(req.body?.accountDelayMs) || 0));
   if (!accounts.length) return fail(res, new Error('Select at least one account'), 400);
-  const results = accounts.map((account, index) => { const session = playingSessions.get(account); if (!session) return { account, ok: false, error: 'Save a Playing setup for this account first' }; if (session.active) return { account, ok: true, alreadyActive: true }; session.active = true; session.startDelayMs = accountDelayMs * index; session.updatedAt = Date.now(); schedulePlaying(session); return { account, ok: true, startDelayMs: session.startDelayMs }; });
+  const results = accounts.map((account, index) => { const session = playingSessions.get(account); if (!session) return { account, ok: false, error: 'Save a Playing setup for this account first' }; if (session.active) return { account, ok: true, alreadyActive: true }; startPlayingSession(session, accountDelayMs * index); return { account, ok: true, startDelayMs: session.startDelayMs }; });
   persistPlayingSessions(); return ok(res, { results, sessions: [...playingSessions.values()].map(({ timer, ...item }) => item) });
 });
 app.post('/api/playing/add-accounts', async (req, res) => {

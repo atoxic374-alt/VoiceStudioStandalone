@@ -19,15 +19,22 @@ function loader(load) {
     return running;
   };
 }
+const RETRY_LOAD_MS = 5000;
 // Many events, one reload: the first event starts the wait, the others join it.
 function soon(load, delayMs) {
   let timer = null;
-  return () => {
+  const start = (waitMs) => {
     timer ||= setTimeout(() => {
       timer = null;
-      load().catch((error) => console.warn('[live] reload failed', error));
-    }, delayMs);
+      load().catch((error) => {
+        console.warn('[live] reload failed', error);
+        // Without this the page kept the old state until the next event. After an
+        // interruption everything is loaded again anyway.
+        if (store.live !== 'offline') start(RETRY_LOAD_MS);
+      });
+    }, waitMs);
   };
+  return () => start(delayMs);
 }
 
 // The server removes an account as soon as Discord refuses its token. That may
@@ -90,6 +97,8 @@ export async function loadAll() {
   const failure = results.find((result) => result.status === 'rejected');
   if (failure) throw failure.reason;
 }
+// After a gap in the live events anything may have changed.
+export const everythingSoon = soon(() => { emit('catalog'); return loadAll(); }, 0);
 
 // --- Live events -----------------------------------------------------------
 function noteRepair({ type, account, result }) {
@@ -99,7 +108,7 @@ function noteRepair({ type, account, result }) {
 }
 const handlers = {
   snapshot: (event) => { applySnapshot(event); refresh(); },
-  'resync.required': () => { loadAll().catch(() => {}); },
+  'resync.required': everythingSoon,
   'account.connected': () => { snapshotSoon(); catalogSoon(); commandsSoon(); },
   'account.renamed': () => { snapshotSoon(); catalogSoon(); tasksSoon(); playingSoon(); joinsSoon(); },
   'account.health.changed': snapshotSoon,
@@ -149,6 +158,7 @@ function handle(event) {
   else if (event.type?.startsWith('playing.')) { playingSoon(); emit('playing-event'); }
 }
 
+const SILENT_MS = 70_000; // the server sends something at least every 25 seconds
 let source = null;
 let retryMs = 2000;
 function setLive(state) {
@@ -160,16 +170,22 @@ export function connectLive() {
   if (source) return;
   const stream = new EventSource('/api/events');
   source = stream;
+  let heardAt = Date.now();
   stream.onopen = () => {
     const wasInterrupted = store.live === 'offline';
+    heardAt = Date.now();
     retryMs = 2000;
     setLive('live');
-    if (wasInterrupted) loadAll().catch(() => {});
+    if (wasInterrupted) everythingSoon();
   };
   stream.onmessage = (message) => {
+    heardAt = Date.now();
     try { handle(JSON.parse(message.data)); } catch (error) { console.warn('[live] event failed', error); }
   };
+  // A connection that died while the device slept reports no error; it only stays silent.
+  const watch = setInterval(() => { if (Date.now() - heardAt > SILENT_MS) stream.onerror(); }, 10_000);
   stream.onerror = () => {
+    clearInterval(watch);
     stream.close();
     if (source !== stream) return;
     source = null;
@@ -182,6 +198,7 @@ export function connectLive() {
 }
 
 export function keepFresh() {
-  setInterval(() => { if (!document.hidden) loadSnapshot().catch(() => {}); }, 120_000);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) { snapshotSoon(); tasksSoon(); } });
+  const reload = () => { if (!document.hidden) for (const loadSoon of [snapshotSoon, tasksSoon, playingSoon, commandsSoon, joinsSoon]) loadSoon(); };
+  setInterval(reload, 120_000);
+  document.addEventListener('visibilitychange', reload);
 }
