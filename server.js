@@ -4932,19 +4932,21 @@ async function refusalIsConfirmed(token, clientOptions) {
 // no page is open, so the page also shows it later.
 const REFUSED_ACCOUNTS_KEPT = 50;
 const refusedAccounts = readEventLog(REFUSED_ACCOUNTS_FILE, REFUSED_ACCOUNTS_KEPT);
-/** Removes the accounts with this token. Another token of the same account is not touched. */
-function removeAccountsOfRefusedToken(token) {
+const REFUSED_TOKEN_REASON = 'رفض Discord التوكن. الحساب محفوظ مع مهامه وإعداداته؛ الصق توكنًا جديدًا في قسم الحسابات لإعادة اتصاله.';
+/**
+ * Keeps the accounts with this token saved and offline, with their rooms, tasks and
+ * settings. Nothing is deleted here: a refused token is replaced by pasting a new one,
+ * and a dead token is never retried on its own. Another token of the same account is not touched.
+ */
+function keepAccountsOfRefusedToken(token) {
   const key = connectionTokenKey(token);
   const names = new Set([...savedAccountRecords, ...clients].filter(([, account]) => connectionTokenKey(account.token) === key).map(([name]) => name));
   for (const name of names) {
-    const record = { name, at: Date.now() };
-    refusedAccounts.push(record);
-    refusedAccounts.splice(0, refusedAccounts.length - REFUSED_ACCOUNTS_KEPT);
-    try { appendEventLog(REFUSED_ACCOUNTS_FILE, record); } catch (error) { console.warn('[accounts] unable to record a refused account:', error.message); }
-    console.warn(`[accounts] removed ${name}: Discord refused its token`);
-    const client = clients.get(name)?.client;
-    removeAccount(name, 'token-refused');
-    try { client?.destroy?.(); } catch {}
+    console.warn(`[accounts] ${name}: Discord refused its token; the account stays saved and offline`);
+    if (clients.has(name)) takeAccountOffline(name, REFUSED_TOKEN_REASON);
+    const saved = savedAccountRecords.get(name);
+    if (saved) recordFailedAccount(name, saved.token, new Error(REFUSED_TOKEN_REASON), 'connection-refused');
+    emitLive('account.offline', { name, error: REFUSED_TOKEN_REASON });
   }
   return [...names];
 }
@@ -5041,9 +5043,9 @@ async function connectOneWithRetry(token, name) {
   }
   const kind = discordErrorKind(lastError);
   if (kind === 'invalid-credential') {
-    const removed = removeAccountsOfRefusedToken(normalizedToken);
-    throw new Error(removed.length
-      ? `رفض Discord التوكن أو أُبطل، فحُذف من اللوحة مع مهامه وإعداداته: ${removed.join('، ')}`
+    const kept = keepAccountsOfRefusedToken(normalizedToken);
+    throw new Error(kept.length
+      ? `رفض Discord التوكن أو أُبطل، والحساب محفوظ دون اتصال مع مهامه وإعداداته: ${kept.join('، ')}`
       : 'رفض Discord التوكن أو أُبطل');
   }
   const finalName = offlineSavedAccountName(null, normalizedToken) || String(name || '').trim().slice(0, 48) || `account-${clients.size + 1}`;
@@ -6193,7 +6195,7 @@ async function connectOne(token, name) {
     checkingToken = true;
     const confirmed = await refusalIsConfirmed(normalizedToken, clientOptions);
     checkingToken = false;
-    if (confirmed) removeAccountsOfRefusedToken(normalizedToken);
+    if (confirmed) keepAccountsOfRefusedToken(normalizedToken);
     else if (closedForGood && isCurrentClient()) takeAccountOffline(finalName, UNCONFIRMED_REFUSAL);
   };
   // A refused request can show a dead token while the Gateway is still open.
@@ -9024,7 +9026,7 @@ Object.assign(module.exports, { parseTimedRoomCommand, startTimedRoomOverride, f
 Object.assign(module.exports, { timedRoomConflict, restoreTimedRoomOverride, classifyTimedRoomDeparture });
 Object.assign(module.exports, { connectedTimedRoomAccounts });
 Object.assign(module.exports, { isInvalidCredentialError, isInvalidCredentialClose });
-Object.assign(module.exports, { removeAccountsOfRefusedToken, restoreStartupState });
+Object.assign(module.exports, { keepAccountsOfRefusedToken, restoreStartupState });
 Object.assign(module.exports, { normalizeDiscordTokenInput, connectionTokenKey, formatDiscordConnectionError });
 Object.assign(module.exports, { watchdogRotation, wakePlaying, loginLibrarySupportsDave, createAccountStreamer, closeStreamer, keyBelongsToAccount });
 Object.assign(module.exports, { listDataFiles, renameAccountRecordMap, removeAccountRecordByName, uniqueSavedAccountName, renamePersistedAccount, forgetPersistedAccount, persistConnectedAccounts, retryOfflineAccounts });
