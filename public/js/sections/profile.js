@@ -253,6 +253,7 @@ function changeRow(result) {
     result.avatarChanged && t('rotation.avatarChanged'),
     result.bannerChanged && t('rotation.bannerChanged'),
     result.bannerSkipped && t('rotation.bannerSkipped', { reason: serverText(result.bannerSkipReason) || t('profile.noNitro') }),
+    result.captchaSolved && t('rotation.captchaSolved'),
     result.error && serverText(result.error),
   ].filter(Boolean);
   return h('div', { class: `row is-${result.ok ? 'success' : 'error'}` }, accountHeading(result.account), h('span', { class: 'row-note' }, parts.join(' · ') || t('rotation.noChange')), icon(result.ok ? 'check' : 'alert'));

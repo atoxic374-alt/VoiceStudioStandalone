@@ -8648,6 +8648,37 @@ function waitForNextProfileRotation() {
   profileRotationTimer.unref?.();
 }
 
+// Discord can ask for a CAPTCHA before it accepts a new avatar or banner, as it does
+// for an invite. The same solver as the join flow answers it, and its answer goes with
+// one retry of the PATCH. Resolves { captchaSolved }; a failure is thrown as it was.
+async function patchProfileWithCaptcha(accountName, identity, body, retrying) {
+  const client = getAccountTokenEntry(currentIdentityName(identity) || accountName)?.entry?.client;
+  let captchaHeaders = null;
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await discordUserRest(accountName, '/users/@me', { ...retrying, identity, method: 'PATCH', body, timeoutMs: 25_000, ...(captchaHeaders ? { headers: captchaHeaders } : {}) });
+      return { captchaSolved: Boolean(captchaHeaders) };
+    } catch (error) {
+      const captcha = extractCaptchaPayload(error);
+      // Only one solved CAPTCHA per change; a second one, or no solver, is reported as it is.
+      if (!captcha?.sitekey || !CAPTCHA_SERVICE_CONFIGURED || attempt > 1) throw error;
+      let token;
+      try {
+        token = await solveDiscordCaptcha(captcha, accountName, client);
+      } catch (solveError) {
+        console.warn(`[profile] CAPTCHA service failed for ${accountName}:`, redact(solveError?.message || String(solveError)));
+        throw new Error(`تعذر حل الكابتشا للتغيير: ${redact(solveError?.message || 'خطأ غير معروف').slice(0, 300)}`);
+      }
+      captchaHeaders = {
+        'X-Captcha-Key': token,
+        ...(captcha.rqtoken ? { 'X-Captcha-Rqtoken': captcha.rqtoken } : {}),
+        ...(captcha.sessionId ? { 'X-Captcha-Session-Id': captcha.sessionId } : {}),
+      };
+      await applyHumanStepPause(accountName, 'captchaStep', 1200);
+    }
+  }
+}
+
 async function runProfileRotationTick({ manual = false, accountsOverride = null, orderModeOverride = null, applyAvatarOverride = null, applyBannerOverride = null } = {}) {
   // An automatic turn that cannot run now must be retried, not silently lost.
   const retrySoon = (delayMs = 60_000) => { if (!manual) scheduleNextProfileRotation(delayMs); };
@@ -8691,6 +8722,7 @@ async function runProfileRotationTick({ manual = false, accountsOverride = null,
     bannerFile: null,
     bannerSkipped: false,
     bannerSkipReason: null,
+    captchaSolved: false,
     ok: true,
     error: null,
   });
@@ -8736,7 +8768,8 @@ async function runProfileRotationTick({ manual = false, accountsOverride = null,
         }
 
         if (Object.keys(patchPayload).length > 0) {
-          await withProfileWriteLock(accountName, () => discordUserRest(accountName, '/users/@me', { ...retrying, identity, method: 'PATCH', body: patchPayload, timeoutMs: 25_000 }));
+          const outcome = await withProfileWriteLock(accountName, () => patchProfileWithCaptcha(accountName, identity, patchPayload, retrying));
+          itemResult.captchaSolved = outcome.captchaSolved;
           if (patchPayload.avatar) itemResult.avatarChanged = true;
           if (patchPayload.banner) itemResult.bannerChanged = true;
           // Refresh cached avatar/banner metadata after successful update

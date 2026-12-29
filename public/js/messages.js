@@ -366,6 +366,7 @@ export const MESSAGES = {
   'rotation.avatarChanged': ['تغيّر الأفتار', 'Avatar changed'],
   'rotation.bannerChanged': ['تغيّر البنر', 'Banner changed'],
   'rotation.bannerSkipped': ['لم يتغير البنر: {reason}', 'Banner not changed: {reason}'],
+  'rotation.captchaSolved': ['حُلّت كابتشا Discord قبل التغيير', 'Discord CAPTCHA solved before the change'],
   'rotation.noChange': ['لم يتغير شيء', 'Nothing changed'],
 
   // Voice
