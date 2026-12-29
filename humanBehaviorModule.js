@@ -455,6 +455,8 @@ class AccountSessionContextStore {
     this.contexts = {};
     // Runtime only, never saved: the refresh of an account in progress, by account key.
     this.refreshing = new Map();
+    // session_id of each account, in memory only: a new process opens a new Gateway session.
+    this.sessionIds = new Map();
     this._dirty = false;
     this._writeQueued = false;
     this._writing = Promise.resolve();
@@ -474,6 +476,10 @@ class AccountSessionContextStore {
       } else if (parsed && typeof parsed === 'object') {
         const { updatedAt, ...legacy } = parsed;
         this.contexts = legacy;
+      }
+      // Older versions saved session_id here; it is not used after a restart, so it is dropped.
+      for (const ctx of Object.values(this.contexts)) {
+        if (ctx && typeof ctx === 'object') delete ctx.sessionId;
       }
     } catch {
       this.contexts = {};
@@ -549,12 +555,27 @@ class AccountSessionContextStore {
     return running ? running.then(() => undefined, () => undefined) : Promise.resolve();
   }
 
+  /**
+   * Sets the account's session_id in memory. `null` clears it, as the library does when
+   * Discord ends the Gateway session. It is never written to the file.
+   */
+  setSessionId(accountKey, sessionId) {
+    const k = accountStoreKey(accountKey);
+    const next = sessionId ? String(sessionId).trim() : '';
+    if ((this.sessionIds.get(k) || '') === next) return;
+    if (next) this.sessionIds.set(k, next); else this.sessionIds.delete(k);
+    const ctx = this.getOrCreateContext(accountKey);
+    ctx.revision = (ctx.revision || 0) + 1;
+    ctx.updatedAt = new Date().toISOString();
+    this._save();
+  }
+
   /** The values a request of this account sends now, read from memory. `revision` rises with every change of cookies or session_id. */
   liveState(accountKey) {
     const ctx = this.contexts[accountStoreKey(accountKey)];
     return {
       cookieHeader: cookieHeaderOf(ctx),
-      sessionId: ctx?.sessionId || null,
+      sessionId: this.sessionIds.get(accountStoreKey(accountKey)) || null,
       revision: ctx?.revision || 0,
     };
   }
@@ -576,6 +597,7 @@ class AccountSessionContextStore {
     const targetCtx = this.contexts[toKey];
     if (targetCtx || !moveIfTargetFree) {
       delete this.contexts[fromKey];
+      this.sessionIds.delete(fromKey);
       this._save();
       return targetCtx || null;
     }
@@ -617,12 +639,16 @@ class AccountSessionContextStore {
 
     this.contexts[toKey] = mergedCtx;
     delete this.contexts[fromKey];
+    const movedSession = this.sessionIds.get(fromKey);
+    this.sessionIds.delete(fromKey);
+    if (movedSession && !this.sessionIds.has(toKey)) this.sessionIds.set(toKey, movedSession);
     this._save();
     return mergedCtx;
   }
 
   getOrCreateContext(accountKey, profile = null, seed = {}) {
     const k = accountStoreKey(accountKey);
+    if (seed.sessionId) this.sessionIds.set(k, String(seed.sessionId).trim());
     const nowIso = new Date().toISOString();
     if (this.contexts[k] && !this.contexts[k].contextProperties) this.contexts[k].contextProperties = {};
     if (!this.contexts[k]) {
@@ -630,7 +656,6 @@ class AccountSessionContextStore {
         keyHash: k,
         accountLabel: String(accountKey || DEFAULT_ACCOUNT_KEY).slice(0, 64),
         profileId: profile?.profileId || null,
-        sessionId: seed.sessionId || null, // Discord assigns it when the account connects.
         cookies: {
           __dcfduid: seed.cookies?.__dcfduid || null,
           __sdcfduid: seed.cookies?.__sdcfduid || null,
@@ -662,7 +687,6 @@ class AccountSessionContextStore {
       }
       if (profile?.locale) ctx.contextProperties.locale = profile.locale;
       if (profile?.timezone) ctx.contextProperties.timezone = profile.timezone;
-      if (seed.sessionId) ctx.sessionId = String(seed.sessionId);
       ctx.updatedAt = nowIso;
       this._save();
     }
@@ -672,10 +696,7 @@ class AccountSessionContextStore {
   updateContext(accountKey, patch = {}, profile = null) {
     const ctx = this.getOrCreateContext(accountKey, profile);
     const nowIso = new Date().toISOString();
-    if (patch.sessionId !== undefined && patch.sessionId !== null && String(patch.sessionId).trim()) {
-      ctx.sessionId = String(patch.sessionId).trim();
-      ctx.revision = (ctx.revision || 0) + 1;
-    }
+    if (patch.sessionId !== undefined) this.setSessionId(accountKey, patch.sessionId);
     if (patch.cookies && typeof patch.cookies === 'object') {
       ctx.cookies = {
         __dcfduid: patch.cookies.__dcfduid !== undefined ? patch.cookies.__dcfduid : ctx.cookies.__dcfduid,
@@ -722,7 +743,7 @@ class AccountSessionContextStore {
     );
     return {
       profileId: ctx.profileId || profile?.profileId || null,
-      sessionId: ctx.sessionId,
+      sessionId: this.sessionIds.get(accountStoreKey(accountKey)) || null,
       hasCookies,
       cookieKeys: [
         ...(ctx.cookies?.__dcfduid ? ['__dcfduid'] : []),
@@ -920,6 +941,10 @@ class ClientProfileStore {
     this._ensureContextStore().flushSync();
   }
 
+  setAccountSessionId(accountKey, sessionId) {
+    return this._ensureContextStore().setSessionId(accountKey, sessionId);
+  }
+
   updateAccountSessionId(accountKey, sessionId, hints = {}) {
     const profile = this.getOrCreateProfile(accountKey, hints);
     return this._ensureContextStore().updateContext(accountKey, { sessionId }, profile);
@@ -987,6 +1012,7 @@ class ClientProfileStore {
     const key = accountStoreKey(accountKey);
     const contextStore = this._ensureContextStore();
     if (this.profiles[key]) { delete this.profiles[key]; this._save(); }
+    contextStore.sessionIds.delete(key);
     if (contextStore.contexts[key]) { delete contextStore.contexts[key]; contextStore._save(); }
   }
 

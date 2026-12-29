@@ -69,10 +69,10 @@ describe('account session state', () => {
 
   test('flushSync writes the state at once, for shutdown', () => {
     const { store, file } = freshStore();
-    store.updateContext('Alice', { sessionId: 'at-exit' });
+    store.updateContext('Alice', { cookies: { __dcfduid: 'at-exit' } });
     store.flushSync();
     const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
-    assert.equal(onlyContext(saved).sessionId, 'at-exit');
+    assert.equal(onlyContext(saved).cookies.__dcfduid, 'at-exit');
   });
 
   test('two requests during a refresh both wait, and both send the new values', async () => {
@@ -124,5 +124,47 @@ describe('account session state', () => {
     const started = Date.now();
     await store.waitForRefresh('Bob');
     assert.ok(Date.now() - started < 100, 'Bob must not wait for Alice');
+  });
+
+  test('a session_id is kept in memory only and never written to the file', async () => {
+    const { store, file } = freshStore();
+    store.updateContext('Alice', { cookies: { __dcfduid: 'd1' }, sessionId: 'gateway-1' });
+    await store.flush();
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(onlyContext(saved).sessionId, undefined);
+    assert.equal(onlyContext(saved).cookies.__dcfduid, 'd1');
+    assert.equal(store.liveState('Alice').sessionId, 'gateway-1');
+  });
+
+  test('clearing the session_id clears it in memory and raises the revision', () => {
+    const { store } = freshStore();
+    store.setSessionId('Alice', 'gateway-1');
+    const before = store.liveState('Alice').revision;
+    store.setSessionId('Alice', null);
+    assert.equal(store.liveState('Alice').sessionId, null);
+    assert.equal(store.liveState('Alice').revision, before + 1);
+    // Setting the same value again changes nothing.
+    store.setSessionId('Alice', null);
+    assert.equal(store.liveState('Alice').revision, before + 1);
+  });
+
+  test('a session_id saved by an older version is dropped when the file is loaded', () => {
+    const { store, file, dir } = freshStore();
+    store.updateContext('Alice', { cookies: { __dcfduid: 'd1' } });
+    store.flushSync();
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    onlyContext(saved).sessionId = 'old-saved-session';
+    fs.writeFileSync(file, JSON.stringify(saved));
+    const reloaded = new AccountSessionContextStore({ contextFilePath: path.join(dir, 'account-session-contexts.json') });
+    assert.equal(reloaded.liveState('Alice').sessionId, null);
+    assert.equal(reloaded.liveState('Alice').cookieHeader, '__dcfduid=d1');
+  });
+
+  test('a session moves with its device when the account is renamed', () => {
+    const { store } = freshStore();
+    store.updateContext('Alice', { cookies: { __dcfduid: 'd1' }, sessionId: 'gateway-1' });
+    store.migrate('Alice', 'Carol');
+    assert.equal(store.liveState('Carol').sessionId, 'gateway-1');
+    assert.equal(store.liveState('Alice').sessionId, null);
   });
 });

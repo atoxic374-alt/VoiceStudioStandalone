@@ -5106,10 +5106,12 @@ function connectionFailureMessage(error, { saved = false } = {}) {
   const detail = discordErrorDetails(error, 'Unknown connection error').slice(0, 400);
   return `${refused ? 'رفض Discord الاتصال' : 'فشل اتصال مؤقت مع Discord'}: ${detail}.${next}`;
 }
+// The session_id is kept in memory only, and follows the library: it is null once
+// Discord ends the Gateway session, and a new one comes with READY or RESUMED.
 function rememberGatewaySession(accountName, client) {
-  if (!client?.sessionId) return;
-  try { humanSuite?.profileStore?.updateAccountSessionId?.(accountName, client.sessionId); }
-  catch (error) { console.warn('[discord] unable to save session id:', redact(error?.message || error)); }
+  const key = accountNameOfClient.get(client)?.() || accountName;
+  try { humanSuite?.profiles?.setAccountSessionId?.(key, client?.sessionId || null); }
+  catch (error) { console.warn('[discord] unable to update session id:', redact(error?.message || error)); }
 }
 // A longer limit is not waited for: it can last an hour, and meanwhile no other
 // account could connect and `time` could not start. The account is tried later.
@@ -6344,6 +6346,8 @@ async function connectOne(token, name) {
   const runGatewayReady = (newSession) => onGatewayReady(newSession).catch((error) => logMediaEvent('warn', 'voice.restore.failed', { account: finalName, error: error?.message || String(error) }));
   client.on?.('shardReady', () => runGatewayReady(true));
   client.on?.('shardResume', () => runGatewayReady(false));
+  // The library clears its session id when Discord ends the session; so does the copy here.
+  client.on?.('shardReconnecting', () => { if (isCurrentClient()) rememberGatewaySession(finalName, client); });
   const onShardDisconnect = (event) => {
     if (!isCurrentClient()) return;
     entry.lastError = `Gateway disconnected with code ${Number(event?.code ?? event?.closeCode ?? 0) || 'unknown'}`;
