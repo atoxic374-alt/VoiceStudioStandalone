@@ -1,6 +1,7 @@
 // The commands that are written in Discord: which exist, and what became of the
 // last ones. Nothing about it is sent to Discord, so the result is seen only here.
 import { logActivity } from '../activity-log.js';
+import { drawTrial, initTrial } from '../command-trial.js';
 import { findClient, on, onlineClients, roomName, store, titleOf } from '../core.js';
 import { count, formatDateTime, isolate, serverText, t } from '../i18n.js';
 import { canGather, openTimedRoom } from '../timed-room.js';
@@ -31,6 +32,7 @@ function commandRow(record) {
 export const commands = {
   init() {
     byId('commandTimed').addEventListener('click', () => openTimedRoom());
+    initTrial();
     on('command', (record) => logActivity({
       title: t('commands.logged', { command: withRoomNames(record.command) }),
       detail: record.error ? serverText(record.error) : outcomeText(record),
@@ -49,6 +51,7 @@ export const commands = {
     byId('commandChannelProblem').hidden = !channelId || !!channelName || !onlineClients().length;
     byId('commandsForAllOff').hidden = !settings || owners > 0;
     setDisabled(byId('commandTimed'), !canGather());
+    drawTrial();
     renderList(byId('commandList'), recent, {
       key: (record) => record.id,
       signature: (record) => JSON.stringify([record, withRoomNames(record.command), record.account && titleOf(record.account), record.skipped.map(({ name }) => titleOf(name))]),

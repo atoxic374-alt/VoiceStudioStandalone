@@ -2540,6 +2540,89 @@ function commandSettings() {
     owners: String(process.env.DISCORD_COMMAND_OWNERS || '').split(/[\s,]+/).filter(Boolean).length,
   };
 }
+// ---------------------------------------------------------------------------
+// TEMPORARY, to find out why accounts leave after a command. One account writes a command,
+// through the tool or by the hand of its owner in Discord, and the page shows whether the
+// account stays, and whether Discord accepts its token before the command and after it.
+// To take it out again, delete everything with "trial" in its name, here and in public/.
+// ---------------------------------------------------------------------------
+const TRIAL_WATCH_MS = 30_000; // how long the account is watched after its command
+const TRIAL_BY_HAND_MS = 3 * 60_000; // how long its owner has to write it
+let commandTrial = null; // the last one; a new one takes its place
+/** `ok` is null when Discord did not say it. */
+async function trialTokenCheck(name) {
+  try { await discordUserRest(name, '/users/@me'); return { ok: true }; }
+  catch (error) { return error.status === 401 ? { ok: false } : { ok: null, detail: error.message }; }
+}
+async function runCommandTrial(trial, { connectedAt }, channel) {
+  const isCurrent = () => commandTrial === trial;
+  const seen = {}; // step → its `ok`
+  const step = (key, { ok, detail = null, afterMs = null }) => {
+    seen[key] = ok;
+    trial.steps.push({ key, ok, afterMs, detail: detail && redact(detail).slice(0, 300) });
+    if (isCurrent()) emitLive('command.trial', { trial });
+  };
+  let triedAt = 0; // when the command was written, or refused because of the token
+  let left = null;
+  const onEvent = ({ type, name, source, error }) => {
+    if (name !== trial.account || !['account.disconnected', 'account.offline'].includes(type)) return;
+    left ||= {
+      ok: false, afterMs: Date.now() - (triedAt || trial.at),
+      detail: error || (source === 'token-refused' ? 'Discord closed its connection for good and refuses its token' : 'Somebody removed it'),
+    };
+  };
+  const until = async (find, ms) => {
+    const end = Date.now() + ms;
+    while (!find() && !left && isCurrent() && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 200));
+    return find();
+  };
+  liveEvents.on('event', onEvent);
+  try {
+    step('before', await trialTokenCheck(trial.account));
+    let record = null;
+    if (trial.byHand) {
+      record = await until(() => recentCommands.find((item) => item.account === trial.account && item.at >= trial.at), TRIAL_BY_HAND_MS);
+      if (record) triedAt = record.at;
+      if (record || !left) step('written', { ok: !!record, detail: record ? null : 'The account wrote no command in time' });
+    } else if (seen.before !== false) {
+      const prefix = commandPrefixRequired() ? String(process.env.DISCORD_COMMAND_PREFIX).trim() : '';
+      try {
+        const { id } = await channel.send(prefix + trial.command);
+        triedAt = Date.now();
+        step('written', { ok: true });
+        // It arrives like every other message: on the connection of the account.
+        record = await until(() => recentCommands.find((item) => item.messageId === id), 15_000);
+        if (!record && !left) step('carried', { ok: false, detail: 'The message did not arrive on the connection of the account' });
+      } catch (error) {
+        if (error.httpStatus === 401) triedAt = Date.now();
+        step('written', { ok: false, detail: error.message });
+      }
+    }
+    if (record) {
+      trial.command = record.command;
+      await until(() => !record.running, 60_000);
+      if (!record.running) step('carried', { ok: record.ok, detail: record.error || record.skipped[0]?.error });
+    }
+    if (triedAt) await until(() => false, TRIAL_WATCH_MS);
+    if (left) step('stayed', left);
+    else if (triedAt && isCurrent()) {
+      step('stayed', { ok: true });
+      step('after', await trialTokenCheck(trial.account));
+    }
+  } catch (error) { console.warn('[command-trial] ended early:', redact(error?.message || error)); }
+  finally {
+    liveEvents.off('event', onEvent);
+    trial.running = false;
+    trial.result = left ? (triedAt ? 'left' : 'leftEarlier')
+      : seen.before === false ? 'refusedEarlier'
+      : seen.after === false ? 'refusedNow'
+      : seen.before && seen.after ? 'fine' : 'open';
+    const { id: _id, ...told } = trial;
+    console.log(`[command-trial] ${JSON.stringify({ ...told, connectedForSeconds: Math.round((trial.at - connectedAt) / 1000) })}`);
+    if (isCurrent()) emitLive('command.trial', { trial });
+  }
+}
+
 async function runDiscordCommand(command, { client, message, account }) {
   // It can have been removed or linked anew while the command waited for its turn.
   if (account && clients.get(account)?.client !== client) return { ok: false, error: 'Account is not connected' };
@@ -6435,7 +6518,21 @@ app.get('/api/events', (req, res) => {
 });
 app.get('/api/accounts/health', (_req, res) => ok(res, { accounts: [...clients.entries()].map(([name, entry]) => accountHealth(name, entry)) }));
 app.get('/api/discord/clients', (_req, res) => ok(res, { clients: buildClientSnapshots() }));
-app.get('/api/discord/commands', (_req, res) => ok(res, { settings: commandSettings(), timedRoom: timedRoomSnapshot(), recent: recentCommands }));
+app.get('/api/discord/commands', (_req, res) => ok(res, { settings: commandSettings(), timedRoom: timedRoomSnapshot(), recent: recentCommands, trial: commandTrial }));
+app.post('/api/discord/commands/trial', (req, res) => {
+  const account = String(req.body?.account || '').trim();
+  const byHand = req.body?.byHand === true;
+  const command = byHand ? null : String(req.body?.command || '').trim().slice(0, 500);
+  const entry = clients.get(account);
+  if (!entry) return fail(res, new Error('Account is not connected'), 400);
+  // Only commands: this is no way to write something else. `disconnect` removes the account in any case.
+  if (!byHand && !/^(?:(?:rot|time)\s.+|on|off|start|stop)$/i.test(command)) return fail(res, new Error('This is not a command that can be tried'), 400);
+  const channel = byHand ? null : entry.client.channels?.cache?.get(String(req.body?.channelId || ''));
+  if (!byHand && !channel?.send) return fail(res, new Error(`Account "${account}" cannot access the selected text room`), 400);
+  commandTrial = { id: crypto.randomUUID(), account, byHand, command, at: Date.now(), running: true, steps: [], result: null };
+  runCommandTrial(commandTrial, entry, channel);
+  return ok(res, { trial: commandTrial });
+});
 app.get('/api/dashboard/snapshot', (_req, res) => ok(res, dashboardSnapshot()));
 function accountLimitMessage() {
   return `وصلت إلى الحد الحالي (${limit} حسابًا). يُرجى دفع 20$ لزيادة الحد إلى ${limit + 10} حسابًا.`;

@@ -9,7 +9,7 @@ export const store = {
   cycles: [],
   playing: [],
   playingLoaded: false,
-  commands: { settings: null, timedRoom: null, recent: [] }, // written in Discord
+  commands: { settings: null, timedRoom: null, recent: [], trial: null }, // written in Discord
   nitro: new Map(), // lower-case account name → Nitro and tag details
   // The owner's own nicknames, bios and statuses, how long each may be, how often it may change by itself, and what does.
   texts: { limits: {}, lists: {}, shortest: {}, rotations: [], run: null, results: [] },

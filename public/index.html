@@ -462,6 +462,24 @@
               <li><code>ID</code> <span data-i18n="commands.roomId"></span></li>
             </ul>
           </div>
+          <form class="card" id="trialForm" autocomplete="off">
+            <div class="card-head"><h2 data-i18n="trial.title"></h2><span class="chip gold" data-i18n="trial.temporary"></span></div>
+            <p class="note" data-i18n="trial.note"></p>
+            <label class="check"><input type="checkbox" id="trialByHand"><span data-i18n="trial.byHand"></span></label>
+            <div class="field-row">
+              <label class="field"><span data-i18n="common.account"></span><button class="input menu" type="button" id="trialAccount"></button></label>
+              <label class="field" data-trial-tool><span data-i18n="voice.server"></span><button class="input menu" type="button" id="trialGuild"></button></label>
+              <label class="field" data-trial-tool><span data-i18n="playing.room"></span><button class="input menu" type="button" id="trialChannel"></button></label>
+              <label class="field" data-trial-tool><span data-i18n="trial.command"></span><input class="input" type="text" id="trialCommand" value="off" maxlength="500" dir="ltr"></label>
+            </div>
+            <p class="feedback" id="trialFeedback" role="alert" hidden></p>
+            <div class="actions"><button class="button primary" type="submit" id="trialStart"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="trial.start"></span></button></div>
+            <div class="stack" id="trialOutcome" hidden>
+              <p class="note" id="trialWhat"></p>
+              <div class="rows rows-compact" id="trialSteps"></div>
+              <p class="feedback" id="trialResult" role="status" hidden></p>
+            </div>
+          </form>
           <div class="card">
             <h2 data-i18n="commands.recent"></h2>
             <p class="note" data-i18n="commands.recentNote"></p>

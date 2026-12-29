@@ -70,8 +70,8 @@ export const loadPlaying = loader(async () => {
   store.playingLoaded = true;
 });
 export const loadCommands = loader(async () => {
-  const { settings, timedRoom, recent } = await api('/api/discord/commands');
-  store.commands = { settings, timedRoom, recent };
+  const { settings, timedRoom, recent, trial } = await api('/api/discord/commands');
+  store.commands = { settings, timedRoom, recent, trial };
 });
 export const loadProfile = loader(async () => {
   const { nitro, texts } = await api('/api/profile/status');
@@ -137,6 +137,7 @@ const handlers = {
   'operation.completed': (event) => { if (event.operationId) emit('state-completed', event); snapshotSoon(); tasksSoon(); },
   'command.started': commandsSoon,
   'command.finished': (event) => { commandsSoon(); snapshotSoon(); emit('command', event.record); },
+  'command.trial': ({ trial }) => { store.commands.trial = trial; refresh(); },
   'timed-room.updated': commandsSoon,
   'media.outcome': () => { if (store.mediaLog) mediaLogSoon(); },
   'watchdog.repair': noteRepair,
