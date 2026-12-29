@@ -1,5 +1,5 @@
-// TEMPORARY: an account writes a command, and the card shows whether it stays in the
-// studio. How to take this out again is said in server.js, above `runCommandTrial`.
+// TEMPORARY: an account writes a command, and the card shows whether it stays connected.
+// How to take this out again is said in server.js, above `runCommandTrial`.
 import { accountTitle, api, guildList, onlineClients, post, refresh, store, titleOf } from './core.js';
 import { alphabetical, formatDateTime, formatInterval, isolate, serverText, t } from './i18n.js';
 import { fillMenu } from './menu.js';

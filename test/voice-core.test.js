@@ -19,7 +19,7 @@ const BaseMessageComponent = require('@lng2004/discord.js-selfbot-v13/src/struct
 const VoiceWebSocket = require('@lng2004/discord.js-selfbot-v13/src/client/voice/networking/VoiceWebSocket');
 /** What a real client of the login library sends its requests with; `global.fetch` answers them here. */
 const libraryRest = () => Object.assign(new Client({ checkUpdate: false }).rest, { fetch: (url, init) => global.fetch(url, init) });
-// What the page shows about every command, by the ID of its message. Discord is told nothing.
+// What the page shows about every command, by the ID of its message.
 const commandRecords = new Map();
 liveEvents.on('event', ({ type, record }) => { if (type === 'command.finished') commandRecords.set(record.messageId, record); });
 /** Whether each of these commands was carried out; undefined for one that is not listed. */
@@ -2701,25 +2701,6 @@ test('an unreadable encrypted account file is reported and never overwritten by 
     // Restore the global storage-health flag from the real data directory so the
     // temporary test fixture cannot affect later tests in this process.
     loadAccounts();
-  }
-});
-
-test('a refused credential of somebody else cannot remove or replace a live account', () => {
-  const { removeAccountsOfRefusedToken } = require('../server');
-  const account = `credential-mismatch-${Date.now()}`;
-  const knownCredential = `private-known-${account}`;
-  const differentCredential = `private-different-${account}`;
-  const previous = clients.get(account);
-  let destroyCalls = 0;
-  clients.set(account, { token: knownCredential, client: { destroy() { destroyCalls += 1; } } });
-  try {
-    assert.deepEqual(removeAccountsOfRefusedToken(differentCredential), []);
-    assert.equal(clients.has(account), true, 'a stale failure must not remove the active client');
-    assert.equal(clients.get(account).token === knownCredential, true, 'the active credential must remain unchanged without being printed');
-    assert.equal(destroyCalls, 0);
-  } finally {
-    clients.delete(account);
-    if (previous !== undefined) clients.set(account, previous);
   }
 });
 

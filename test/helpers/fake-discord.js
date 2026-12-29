@@ -366,6 +366,7 @@ class FakeDiscord {
       setTimeout(() => this.admit(user.username, guild.id), afterMs).unref();
       return json(200, { ...answer, new_member: newMember, show_verification_form: guild.admission === 'rules' });
     }
+    if (method === 'PUT' && /^\/channels\/\d+\/messages\/\d+\/reactions\/[^/]+\/@me$/.test(endpoint)) return new Response(null, { status: 204 });
     const [, guildId, topic] = endpoint.match(/^\/guilds\/(\d+)\/(.+)$/) || [];
     const guild = this.guilds.get(guildId);
     const asked = guild && this.answerServer(guild, user, method, topic, request.body, searchParams);

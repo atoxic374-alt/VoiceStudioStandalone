@@ -34,7 +34,7 @@ async function reconnect(name) {
 }
 
 function needsAttention(client) {
-  return !!client.health?.requiredAction || !!client.health?.requestsRefused || ['offline', 'verification', 'reconnecting'].includes(accountStatus(client)) || tasksOf(client.name).some((task) => task.error);
+  return !!client.health?.requiredAction || ['offline', 'verification', 'reconnecting'].includes(accountStatus(client)) || tasksOf(client.name).some((task) => task.error);
 }
 const filters = {
   all: () => true,
@@ -70,7 +70,7 @@ function afterOff({ off }, tasks) {
 
 function accountRow({ client, title, status, members, tasks }) {
   const { voice } = client;
-  const { requiredAction, requestsRefused, retryAt } = client.health || {};
+  const { requiredAction, credentialState, retryAt } = client.health || {};
   const connections = isOnline(client) ? '' : lastConnections(client.health || {});
   const mode = modeOf(voice);
   const problem = ['ready', 'room', 'off'].includes(status) ? tasks.find((task) => task.error)?.error : client.health?.lastError;
@@ -88,9 +88,8 @@ function accountRow({ client, title, status, members, tasks }) {
     h('div', { class: 'row-actions' },
       voice && button(t('voice.leave'), { icon: 'leave', tone: 'danger small', dataset: { act: 'leave' }, onclick: () => leaveRoom([client.name]) }),
       !isOnline(client) && button(t('accounts.reconnect'), { icon: 'cycle', tone: 'small', dataset: { act: 'reconnect' }, onclick: () => reconnect(client.name) }),
-      (status === 'verification' || requestsRefused) && h('a', { class: 'button small', href: '#accounts' }, icon('link'), h('span', {}, t('accounts.relinkAction')))),
+      (status === 'verification' || credentialState === 'token-refused') && h('a', { class: 'button small', href: '#accounts' }, icon('link'), h('span', {}, t('accounts.relinkAction')))),
     requiredAction && h('p', { class: 'row-problem' }, t('dashboard.requiredAction', { action: requiredAction })),
-    requestsRefused && h('p', { class: 'row-problem' }, t('dashboard.requestsRefused')),
     retryAt ? h('p', { class: 'row-problem' }, t('dashboard.limitedUntil', { time: formatDateTime(retryAt) }))
       : problem && h('p', { class: 'row-problem' }, serverText(problem)),
     connections && h('p', { class: 'row-info' }, connections));

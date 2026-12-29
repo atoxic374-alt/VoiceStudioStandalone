@@ -25,11 +25,15 @@ async function link(...names) {
   }
 }
 
-/** Writes a message and returns what became of the command, as the page shows it. Discord is told nothing about it. */
+/** What the app sent to Discord about a message: who sent it, and what. */
+const sentAbout = (messageId) => discord.requests.filter(({ endpoint }) => endpoint.includes(messageId)).map(({ method, endpoint }) => `${method} ${decodeURIComponent(endpoint)}`);
+/** Writes a message and returns what became of the command, as the page shows it. Discord gets one reaction for it, and nothing for one that is ignored. */
 async function say(name, text, channelId = CHAT) {
   const { id } = discord.say(name, text, channelId);
   const { record } = await until(() => eventsOf('command.finished').find((event) => event.record.messageId === id), `the end of "${text}"`, 15_000);
-  assert.deepEqual(discord.requests.filter(({ endpoint }) => endpoint.includes(id)), [], `a request about the message "${text}"`);
+  if (!record.ignored) await until(() => sentAbout(id).length, `the reaction to "${text}"`);
+  const emoji = !record.ok ? '❌' : record.skipped?.length ? '⚠️' : '✅';
+  assert.deepEqual(sentAbout(id), record.ignored ? [] : [`PUT /channels/${channelId}/messages/${id}/reactions/${emoji}/@me`], text);
   return record;
 }
 async function startRotation(accounts, guildId, channelIds, intervalMs = HOUR) {
@@ -227,12 +231,14 @@ describe('commands of one account', { concurrency: 32 }, () => {
   });
 });
 
-// The commands need no request of their own, so a refused token does not end them, and
-// Discord has nothing to refuse because of them.
+// The reaction is the only request of a command. Whatever Discord answers to it, it is not
+// sent again, and neither the command nor the account depends on it.
 describe('commands of an account whose requests Discord refuses', () => {
+  const { json } = app.FakeDiscord;
   test('they work like the buttons of the page, and the account stays', async () => {
     await link('barred');
-    discord.answers.push(({ user }) => (user === 'barred' ? app.FakeDiscord.json(401, { message: '401: Unauthorized', code: 0 }) : undefined));
+    const entry = clients.get('barred');
+    discord.answers.push(({ user }) => (user === 'barred' ? json(401, { message: '401: Unauthorized', code: 0 }) : undefined));
     const requests = () => discord.requests.filter(({ user }) => user === 'barred').length;
     const before = requests();
     assert.equal((await say('barred', `rot ${LOUNGE} ${GAMING}`)).ok, true);
@@ -243,10 +249,30 @@ describe('commands of an account whose requests Discord refuses', () => {
     assert.equal((await say('barred', 'on')).ok, true);
     assert.ok([LOUNGE, GAMING].includes(roomOf('barred')));
     assert.equal((await say('barred', 'rot')).ok, false);
-    assert.equal(requests(), before, 'not one request');
-    assert.equal(clients.get('barred').requestsRefusedUntil, undefined);
-    assert.equal(clients.has('barred'), true);
+    await sleep(100);
+    assert.equal(requests(), before + 4, 'one reaction for each command');
+    assert.equal(clients.get('barred'), entry);
     server.removeAccountFromAutomationTasks('barred');
+  });
+
+  test('a reaction that fails in any other way is not sent again either', async () => {
+    await link('unseen');
+    await join(['unseen'], HUB, LOUNGE);
+    const entry = clients.get('unseen');
+    const failures = [
+      () => json(403, { message: 'Missing Permissions', code: 50013 }),
+      () => json(429, { message: 'You are being rate limited.', retry_after: 0.01, global: false }, { 'retry-after': '0.01' }),
+      () => json(500, { message: '500: Internal Server Error', code: 0 }),
+      () => { throw new TypeError('fetch failed'); },
+    ];
+    let fail;
+    discord.answers.push(({ user, endpoint }) => (user === 'unseen' && endpoint.includes('/reactions/') ? fail() : undefined));
+    const before = discord.requests.filter(({ user }) => user === 'unseen').length;
+    for (fail of failures) assert.equal((await say('unseen', 'on')).ok, true);
+    await sleep(500);
+    assert.equal(discord.requests.filter(({ user }) => user === 'unseen').length, before + failures.length);
+    assert.equal(clients.get('unseen'), entry);
+    assert.equal(roomOf('unseen'), LOUNGE);
   });
 });
 

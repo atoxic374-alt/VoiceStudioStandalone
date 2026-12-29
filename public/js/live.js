@@ -1,7 +1,7 @@
 // Loads the data and keeps it current with the server's live events.
 import { logActivity } from './activity-log.js';
-import { api, emit, findClient, readStorage, refresh, store, titleOf, writeStorage } from './core.js';
-import { list, serverText, t } from './i18n.js';
+import { api, emit, findClient, refresh, store, titleOf } from './core.js';
+import { serverText, t } from './i18n.js';
 import { toast } from './ui.js';
 
 // One request at a time per kind; a change during a request loads once more.
@@ -37,25 +37,10 @@ function soon(load, delayMs) {
   return () => start(delayMs);
 }
 
-// The server removes an account as soon as Discord refuses its token. That may
-// happen while no page is open, so each removal is told once, now or later.
-const REFUSED_SEEN_KEY = 'voice-refused-seen';
-let refusedSeenAt = 0;
-function tellRefused(accounts) {
-  refusedSeenAt = Math.max(refusedSeenAt, readStorage(REFUSED_SEEN_KEY, 0));
-  const news = accounts.filter(({ at }) => at > refusedSeenAt);
-  if (!news.length) return;
-  refusedSeenAt = news.at(-1).at;
-  writeStorage(REFUSED_SEEN_KEY, refusedSeenAt);
-  for (const { name, at } of news) logActivity({ title: t('event.accountRemoved'), detail: t('event.tokenRefused'), tone: 'error', account: name, at });
-  const names = news.map(({ name }) => name);
-  toast(t('event.tokenRefusedToast', { accounts: list(names.length > 5 ? [...names.slice(-5), '…'] : names) }), 'error');
-}
-function applySnapshot({ clients, sessions, refusedAccounts }) {
+function applySnapshot({ clients, sessions }) {
   store.clients = clients || [];
   store.sessions = sessions || [];
   store.loaded = true;
-  tellRefused(refusedAccounts || []);
 }
 export const loadLogin = loader(async () => { store.login = await api('/api/auth/status'); });
 export const loadSnapshot = loader(async () => applySnapshot(await api('/api/dashboard/snapshot')));
@@ -118,11 +103,11 @@ const handlers = {
     snapshotSoon();
     logActivity({ title: t('event.accountLost'), detail: serverText(event.error), tone: 'warn', account: event.name });
   },
-  'account.disconnected': ({ name, source }) => {
+  'account.disconnected': ({ name }) => {
     store.clients = store.clients.filter((client) => client.name !== name);
     refresh();
     snapshotSoon(); catalogSoon(); tasksSoon(); playingSoon(); joinsSoon();
-    if (source !== 'token-refused') logActivity({ title: t('event.accountRemoved'), tone: 'warn', account: name });
+    logActivity({ title: t('event.accountRemoved'), tone: 'warn', account: name });
   },
   'session.updated': snapshotSoon,
   'session.removed': snapshotSoon,

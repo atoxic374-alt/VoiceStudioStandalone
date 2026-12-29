@@ -174,7 +174,7 @@ test('an account without a connection shows whether it comes back by itself', ()
   const statusOf = (credentialState) => core.accountStatus({ name: 'sara', id: null, health: { state: 'degraded', credentialState } });
   assert.deepEqual(['connection-failed', 'rate-limited'].map(statusOf), ['reconnecting', 'reconnecting']);
   assert.equal(statusOf('verification-required'), 'verification');
-  assert.deepEqual(['connection-refused', null].map(statusOf), ['offline', 'offline']);
+  assert.deepEqual(['connection-refused', 'token-refused', null].map(statusOf), ['offline', 'offline', 'offline']);
 });
 
 test('a task shows where the account really is after a manual change', () => {

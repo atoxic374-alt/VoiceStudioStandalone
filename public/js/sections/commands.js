@@ -1,5 +1,5 @@
 // The commands that are written in Discord: which exist, and what became of the
-// last ones. Nothing about it is sent to Discord, so the result is seen only here.
+// last ones. Discord itself shows only a reaction, not the reason.
 import { logActivity } from '../activity-log.js';
 import { drawTrial, initTrial } from '../command-trial.js';
 import { findClient, on, onlineClients, roomName, store, titleOf } from '../core.js';

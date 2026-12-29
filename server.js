@@ -97,7 +97,6 @@ const AUTOMATION_TASKS_FILE = path.join(DATA_DIR, 'automation-tasks.json');
 const PLAYING_FILE = path.join(DATA_DIR, 'playing-sessions.json');
 const PROFILE_TEXTS_FILE = path.join(DATA_DIR, 'profile-texts.json');
 const PLAYING_LOG_FILE = path.join(DATA_DIR, 'playing-events.log');
-const REFUSED_ACCOUNTS_FILE = path.join(DATA_DIR, 'refused-accounts.log');
 const CLIENT_BIND_FILE = path.join(DATA_DIR, 'client-binding.json');
 const MEDIA_LOG_FILE = path.join(DATA_DIR, 'media-events.log');
 const MEDIA_RETRY_STATE_FILE = path.join(DATA_DIR, 'media-retry-state.json');
@@ -746,6 +745,10 @@ const accountOperations = new Map();
 const playingSessions = new Map();
 const playingSafety = new Map();
 const PLAYING_MIN_INTERACTION_GAP_MS = 2500;
+// Playing repeats its requests by itself. When Discord refuses the token of the account, the
+// next one comes only after this time: Discord blocks the address of a server that sends
+// many refused requests, with all its accounts. Nothing else of the account waits.
+const PLAYING_REFUSED_WAIT_MS = 5 * 60_000;
 const playingEvents = [];
 const liveEvents = new EventEmitter();
 liveEvents.setMaxListeners(0);
@@ -777,7 +780,6 @@ const MEDIA_GATEWAY_WAIT_MS = 5000;
 const ACCOUNT_RESTORE_CONCURRENCY = Math.max(1, Math.min(3, Number(process.env.ACCOUNT_RESTORE_CONCURRENCY || 2)));
 const ACCOUNT_RETRY_MS = Math.max(1000, Number(process.env.ACCOUNT_RETRY_MS || 5 * 60_000));
 const ACCOUNT_CONNECT_CONCURRENCY = Math.max(1, Math.min(3, Number(process.env.ACCOUNT_CONNECT_CONCURRENCY || 2)));
-const TOKEN_RECHECK_DELAY_MS = 1000;
 // The version of Discord's API: 9, which Discord's own app uses, or 10. Every request and
 // the Gateway use the same one, so that an account never talks to Discord in two versions.
 const DISCORD_API_VERSION = /^v?10$/i.test(String(process.env.DISCORD_API_VERSION || '').trim()) ? 10 : 9;
@@ -968,7 +970,7 @@ function accountHealth(name, entry) {
   const status = client?.ws?.status;
   const ready = status === 0;
   const state = ready ? 'healthy' : status == null ? 'unknown' : 'degraded';
-  return { name, state, credentialState: entry?.credentialState || null, gatewayStatus: status ?? null, username: client?.user?.tag || client?.user?.username || name, lastError: entry?.lastError || null, requiredAction: entry?.requiredAction || null, requestsRefused: !!entry?.requestsRefusedUntil, connectedAt: entry?.connectedAt || null, lastSeenAt: entry?.lastSeenAt || null };
+  return { name, state, credentialState: entry?.credentialState || null, gatewayStatus: status ?? null, username: client?.user?.tag || client?.user?.username || name, lastError: entry?.lastError || null, requiredAction: entry?.requiredAction || null, connectedAt: entry?.connectedAt || null, lastSeenAt: entry?.lastSeenAt || null };
 }
 function sessionKey(name, guildId) { return `${name}__${guildId}`; }
 // Names may contain "__" themselves ("a" and "a__b"), so compare the whole name.
@@ -1519,7 +1521,11 @@ async function findAnyPlayingButton(channel, session, canContinue = () => true) 
   if (!canContinue()) return null;
   await waitForDiscordRequestSlot();
   if (!canContinue()) return null;
-  const messages = await channel.messages.fetch({ limit: 50 }).catch(() => null);
+  const messages = await channel.messages.fetch({ limit: 50 }).catch((error) => {
+    if (error?.httpStatus !== 401) return null;
+    session.refusedUntil = Date.now() + PLAYING_REFUSED_WAIT_MS;
+    throw error; // The session stays active and shows it.
+  });
   if (!canContinue()) return null;
   if (!messages) return null;
   const entries = [...messages.values()].sort((a, b) => Number(b.createdTimestamp || 0) - Number(a.createdTimestamp || 0));
@@ -1631,7 +1637,7 @@ function schedulePlayingAfterRun(session, runToken) {
   const waitMs = more ? Math.min(PLAYING_NEXT_BUTTON_MS, session.intervalMs) : session.intervalMs;
   return schedulePlaying(session, playingWakeups.delete(session) ? cooldownMs : Math.max(waitMs, cooldownMs));
 }
-function playingCooldownMs(session) { return Math.max(0, (playingSafety.get(session.account) || 0) - Date.now()); }
+function playingCooldownMs(session) { return Math.max(0, Math.max(playingSafety.get(session.account) || 0, session.refusedUntil || 0) - Date.now()); }
 // Reacts to a new or edited message as soon as Discord sends it, so the interval
 // does not have to be short to be quick.
 function wakePlaying(account, message) {
@@ -1650,7 +1656,9 @@ function runPlayingSoon(session) {
 // Messages from the time without a connection do not come as events.
 function checkPlayingAfterConnect(account) {
   const session = playingSessions.get(playingKey(account));
-  if (session?.active && !(session.startDelayMs > 0)) runPlayingSoon(session);
+  if (!session) return;
+  session.refusedUntil = 0; // It may have a new token now.
+  if (session.active && !(session.startDelayMs > 0)) runPlayingSoon(session);
 }
 for (const saved of loadPlayingSessions()) {
   if (saved?.account && saved?.channelId && Array.isArray(saved.steps) && saved.steps.length) {
@@ -1667,7 +1675,7 @@ for (const saved of loadPlayingSessions()) {
 }
 /** What went wrong before does not count for a new start. */
 function startPlayingSession(session, startDelayMs = 0) {
-  Object.assign(session, { active: true, status: 'starting', lastResult: null, startDelayMs, updatedAt: Date.now() });
+  Object.assign(session, { active: true, status: 'starting', lastResult: null, refusedUntil: 0, startDelayMs, updatedAt: Date.now() });
   schedulePlaying(session);
 }
 function startAllPlayingSessions(reason = 'discord-start') {
@@ -2506,8 +2514,8 @@ async function startRotationWithStates(message, account, rawIds) {
 
 // ---------------------------------------------------------------------------
 // The commands that are written in Discord are shortcuts for buttons of the page: each
-// one calls the functions of its button and nothing else. For the command itself nothing
-// is sent to Discord, no reaction and no answer. What became of it is shown on the page.
+// one calls the functions of its button and nothing else. What became of it is shown on
+// the page, and with one reaction to the message.
 // ---------------------------------------------------------------------------
 const recentCommands = [];
 function commandStarted(messageId, command, account = null) {
@@ -2527,6 +2535,21 @@ function commandFinished(record, { ok, ignored = false, error = null, skipped = 
 function commandIgnored(messageId, command, account, error) {
   if (!account || recentCommands.some((item) => item.messageId === messageId)) return; // several accounts hear the same message
   commandFinished(commandStarted(messageId, command, account), { ok: false, ignored: true, error });
+}
+/**
+ * Shows the one who wrote a command how it went. This is one request, and nothing depends
+ * on it: whatever Discord answers, it is not sent again and nothing is done to the account.
+ */
+async function reactToCommand(client, token, { command, channelId, messageId }, { ok, skipped }) {
+  const emoji = !ok ? '❌' : skipped?.length ? '⚠️' : '✅';
+  let status = null;
+  let error = null;
+  try {
+    const answer = await sendThroughLibrary(client, token, 'PUT', `/channels/${channelId}/messages/${messageId}/reactions/${encodeURIComponent(emoji)}/@me?type=0`, { timeoutMs: 10_000 });
+    status = answer.status;
+    if (!answer.ok) error = redact(await answer.text()).slice(0, 200);
+  } catch (failure) { error = redact(failure?.message || failure).slice(0, 200); }
+  logPlayingCommand('reaction', { command, messageId, emoji, status, ...(error ? { error } : {}) }, error ? 'warn' : 'info');
 }
 function connectedAccountName(userId) {
   return [...clients.entries()].find(([, entry]) => userId && String(entry?.client?.user?.id || '') === String(userId))?.[0] || null;
@@ -2564,12 +2587,9 @@ async function runCommandTrial(trial, { connectedAt }, channel) {
   };
   let triedAt = 0; // when the command was written, or refused because of the token
   let left = null;
-  const onEvent = ({ type, name, source, error }) => {
+  const onEvent = ({ type, name, error }) => {
     if (name !== trial.account || !['account.disconnected', 'account.offline'].includes(type)) return;
-    left ||= {
-      ok: false, afterMs: Date.now() - (triedAt || trial.at),
-      detail: error || (source === 'token-refused' ? 'Discord closed its connection for good and refuses its token' : 'Somebody removed it'),
-    };
+    left ||= { ok: false, afterMs: Date.now() - (triedAt || trial.at), detail: error || 'Somebody removed it' };
   };
   const until = async (find, ms) => {
     const end = Date.now() + ms;
@@ -2719,6 +2739,7 @@ async function handlePlayingDiscordCommand(client, message) {
     if (handledPlayingCommands.size > 1000) handledPlayingCommands.delete(handledPlayingCommands.values().next().value);
   }
   const record = commandStarted(messageKey, command, rotationAccount || connectedAccountName(authorId));
+  const { token } = client; // `disconnect` takes it away from the client.
   const executionStartedAt = Date.now();
   let releaseCommandLock = () => {};
   let result = { ok: false, error: 'The command failed unexpectedly' };
@@ -2742,6 +2763,7 @@ async function handlePlayingDiscordCommand(client, message) {
   } finally {
     releaseCommandLock();
     commandFinished(record, result);
+    reactToCommand(client, token, commandContext, result);
   }
 }
 function cleanChannelIds(channelIds) {
@@ -4801,8 +4823,11 @@ function removeAccount(name, source) {
   persistConnectedAccounts();
   emitLive('account.disconnected', { name, source });
 }
-/** Closes a connection that cannot go on. The account keeps everything and is connected again after a while. */
-function takeAccountOffline(name, reason) {
+/**
+ * Closes a connection that cannot go on. The account keeps everything. It is connected
+ * again after a while, but not with the status "token-refused": that needs a new token.
+ */
+function takeAccountOffline(name, reason, status = 'connection-failed') {
   const { client, token, savedAt } = clients.get(name);
   cancelAccountOperation(name);
   stopSyntheticStream(name, { leaveVoice: true });
@@ -4810,7 +4835,7 @@ function takeAccountOffline(name, reason) {
   clearConnectedAccountCache(name);
   clients.delete(name);
   savedAccountRecords.set(name, { name, token, savedAt });
-  recordFailedAccount(name, token, new Error(reason), 'connection-failed');
+  recordFailedAccount(name, token, new Error(reason), status);
   emitLive('account.offline', { name, error: reason });
 }
 /**
@@ -4828,49 +4853,15 @@ async function sendThroughLibrary(client, token, method, endpoint, { body, timeo
 function requestTokenOwner(client, token) {
   return sendThroughLibrary(client, token, 'GET', '/users/@me', { timeoutMs: DISCORD_PREFLIGHT_TIMEOUT_MS });
 }
-const UNCONFIRMED_REFUSAL = 'رفض Discord التوكن مرة ولم يؤكد الرفض';
 const UNREADABLE_SESSION = 'لم تستطع المكتبة قراءة بيانات الحساب التي أرسلها Discord عند الدخول';
-// A connected account whose token is refused is kept, but its requests are not sent for
-// a while: Playing and the page would repeat them for hours, and Discord blocks the
-// address of a server that sends many refused requests, with all its accounts. The first
-// request after the pause shows whether the token is accepted again.
-const REFUSED_REQUESTS_PAUSE_MS = 5 * 60_000;
-const REQUESTS_PAUSED = 'يرفض Discord توكن هذا الحساب، فأُوقفت طلباته مؤقتًا. اتصاله مفتوح؛ الصق له توكنًا جديدًا في قسم الحسابات.';
-const requestsArePaused = (entry) => Date.now() < (entry?.requestsRefusedUntil || 0);
-const requestsPausedError = () => Object.assign(new Error(REQUESTS_PAUSED), { status: 401, httpStatus: 401 });
-/**
- * An account whose token Discord refuses is removed at once, and that cannot be
- * undone. So the refusal has to be repeated: one wrong answer during an outage
- * must not cost an account its tasks.
- */
-async function refusalIsConfirmed(client, token) {
-  await new Promise((resolve) => setTimeout(resolve, TOKEN_RECHECK_DELAY_MS));
+// Whatever Discord refuses changes nothing for the account by itself: a refused request only
+// fails. When Discord does not let the account in with its token any more, it stays saved
+// and offline, with its room, tasks and settings, until its owner pastes a new token.
+const TOKEN_REFUSED = 'لم يعد Discord يقبل توكن هذا الحساب. الحساب محفوظ مع رومه ومهامه وإعداداته، ويعود بها عندما تلصق له توكنًا جديدًا في قسم الحسابات.';
+/** Asked only when somebody pastes another token for this connected account. */
+async function isTokenRefused({ client, token }) {
   try { return (await requestTokenOwner(client, token)).status === 401; }
   catch { return false; }
-}
-// The last accounts that were removed this way, oldest first. It may happen while
-// no page is open, so the page also shows it later.
-const REFUSED_ACCOUNTS_KEPT = 50;
-const refusedAccounts = readEventLog(REFUSED_ACCOUNTS_FILE, REFUSED_ACCOUNTS_KEPT);
-/**
- * Removes the accounts with exactly this token. Another token of the same account is not
- * touched, nor one that differs only in upper and lower case: a mistyped token is refused
- * too, and that says nothing about the saved one.
- */
-function removeAccountsOfRefusedToken(token) {
-  const refused = normalizeDiscordTokenInput(token);
-  const names = new Set([...savedAccountRecords, ...clients].filter(([, account]) => normalizeDiscordTokenInput(account.token) === refused).map(([name]) => name));
-  for (const name of names) {
-    const record = { name, at: Date.now() };
-    refusedAccounts.push(record);
-    refusedAccounts.splice(0, refusedAccounts.length - REFUSED_ACCOUNTS_KEPT);
-    try { appendEventLog(REFUSED_ACCOUNTS_FILE, record); } catch (error) { console.warn('[accounts] unable to record a refused account:', error.message); }
-    console.warn(`[accounts] removed ${name}: Discord refused its token`);
-    const client = clients.get(name)?.client;
-    removeAccount(name, 'token-refused');
-    try { client?.destroy?.(); } catch {}
-  }
-  return [...names];
 }
 async function discordPreflightError(response) {
   const status = response.status;
@@ -4965,10 +4956,11 @@ async function connectOneWithRetry(token, name) {
   }
   const kind = discordErrorKind(lastError);
   if (kind === 'invalid-credential') {
-    const removed = removeAccountsOfRefusedToken(normalizedToken);
-    throw new Error(removed.length
-      ? `رفض Discord التوكن أو أُبطل، فحُذف من اللوحة مع مهامه وإعداداته: ${removed.join('، ')}`
-      : 'رفض Discord التوكن أو أُبطل');
+    // Only for exactly the saved token. One that differs in upper and lower case is a typing
+    // mistake, and its refusal says nothing about the saved one.
+    const refused = [...savedAccountRecords.values()].filter((record) => normalizeDiscordTokenInput(record.token) === normalizedToken);
+    for (const { name: savedName } of refused) recordFailedAccount(savedName, normalizedToken, new Error(TOKEN_REFUSED), 'token-refused');
+    throw new Error(refused.length ? TOKEN_REFUSED : 'رفض Discord التوكن أو أُبطل');
   }
   const finalName = offlineSavedAccountName(null, normalizedToken) || String(name || '').trim().slice(0, 48) || `account-${clients.size + 1}`;
   if (isCaptchaChallengeError(lastError)) {
@@ -5998,15 +5990,15 @@ async function connectOne(token, name) {
   if (requestedNameKey && connectingAccountNames.has(requestedNameKey)) {
     throw connectionConflict(`Connection already in progress for account ${finalName}`);
   }
-  // A connected account whose token Discord refuses is waiting for this new one.
-  const renewedName = [...clients].find(([, entry]) => entry.requestsRefusedUntil && tokenUserId(normalizedToken) === String(entry.client?.user?.id || ''))?.[0] || null;
+  // The account of this token when it is connected already, with another token.
+  const [connectedName, connectedEntry] = [...clients].find(([, entry]) => tokenUserId(normalizedToken) === String(entry.client?.user?.id || '')) || [];
   if (requestedNameKey) {
     const existingName = [...clients.keys()].find((accountName) => accountName.toLocaleLowerCase() === requestedNameKey);
-    if (existingName && existingName !== renewedName) throw connectionConflict(`An account named ${existingName} is already connected`);
+    if (existingName && existingName !== connectedName) throw connectionConflict(`An account named ${existingName} is already connected`);
   }
   connectingTokens.add(tokenConnectionKey);
   if (requestedNameKey) connectingAccountNames.add(requestedNameKey);
-  const knownSavedName = renewedName || offlineSavedAccountName(tokenUserId(normalizedToken), normalizedToken);
+  const knownSavedName = connectedName || offlineSavedAccountName(tokenUserId(normalizedToken), normalizedToken);
   const profileAccountName = knownSavedName || finalName || hashSecret(tokenConnectionKey).slice(0, 16);
   let client = null;
   // What Discord asks the owner to do on this account, such as verifying a phone
@@ -6014,7 +6006,11 @@ async function connectOne(token, name) {
   let requiredAction = null;
   let onRequiredAction = () => {};
   let sessionUnreadable = false;
+  const alreadyConnected = (accountName) => connectionConflict(`هذا الحساب متصل مسبقًا باسم "${accountName}"؛ لا يمكن تشغيل نفس الحساب مرتين`);
   try {
+    // A second connection would take the voice room from the first one. The new token takes
+    // the place of the old one only when Discord refuses that one.
+    if (connectedEntry && !await isTokenRefused(connectedEntry)) throw alreadyConnected(connectedName);
     client = new Client({
         checkUpdate: false,
         fetchAllMembers: false,
@@ -6054,8 +6050,6 @@ async function connectOne(token, name) {
     // destroy that partially-created client so failed attempts do not retain
     // Gateway listeners, sockets, timers, or caches in memory.
     try { await client?.destroy?.(); } catch {}
-    const wouldBeRemoved = discordErrorKind(error) === 'invalid-credential' && offlineSavedAccountName(null, normalizedToken);
-    if (wouldBeRemoved && !await refusalIsConfirmed(client, normalizedToken)) throw Object.assign(new Error(UNCONFIRMED_REFUSAL), { status: 503 });
     throw error;
   } finally {
     connectingTokens.delete(tokenConnectionKey);
@@ -6065,15 +6059,13 @@ async function connectOne(token, name) {
     try { await client.destroy?.(); } catch {}
     throw new Error(REMOVED_MEANWHILE);
   }
-  // Another token of an already connected user would open a second Gateway
-  // session for it, and the two would take the voice room from each other.
   const sameUser = client.user?.id && [...clients.entries()].find(([, item]) => String(item.client?.user?.id || '') === String(client.user.id));
   // Discord accepted the new token, so the connection with the refused one ends. The
   // account goes on below like one that was offline, with its room, tasks and settings.
-  if (sameUser?.[1].requestsRefusedUntil) takeAccountOffline(sameUser[0], REQUESTS_PAUSED);
+  if (sameUser && sameUser[1] === connectedEntry) takeAccountOffline(sameUser[0], TOKEN_REFUSED, 'token-refused');
   else if (sameUser) {
     try { await client.destroy?.(); } catch {}
-    throw connectionConflict(`هذا الحساب متصل مسبقًا باسم "${sameUser[0]}"؛ لا يمكن تشغيل نفس الحساب مرتين`);
+    throw alreadyConnected(sameUser[0]);
   }
   // An account that was offline continues its saved entry, also with a new token.
   // Without this it would be listed a second time, next to its settings.
@@ -6108,45 +6100,8 @@ async function connectOne(token, name) {
   clients.set(finalName, entry);
   removeAccountRecordByName(failedAccountRecords, finalName);
   persistConnectedAccounts();
-  // Discord refused something of this account: is it the token itself? Refused requests
-  // alone remove nobody: Discord can answer them with 401 while the Gateway stays open and
-  // the account keeps its room. Only when Discord also closes the Gateway for good is the
-  // token dead. `client.ws.status` cannot tell: it stays "ready" after that close.
-  let closedForGood = false;
-  let checkingToken = false;
-  const setRequestsRefused = (until) => {
-    entry.requestsRefusedUntil = until;
-    emitLive('account.health.changed', { account: accountHealth(finalName, entry) });
-  };
-  entry.requestAccepted = () => { if (entry.requestsRefusedUntil && !requestsArePaused(entry)) setRequestsRefused(0); };
-  // `cause`: the request that was refused, for the log.
-  entry.checkToken = async (cause = 'the connection') => {
-    if (checkingToken || !isCurrentClient() || (requestsArePaused(entry) && !closedForGood)) return;
-    checkingToken = true;
-    const confirmed = await refusalIsConfirmed(client, normalizedToken);
-    checkingToken = false;
-    if (!isCurrentClient()) return;
-    if (!closedForGood) {
-      if (!confirmed) return;
-      setRequestsRefused(Date.now() + REFUSED_REQUESTS_PAUSE_MS);
-      console.warn(`[accounts] ${finalName}: Discord refuses its token (401), first for ${cause}, ${Math.round((Date.now() - entry.connectedAt) / 1000)}s after it connected; its connection is open, so the account is kept and its requests pause`);
-    } else if (confirmed) removeAccountsOfRefusedToken(normalizedToken);
-    else takeAccountOffline(finalName, UNCONFIRMED_REFUSAL);
-  };
-  const sendRequest = client.rest.request;
-  client.rest.request = async (...args) => {
-    const usesToken = args[2]?.auth !== false;
-    if (usesToken && requestsArePaused(entry)) throw requestsPausedError();
-    try {
-      const answer = await sendRequest.apply(client.rest, args);
-      if (usesToken) entry.requestAccepted();
-      return answer;
-    }
-    catch (error) { if (error?.httpStatus === 401) entry.checkToken(`${args[0]} ${args[2]?.route || ''}`.trim()); throw error; }
-  };
   const markError = (error) => {
     if (!isCurrentClient()) return;
-    if (isInvalidCredentialError(error)) entry.checkToken();
     entry.lastError = redact(error?.message || String(error || 'Unknown Discord client error'));
     entry.lastSeenAt = Date.now();
     emitLive('account.health.changed', { account: accountHealth(finalName, entry) });
@@ -6181,7 +6136,10 @@ async function connectOne(token, name) {
     entry.lastError = `Gateway disconnected with code ${Number(event?.code ?? event?.closeCode ?? 0) || 'unknown'}`;
     reportGatewayHealth();
     // The library does not connect again after this close.
-    if (isInvalidCredentialClose(event)) { closedForGood = true; entry.checkToken(); }
+    if (isInvalidCredentialClose(event)) {
+      console.warn(`[accounts] ${finalName}: Discord closed its connection for good (4004), ${Math.round((Date.now() - entry.connectedAt) / 1000)}s after it connected; it stays saved and offline`);
+      takeAccountOffline(finalName, TOKEN_REFUSED, 'token-refused');
+    }
   };
   client.on?.('shardDisconnect', onShardDisconnect);
   client.on?.('sessionUnreadable', () => { if (isCurrentClient()) takeAccountOffline(finalName, UNREADABLE_SESSION); });
@@ -6480,7 +6438,7 @@ app.get('/api/storage/portable-backup', (req, res) => {
     return res.end(text);
   } catch (error) { return fail(res, error, 400); }
 });
-function dashboardSnapshot() { return { clients: buildClientSnapshots(), sessions: buildVoiceSessionSnapshots(), refusedAccounts }; }
+function dashboardSnapshot() { return { clients: buildClientSnapshots(), sessions: buildVoiceSessionSnapshots() }; }
 app.get('/api/events', (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -8144,17 +8102,14 @@ async function discordUserRestOnce(accountName, endpoint, options = {}) {
   if (!found || !found.entry?.token) {
     throw new Error(`Account is not connected: ${accountName}`);
   }
-  if (requestsArePaused(found.entry)) throw requestsPausedError();
   const method = String(options.method || 'GET').toUpperCase();
   const timeoutMs = Math.max(5000, Number(options.timeoutMs || 15_000));
   const response = await sendThroughLibrary(found.entry.client, found.entry.token, method, endpoint, { body: options.body, timeoutMs });
-  if (response.ok) found.entry.requestAccepted?.();
   if (response.status === 204) return null;
   const text = await response.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = { message: text }; }
   if (!response.ok) {
-    if (response.status === 401) found.entry.checkToken?.(`${method} ${endpoint.split('?')[0]}`);
     // A CAPTCHA and some refusals come without a message; then show what did come.
     const details = data ? `: ${JSON.stringify(data).slice(0, 300)}` : '';
     const err = new Error(extractCaptchaPayload({ rawError: data })
@@ -8924,7 +8879,7 @@ Object.assign(module.exports, { parseTimedRoomCommand, startTimedRoomOverride, f
 Object.assign(module.exports, { timedRoomConflict, restoreTimedRoomOverride, classifyTimedRoomDeparture });
 Object.assign(module.exports, { connectedTimedRoomAccounts });
 Object.assign(module.exports, { isInvalidCredentialError, isInvalidCredentialClose });
-Object.assign(module.exports, { removeAccountsOfRefusedToken, restoreStartupState });
+Object.assign(module.exports, { restoreStartupState });
 Object.assign(module.exports, { normalizeDiscordTokenInput, connectionTokenKey, formatDiscordConnectionError });
 Object.assign(module.exports, { watchdogRotation, wakePlaying, loginLibrarySupportsDave, createAccountStreamer, closeStreamer, keyBelongsToAccount });
 Object.assign(module.exports, { listDataFiles, renameAccountRecordMap, removeAccountRecordByName, uniqueSavedAccountName, renamePersistedAccount, forgetPersistedAccount, persistConnectedAccounts, retryOfflineAccounts });
