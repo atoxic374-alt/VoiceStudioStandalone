@@ -219,7 +219,8 @@ function noteMediaOutcome({ time, event, account, guildId, channelId, mediaKind,
     // One that ends before it was live is a failed start, which is logged as well.
     case 'media.runtime_failed':
     case 'stream.runtime_failed': return details.live !== false && problem('interrupted');
-    case 'watchdog.media_repair': return problem('interrupted', 'The regular check found that it had stopped');
+    // Without an error it is from a version that also took one that waited for its turn for stopped.
+    case 'watchdog.media_repair': return !!details.error && problem('interrupted', 'The regular check found that it had stopped');
     // What the server does next is logged right after the problem.
     case 'media.restart_scheduled':
     case 'media.restart_dropped':
@@ -4708,6 +4709,10 @@ function watchdogMarkRepair(key) {
   previous.misses = 0;
   watchdogObservations.set(key, previous);
 }
+function watchdogForgetMisses(key) {
+  const previous = watchdogObservations.get(key);
+  if (previous) previous.misses = 0;
+}
 function isAccountManagedByActiveStateCycle(name, guildId) {
   return [...stateCycles.values()].some((task) => task.active !== false
     && String(task.guildId) === String(guildId)
@@ -4747,10 +4752,27 @@ async function watchdogRotation(task, account) {
   watchdogMarkRepair(key);
   emitLive('watchdog.repair', { type: 'rotation', account, taskId: task.id, result });
 }
+/**
+ * Whether something is being done with the room, the camera or the Go Live of an account,
+ * or is about to be: a start that waits for its turn or connects, the next try after a
+ * failure, a move, the way back into its room.
+ */
+function voiceWorkInProgress(name) {
+  return accountLocks.has(name) || accountOperations.has(operationKey(name)) || mediaStartQueues.has(name)
+    || pendingMediaRestarts.has(name) || pendingRoomMoves.has(name) || voiceRestoreTimers.has(name);
+}
 async function watchdogMedia(session) {
   const client = getClient(session.name);
   if (!client || !session.channelId) return;
-  if (accountOperations.has(operationKey(session.name, session.guildId))) return;
+  // The repairs before this one can have taken a while, and the account moved on meanwhile.
+  if (String(voiceSessions.get(sessionKey(session.name, session.guildId))?.channelId || '') !== String(session.channelId)) return;
+  const key = watchdogKey('media', session.name, session.guildId);
+  // A camera or Go Live that is on its way has not stopped. After a room change it waits for
+  // its turn behind those of the other accounts, for longer than two checks take. A repair
+  // would wait for the same start, and then act on what was true before it. Without the
+  // Gateway nothing can be started either.
+  const shardStatus = getGatewayShard(client)?.status;
+  if (voiceWorkInProgress(session.name) || (shardStatus !== undefined && shardStatus !== 0)) { watchdogForgetMisses(key); return; }
   const cycle = activeStateCycleForAccount(session.name, session.guildId);
   const cycleState = cycle ? stateCycleStateForAccount(cycle, session.name) : null;
   if (cycle && !cycleState) return;
@@ -4764,7 +4786,7 @@ async function watchdogMedia(session) {
   if (failureState?.blockedReason) return;
   const retryError = primaryMediaRetryError(session.name, session.guildId, session.channelId, expectedKind);
   if (retryError) {
-    if (!pendingMediaRestarts.has(session.name)) scheduleMediaRecovery(session.name, {
+    scheduleMediaRecovery(session.name, {
       guildId: session.guildId,
       channelId: session.channelId,
       mediaKind: expectedKind,
@@ -4775,18 +4797,22 @@ async function watchdogMedia(session) {
   const desired = mediaDesired.get(session.name);
   if (!cycle && (!desired || String(desired.guildId) !== String(session.guildId) || String(desired.channelId) !== String(session.channelId))) return;
   if (desired && (String(desired.guildId) !== String(session.guildId) || String(desired.channelId) !== String(session.channelId) || desired.mediaKind !== expectedKind)) return;
-  const key = watchdogKey('media', session.name, session.guildId);
   const active = syntheticStreams.get(session.name);
   const monitoredSession = { ...session, ...expectedState, selfVideo: expectedKind === 'camera', selfStream: expectedKind === 'go-live' };
   const readiness = mediaWatchdogReadiness(monitoredSession, client, active);
   const actual = readGatewayVoiceState(client, session.guildId);
-  const transportPresent = readiness.targetMatches && readiness.voiceReady && readiness.mediaReady && readiness.sourceReady;
+  // A PictureSender watches its connection by itself: it waits for a short loss to pass, and
+  // ends with the reason when it does not. So as long as it has not stopped, it runs.
+  const transportPresent = readiness.targetMatches && readiness.sourceReady
+    && (!readiness.primaryTransport || (readiness.voiceReady && readiness.mediaReady));
   // Discord tells when it ends a Go Live, so a running one needs no second proof.
   const statePresent = expectedMediaStateIsPresent(actual, session.channelId, expectedKind)
     || (expectedKind === 'go-live' && transportPresent && String(actual?.channelId || '') === String(session.channelId));
-  const mismatch = (!statePresent || !transportPresent) && !pendingMediaRestarts.has(session.name);
-  if (!watchdogIsMismatch(key, mismatch)) return;
-  logMediaEvent('warn', transportPresent ? 'watchdog.media_icon_repair' : 'watchdog.media_repair', { account: session.name, guildId: session.guildId, channelId: session.channelId, mediaKind: expectedKind, statePresent, transportPresent, sourceReady: readiness.sourceReady });
+  if (!watchdogIsMismatch(key, !statePresent || !transportPresent)) return;
+  const found = { account: session.name, guildId: session.guildId, channelId: session.channelId, mediaKind: expectedKind, statePresent, transportPresent, ...readiness };
+  if (transportPresent) logMediaEvent('warn', 'watchdog.media_icon_repair', found);
+  // Whatever ends a camera or Go Live is logged and starts it again. This one ended without that.
+  else logMediaEvent('error', 'watchdog.media_repair', { ...found, error: `${expectedKind} should run, but ${active ? 'its transport does not' : 'there is none'}` });
   const result = await withAccountLock(session.name, () => cycle
     ? executeStateForAccount(session.name, cycle, expectedState, cycle.runToken)
     : startSyntheticStream(session.name, session.guildId, expectedKind, { ...session, ...expectedState }));
