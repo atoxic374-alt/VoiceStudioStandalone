@@ -27,6 +27,7 @@ class FakeDiscord {
     this.streamRequests = []; // every request to begin (OP18) or end (OP19) a Go Live
     this.requests = []; // every REST request the app sent
     this.answers = []; // (request) => Response | undefined, asked before the default answer
+    this.presences = new Map(); // user id -> the activities its connection shows to others
     this.voiceSockets = 0; // attempts to open the login library's voice socket
     this.voiceEndpoint = 'voice.invalid:443'; // where cameras and streams connect to, unless the user has its own `voiceEndpoint`
     this.messages = new Map(); // id -> message, with the reactions the app added
@@ -53,7 +54,7 @@ class FakeDiscord {
   addUser(name, { guilds, premiumType = 0 }) {
     const user = {
       id: String(800000000000000000n + BigInt(this.users.size + 1)), token: `fake.token.${name}`, username: name, guilds: new Set(guilds),
-      premiumType, primaryGuild: null, ignoreVoice: false, refuseServerJump: false,
+      globalName: name, bio: '', customStatus: null, premiumType, primaryGuild: null, ignoreVoice: false, refuseServerJump: false,
     };
     this.users.set(name, user);
     return user;
@@ -63,7 +64,7 @@ class FakeDiscord {
   // ------------------------------------------------------------ payloads
   userPayload(user) {
     return {
-      id: user.id, username: user.username, global_name: user.username, discriminator: '0', avatar: null, banner: null,
+      id: user.id, username: user.username, global_name: user.globalName, bio: user.bio, discriminator: '0', avatar: null, banner: null,
       premium_type: user.premiumType, primary_guild: user.primaryGuild, bot: false, verified: true,
     };
   }
@@ -121,7 +122,7 @@ class FakeDiscord {
     client.rest.fetch = (url, init) => this.request(url, init);
     client.ws.handlePacket({ op: 0, t: 'READY', d: {
       user: this.userPayload(user), guilds: [...user.guilds].map((id) => this.guildPayload(this.guilds.get(id), user)), session_id: sessionId,
-      private_channels: [], notes: {}, relationships: [], user_settings: {}, user_guild_settings: [], auth_session_id_hash: 'x',
+      private_channels: [], notes: {}, relationships: [], user_settings: user.customStatus ? { custom_status: user.customStatus } : {}, user_guild_settings: [], auth_session_id_hash: 'x',
     } }, shard);
     client.emit('shardReady', 0, new Set());
     if (!restarted) client.emit('ready', client);
@@ -246,6 +247,7 @@ class FakeDiscord {
   }
   receive(user, packet) {
     if ([18, 19].includes(packet?.op)) { this.receiveStream(user, packet); return; }
+    if (packet?.op === 3) this.presences.set(user.id, packet.d.activities);
     if (packet?.op !== 4) return;
     const request = packet.d;
     const { sessionId } = this.online.get(user.id);
@@ -287,6 +289,30 @@ class FakeDiscord {
   }
 
   // ------------------------------------------------------------ REST
+  /** The texts of a profile. Only the named field changes, and all sessions of the account hear of it. */
+  changeProfile(user, endpoint, body) {
+    const { json } = FakeDiscord;
+    const session = this.online.get(user.id);
+    const tooLong = (key, text, max) => [...(text || '')].length > max && json(400, {
+      message: 'Invalid Form Body', code: 50035, errors: { [key]: { _errors: [{ code: 'BASE_TYPE_MAX_LENGTH', message: `Must be ${max} or fewer in length.` }] } },
+    });
+    if (endpoint === '/users/@me/settings') {
+      const status = body.custom_status;
+      const refused = tooLong('custom_status', status?.text, 128);
+      if (refused) return refused;
+      user.customStatus = status && { ...status, text: status.text.trim() };
+      if (session && !user.quiet) this.dispatch(session, 'USER_SETTINGS_UPDATE', { custom_status: user.customStatus });
+      return json(200, { locale: 'ar', status: 'online', custom_status: user.customStatus });
+    }
+    if (endpoint !== '/users/@me' && endpoint !== '/users/@me/profile') return null;
+    const refused = tooLong('global_name', body.global_name, 32) || tooLong('bio', body.bio, 190);
+    if (refused) return refused;
+    if ('global_name' in body) user.globalName = body.global_name;
+    if ('bio' in body) user.bio = body.bio;
+    if (session && !user.quiet) this.dispatch(session, 'USER_UPDATE', this.userPayload(user));
+    // The answer to a new nickname holds the token of the account; that of a bio is only its profile.
+    return json(200, endpoint === '/users/@me' ? { ...this.userPayload(user), token: user.token } : { guild_id: '', bio: user.bio, pronouns: '' });
+  }
   static json(status, value, headers = {}) {
     return new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json', ...headers } });
   }
@@ -309,6 +335,8 @@ class FakeDiscord {
       user.primaryGuild = guild ? { identity_enabled: true, identity_guild_id: guild.id, tag: guild.tag, badge: guild.badge } : { identity_enabled: false, identity_guild_id: null, tag: null, badge: null };
       return json(200, this.userPayload(user));
     }
+    const changed = method === 'PATCH' && this.changeProfile(user, endpoint, request.body);
+    if (changed) return changed;
     const [, code] = endpoint.match(/^\/invites\/([\w-]+)$/) || [];
     if (code) {
       const invite = this.invites.get(code);

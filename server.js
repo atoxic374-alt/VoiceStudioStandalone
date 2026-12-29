@@ -8209,9 +8209,10 @@ async function discordUserRestOnce(accountName, endpoint, options = {}) {
   if (!response.ok) {
     if (response.status === 401) found.entry.checkToken?.();
     // A CAPTCHA and some refusals come without a message; then show what did come.
+    const details = data ? `: ${JSON.stringify(data).slice(0, 300)}` : '';
     const err = new Error(extractCaptchaPayload({ rawError: data })
       ? 'Discord wants the owner of the account to confirm this (CAPTCHA)'
-      : data?.message || `Discord HTTP ${response.status}${data ? `: ${JSON.stringify(data).slice(0, 300)}` : ''}`);
+      : data?.message || `Discord HTTP ${response.status}${details}`);
     err.status = response.status;
     err.code = data?.code;
     err.rawError = data;
@@ -8506,7 +8507,9 @@ app.post('/api/profile/tags/apply', async (req, res) => {
 // The three texts of a profile. They work alike, but every request changes only
 // one of them, so that a new nickname can never overwrite a bio. `key` is what
 // Discord calls it, `value` writes a text the way Discord wants it (an empty one
-// removes it), and `keep` stores the answer in the connection of the account.
+// removes it), and `keep` stores the answer in the connection of the account. An emoji
+// counts as two of `limit` or more, as in the boxes of the page: the login library fails
+// at a longer status, also when it comes from Discord, and that would end the server.
 const PROFILE_TEXTS = {
   nickname: { limit: 32, endpoint: '/users/@me', key: 'global_name', value: (text) => text || null, keep: (client, value) => { client.user.globalName = value; } },
   bio: { limit: 190, endpoint: '/users/@me/profile', key: 'bio', value: (text) => text, keep: (client, value) => { client.user.bio = value; } },
@@ -8515,7 +8518,9 @@ const PROFILE_TEXTS = {
     endpoint: '/users/@me/settings',
     key: 'custom_status',
     value: (text) => (text ? { text, emoji_id: null, emoji_name: null, expires_at: null } : null),
-    keep: (client, value) => { if (client.settings) client.settings.customStatus = value; },
+    // Others see the status that the connection of the account shows, so it is told as well,
+    // as the login library does.
+    keep: (client, value) => { client.settings._patch({ custom_status: value }); },
   },
 };
 /** The text in Discord's form of a value, '' for none; undefined when Discord did not say. */
@@ -8572,7 +8577,7 @@ app.post('/api/profile/texts/list', (req, res) => {
   const { field, add, remove } = req.body || {};
   if (!Object.hasOwn(PROFILE_TEXTS, String(field))) return fail(res, new Error('اختر النيكنيم أو البايو أو الستاتس'), 400);
   const lines = cleanProfileLines(add);
-  const tooLong = lines.filter((text) => [...text].length > PROFILE_TEXTS[field].limit);
+  const tooLong = lines.filter((text) => text.length > PROFILE_TEXTS[field].limit);
   const removed = new Set(cleanProfileLines(remove));
   const kept = profileTextLists[field].filter((text) => !removed.has(text));
   const known = new Set([...kept, ...tooLong]);
@@ -8593,7 +8598,7 @@ async function setProfileText(name, field, text, identity, { quiet = false } = {
   progress('running');
   try {
     if (!identity) throw new Error(`Account is not connected: ${name}`);
-    if ([...text].length > limit) throw new Error(`النص أطول من المسموح (${limit} حرفًا كحد أقصى)`);
+    if (text.length > limit) throw new Error(`النص أطول من المسموح (${limit} حرفًا كحد أقصى)`);
     let before;
     const answer = await withProfileWriteLock(identity.name, () => {
       before = profileTextsOf(clientNow())[field];
@@ -8659,7 +8664,7 @@ function cleanProfileRotation({ id, field, accounts, texts, intervalMs, randomOr
   const { limit } = PROFILE_TEXTS[field];
   return {
     id: String(id), field, accounts: cleanAccounts(accounts),
-    texts: cleanProfileLines(texts).filter((text) => [...text].length <= limit).slice(0, PROFILE_LIST_MAX),
+    texts: cleanProfileLines(texts).filter((text) => text.length <= limit).slice(0, PROFILE_LIST_MAX),
     intervalMs: Math.max(PROFILE_ROTATION_MIN_MS[field], taskIntervalMs(intervalMs, 3_600_000)),
     randomOrder: randomOrder !== false, nextAt: Number(nextAt) || Date.now(), paused: paused === true,
     first: { ...first }, // account → the text that it gets before those from `texts`
@@ -8801,7 +8806,7 @@ app.post('/api/profile/rotation/start', (req, res) => {
   if (taskIntervalMs(intervalMs, 0) < PROFILE_ROTATION_MIN_MS[field]) return fail(res, new Error(`أقصر فاصل لهذا التدوير ${PROFILE_ROTATION_MIN_MS[field] / 60_000} دقائق`), 400);
   // What the rows of the page show comes first.
   const first = Object.fromEntries(wanted.map(({ account, text }) => [String(account).trim(), cleanProfileLines([text])[0]])
-    .filter(([, text]) => text && [...text].length <= PROFILE_TEXTS[field].limit));
+    .filter(([, text]) => text && text.length <= PROFILE_TEXTS[field].limit));
   const rotation = cleanProfileRotation({ id: crypto.randomUUID(), field, accounts, texts, intervalMs, randomOrder, first });
   if (rotation.texts.length < 2) return fail(res, new Error('التدوير يحتاج نصين مختلفين على الأقل'), 400);
   // An account is in one rotation of a kind; the new one replaces the old one.

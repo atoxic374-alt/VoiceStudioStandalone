@@ -363,6 +363,8 @@ code { color: var(--gold); font-family: ui-monospace, Consolas, monospace; font-
 .text-row .input { flex: 2 1 170px; width: auto; min-width: 0; }
 #nicknameRows { max-height: 480px; padding: 2px 4px; overflow-y: auto; }
 #rotationList:empty { display: none; }
+/* The name of the account comes first; a long bio or status is cut instead. */
+#rotationList .member > bdi { flex: 0 0 auto; max-width: 130px; }
 #rotationList .member .icon-button { min-width: 30px; height: 30px; min-height: 0; margin-inline-end: -9px; padding: 0; border-color: transparent; border-radius: 50%; }
 #rotationList .member .icon-button .icon { width: 14px; height: 14px; }
 #currentList { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .8fr) minmax(0, 1.4fr) minmax(0, 1.2fr) auto; }
