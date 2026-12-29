@@ -173,6 +173,24 @@
             <div id="profileAccounts"></div>
             <p class="feedback" id="profileFeedback" role="status" hidden></p>
           </div>
+          <div class="card" id="identityCard">
+            <div class="card-head"><h2 data-i18n="identity.title"></h2></div>
+            <p class="note" data-i18n="identity.note"></p>
+            <div class="field-row">
+              <label class="field"><span data-i18n="identity.nicknames"></span><textarea class="input" id="identityNicknames" rows="4" autocomplete="off" spellcheck="false"></textarea><small data-i18n="identity.nicknamesNote"></small></label>
+              <label class="field"><span data-i18n="identity.bios"></span><textarea class="input" id="identityBios" rows="4" autocomplete="off" spellcheck="false"></textarea><small data-i18n="identity.biosNote"></small></label>
+              <label class="field"><span data-i18n="identity.statuses"></span><textarea class="input" id="identityStatuses" rows="4" autocomplete="off" spellcheck="false"></textarea><small data-i18n="identity.statusesNote"></small></label>
+            </div>
+            <div class="actions">
+              <label class="check"><input type="checkbox" id="identityPickNickname" checked><span data-i18n="identity.nickname"></span></label>
+              <label class="check"><input type="checkbox" id="identityPickBio" checked><span data-i18n="identity.bio"></span></label>
+              <label class="check"><input type="checkbox" id="identityPickStatus" checked><span data-i18n="identity.status"></span></label>
+            </div>
+            <div class="actions">
+              <button class="button primary" type="button" id="identityButton"><svg class="icon" aria-hidden="true"><use href="#i-tag"/></svg><span data-i18n="identity.apply"></span></button>
+            </div>
+            <p class="feedback" id="identityFeedback" role="status" hidden></p>
+          </div>
           <div class="card">
             <div class="card-head"><h2 data-i18n="tags.title"></h2></div>
             <p class="note" data-i18n="tags.note"></p>

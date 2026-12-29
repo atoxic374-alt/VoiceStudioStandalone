@@ -8446,6 +8446,102 @@ app.post('/api/profile/tags/apply', async (req, res) => {
   return ok(res, { results, summary });
 });
 
+// --- Nickname, bio and status ----------------------------------------------
+// Each field takes the values the owner typed (one per line). When none is
+// typed, values are made up from the lists below. Every account gets its own
+// value until the list runs out.
+const IDENTITY_LIMITS = { nickname: 32, bio: 190, status: 128 };
+const AUTO_IDENTITY = {
+  nickname: ['Majesty', 'Mohammed', 'Only A', 'Royal', 'Shadow', 'Nova', 'Falcon', 'Zero', 'Phantom', 'Blaze', 'Titan', 'Viper', 'Sultan', 'Eclipse', 'Orbit', 'Raven', 'Storm', 'Luna', 'Ghost', 'Vortex'],
+  bio: ['Stay focused.', 'Quiet, but present.', 'Living one day at a time.', 'Coffee first, then everything else.', 'Dream big, move quietly.', 'Just here to vibe.', 'Less talk, more action.', 'هدوء وثقة', 'أحب التركيز والهدوء', 'نعيش اللحظة'],
+  status: ['Busy building', 'Listening to music', 'Taking a break', 'Online and focused', 'In my zone', 'Be right back', 'Chilling', 'مشغول الآن', 'في الاستراحة', 'أستمع للموسيقى'],
+};
+
+function cleanIdentityPool(value, max) {
+  const lines = Array.isArray(value) ? value : String(value || '').split(/\r?\n/);
+  return lines.map((line) => String(line || '').replace(/\s+/g, ' ').trim().slice(0, max)).filter(Boolean);
+}
+
+// Returns a function that hands out the values one by one, shuffled, so that
+// neighbouring accounts do not get the same value until the list is used up.
+function identityValues(field, pool) {
+  const source = pool.length ? pool : AUTO_IDENTITY[field];
+  let bag = [];
+  return () => {
+    if (!bag.length) {
+      bag = [...source];
+      for (let i = bag.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [bag[i], bag[j]] = [bag[j], bag[i]];
+      }
+    }
+    return bag.pop();
+  };
+}
+
+async function setAccountIdentity(name, values, identity) {
+  const rateLimit = { rateLimitBudgetMs: TAG_RATE_LIMIT_BUDGET_MS };
+  try {
+    if (!identity) throw new Error(`Account is not connected: ${name}`);
+    if ('nickname' in values) {
+      const me = await withProfileWriteLock(identity.name, () => discordUserRest(name, '/users/@me', {
+        identity, method: 'PATCH', body: { global_name: values.nickname }, ...rateLimit,
+      }));
+      if (me?.global_name !== undefined && (me.global_name || '') !== values.nickname) {
+        throw new Error('استلم Discord الطلب لكن النيكنيم لم يتغير');
+      }
+      const cacheKey = name.toLocaleLowerCase();
+      if (profileNitroCache.has(cacheKey)) profileNitroCache.set(cacheKey, { ...profileNitroCache.get(cacheKey), globalName: values.nickname });
+    }
+    if ('bio' in values) {
+      const me = await withProfileWriteLock(identity.name, () => discordUserRest(name, '/users/@me', {
+        identity, method: 'PATCH', body: { bio: values.bio }, ...rateLimit,
+      }));
+      if (me?.bio !== undefined && (me.bio || '') !== values.bio) {
+        throw new Error('استلم Discord الطلب لكن البايو لم يتغير');
+      }
+    }
+    if ('status' in values) {
+      const settings = await withProfileWriteLock(identity.name, () => discordUserRest(name, '/users/@me/settings', {
+        identity, method: 'PATCH', body: { custom_status: { text: values.status, emoji_name: null, expires_at: null } }, ...rateLimit,
+      }));
+      if (settings?.custom_status !== undefined && (settings.custom_status?.text || '') !== values.status) {
+        throw new Error('استلم Discord الطلب لكن الستاتس لم يتغير');
+      }
+    }
+    return { account: name, ok: true, values, message: 'تم التغيير' };
+  } catch (error) {
+    const message = error?.message || String(error);
+    return { account: name, ok: false, values: {}, error: message, message };
+  }
+}
+
+app.post('/api/profile/identity/apply', async (req, res) => {
+  const accounts = cleanAccounts(req.body?.accounts);
+  if (!accounts.length) return fail(res, new Error('حدد حساباً واحداً على الأقل'), 400);
+  const wanted = ['nickname', 'bio', 'status'].filter((field) => req.body?.fields?.[field] === true);
+  if (!wanted.length) return fail(res, new Error('حدد النيكنيم أو البايو أو الستاتس'), 400);
+  const pools = req.body?.pools || {};
+  const next = Object.fromEntries(wanted.map((field) => [field, identityValues(field, cleanIdentityPool(pools[field], IDENTITY_LIMITS[field]))]));
+  const identities = accounts.map((name) => captureAccountIdentity(name));
+
+  const results = [];
+  for (let i = 0; i < accounts.length; i += 1) {
+    const name = accounts[i];
+    const values = Object.fromEntries(wanted.map((field) => [field, next[field]()]));
+    results.push(await setAccountIdentity(name, values, identities[i]));
+    if (i < accounts.length - 1) {
+      await applyHumanStepPause(name, 'profileStep', 550);
+    }
+  }
+  const summary = {
+    total: results.length,
+    ok: results.filter((r) => r.ok).length,
+    failed: results.filter((r) => !r.ok).length,
+  };
+  return ok(res, { results, summary });
+});
+
 // The dashboard reads every API answer as JSON, also for a wrong address, a
 // broken body or an unexpected error.
 app.use('/api', (_req, res) => fail(res, new Error('Unknown API address'), 404));
