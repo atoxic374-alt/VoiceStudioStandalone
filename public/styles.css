@@ -439,6 +439,7 @@ dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(3px); }
 .dialog-scroll h3 { margin-block: 18px 4px; }
 .operation-row .row-text { flex: 0 1 150px; }
 .operation-row .row-note { flex: 1 1 180px; }
+.operation-row > .row-actions { flex-basis: 100%; }
 .member-row .row-text { flex: 1 1 120px; }
 .member-row .row-actions { margin-inline-start: auto; }
 #operationDialog[data-state="success"] .status-line { background: var(--green-soft); color: var(--green); }

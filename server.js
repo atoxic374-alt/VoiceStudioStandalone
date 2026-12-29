@@ -5680,6 +5680,11 @@ function watchGuildCatalogEvents(name, entry) {
     changed(newMember || oldMember);
     if (accountName()) updateMembershipNeeds(accountName(), (newMember || oldMember).guild);
   });
+  // The library's own event leaves out a change of only the bio.
+  client.on('raw', (packet) => {
+    if (packet?.t !== 'USER_UPDATE' || !accountName()) return;
+    confirmTextsByHand(accountName()).catch((error) => console.warn('[profile] a change in the Discord app was not confirmed:', redact(error?.message || error)));
+  });
 }
 function refreshCachedVoiceRoomCounts(name, client, oldState, newState) {
   const guildId = String(newState?.guild?.id || newState?.guildId || oldState?.guild?.id || oldState?.guildId || '');
@@ -8667,12 +8672,12 @@ async function setProfileText(name, field, text, identity, { quiet = false, guil
   const base = { account: name, field, ...(guildId && { guildId }) };
   const progress = (status, details) => { if (!quiet) emitLive('profile.text.progress', { ...base, status, ...details }); };
   const clientNow = () => clients.get(currentIdentityName(identity))?.client;
+  let before;
   progress('running');
   try {
     if (!identity) throw new Error(`Account is not connected: ${name}`);
     if (text.length > limit) throw new Error(`النص أطول من المسموح (${limit} حرفًا كحد أقصى)`);
     if (guildId && !isGuildMember(identity.name, guildId)) throw new Error('الحساب ليس عضوًا في هذا السيرفر');
-    let before;
     const answer = await withProfileWriteLock(identity.name, () => {
       before = profileTextOf(read(clientNow()));
       return discordUserRest(name, endpoint, {
@@ -8700,7 +8705,8 @@ async function setProfileText(name, field, text, identity, { quiet = false, guil
     const message = waitMs ? `Discord يحد من هذا التغيير الآن؛ أعد المحاولة بعد ${Math.ceil(waitMs / 1000)} ثانية`
       : field === 'nickname' && Number(error?.code) === 50013 ? 'السيرفر لا يسمح لهذا الحساب بتغيير النيكنيم'
         : refusedValueReasons(error?.rawError?.errors).join(' — ') || discordErrorDetails(error, 'فشل التغيير');
-    const result = { ok: false, ...base, error: redact(message), retryAfterMs: waitMs, needsOwner: !!extractCaptchaPayload(error) };
+    const needsOwner = !!extractCaptchaPayload(error);
+    const result = { ok: false, ...base, error: redact(message), retryAfterMs: waitMs, needsOwner, ...(needsOwner && { wanted: text, before }) };
     console.warn(`[profile] the ${field} of ${name}${guildId ? ` in the server ${guildId}` : ''} was not changed: ${result.error}`);
     progress('failed', result);
     return result;
@@ -8753,6 +8759,34 @@ function startProfileRun(wanted, cooldownMs) {
   });
   return run;
 }
+// --- Finishing a text by hand ------------------------------------------------
+// Where Discord wants a CAPTCHA, only the owner can make the change, in the Discord app. The
+// page shows the text to take along, and here it is noticed once it is done. The account is
+// only read for that; nothing is sent again.
+const textsByHand = () => profileRunResults.filter(({ needsOwner }) => needsOwner);
+async function confirmTextsByHand(requestedName) {
+  const waiting = (name) => textsByHand().filter(({ account }) => account === name);
+  if (!waiting(requestedName).length) return;
+  const identity = captureAccountIdentity(requestedName);
+  if (!identity) throw new Error('Account is not connected');
+  // The connection of the account does not hear of every new bio, so Discord is asked for it.
+  const me = waiting(requestedName).some(({ field, guildId }) => field === 'bio' && !guildId)
+    ? await discordUserRest(requestedName, '/users/@me', { identity }) : null;
+  const name = currentIdentityName(identity);
+  const client = name && getClient(name);
+  if (!client?.user) return;
+  if (typeof me?.bio === 'string') PROFILE_TEXTS.bio.keep(client, me.bio);
+  for (const result of waiting(name)) {
+    const { field, guildId, wanted, before } = result;
+    const now = shownText(client, field, guildId);
+    // The owner may have written something else there than what was planned.
+    if (now === undefined || (now !== wanted && (before === undefined || now === before))) continue;
+    delete result.error;
+    Object.assign(result, { ok: true, needsOwner: false, byHand: true, text: now });
+    console.log(`[profile] the ${field} of ${name} has changed since Discord asked its owner to confirm`);
+    emitLive('profile.text.progress', { ...result, status: 'done' });
+  }
+}
 /** An account in the results gets its new name, or goes out of them when it is removed. */
 function renameInProfileRun(oldName, newName) {
   if (!profileRun?.accounts.includes(oldName)) return;
@@ -8785,6 +8819,13 @@ app.post('/api/profile/texts/stop', (_req, res) => {
     emitLive('profile.text.run', { run: { ...profileRun } });
   }
   return ok(res, { run: profileRun });
+});
+app.post('/api/profile/texts/check', async (_req, res) => {
+  const names = [...new Set(textsByHand().map(({ account }) => account))];
+  const problems = await mapWithConcurrency(names, 3, (name) => confirmTextsByHand(name)
+    .then(() => '', (error) => `${name}: ${discordErrorDetails(error)}`));
+  if (problems.some(Boolean)) return fail(res, new Error(problems.filter(Boolean).join(' | ')));
+  return ok(res, { run: profileRun, results: profileRunResults });
 });
 app.post('/api/profile/texts/clear', (_req, res) => {
   if (!profileRun?.active) { profileRun = null; profileRunResults = []; }

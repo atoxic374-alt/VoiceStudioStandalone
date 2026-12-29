@@ -33,6 +33,7 @@ async function apply(field, texts, guildId = field === 'nickname' ? HUB : '') {
   return answer.run ? changed() : answer;
 }
 const requestsOf = (name) => discord.requests.filter((request) => request.user === name && request.method === 'PATCH');
+const captcha = () => json(400, { captcha_key: ['captcha-required'], captcha_sitekey: 'x', captcha_service: 'hcaptcha' });
 const savedFile = () => JSON.parse(fs.readFileSync(path.join(app.DATA_DIR, 'profile-texts.json'), 'utf8'));
 function answerOnce(matches, response) {
   const answer = (request) => {
@@ -107,7 +108,7 @@ test('one account that Discord refuses does not stop the others, and the reason 
   connect('fine-a', 'refused-b', 'limited-c', 'captcha-d', 'ignored-e', 'fine-f');
   answerOnce(({ user: name }) => name === 'refused-b', () => json(400, { message: 'Invalid Form Body', code: 50035, errors: { nick: { _errors: [{ code: 'X', message: 'This name is not allowed' }] } } }));
   answerOnce(({ user: name }) => name === 'limited-c', () => json(429, { message: 'You are being rate limited.', retry_after: 0.1, global: false }, { 'retry-after': '0.1' }));
-  answerOnce(({ user: name }) => name === 'captcha-d', () => json(400, { captcha_key: ['captcha-required'], captcha_sitekey: 'x', captcha_service: 'hcaptcha' }));
+  answerOnce(({ user: name }) => name === 'captcha-d', captcha);
   answerOnce(({ user: name }) => name === 'ignored-e', () => json(200, { nick: null }));
   const names = ['fine-a', 'refused-b', 'limited-c', 'captcha-d', 'ignored-e', 'fine-f', 'not-connected'];
   const { run, results } = await apply('nickname', Object.fromEntries(names.map((name) => [name, `New ${name}`])));
@@ -120,6 +121,31 @@ test('one account that Discord refuses does not stop the others, and the reason 
   // The page follows every account, and the token in Discord's answer never leaves the server.
   assert.ok(names.every((name) => eventsOf('profile.text.progress').some((event) => event.account === name && ['done', 'failed'].includes(event.status))));
   assert.doesNotMatch(JSON.stringify([results, eventsOf('profile.text.progress')]), /fake\.token/);
+});
+
+test('a bio that the owner finishes in the Discord app is noticed, and nothing is sent again', async () => {
+  const names = ['hand-a', 'hand-b'];
+  const isBio = ({ endpoint }) => endpoint === '/users/@me/profile';
+  for (const name of names) {
+    discord.addUser(name, { guilds: [HUB] });
+    assert.equal((await post('/api/discord/connect', { name, token: user(name).token })).success, true);
+    answerOnce((request) => request.user === name && isBio(request), captcha);
+  }
+  const { results } = await apply('bio', { 'hand-a': 'Festina lente', 'hand-b': 'Festina lente' });
+  assert.deepEqual(results.map(({ ok, needsOwner, wanted, before }) => [ok, needsOwner, wanted, before]), names.map(() => [false, true, 'Festina lente', '']));
+  const check = async () => (await post('/api/profile/texts/check')).results.map(({ ok, needsOwner, text }) => [ok, needsOwner, text]);
+  assert.deepEqual(await check(), names.map(() => [false, true, undefined]), 'nothing has changed yet');
+
+  // Discord tells the first account of its new bio; for the second one the owner asks.
+  discord.changeProfile(user('hand-a'), '/users/@me/profile', { bio: 'Festina lente' });
+  await until(async () => (await runNow()).results[0].ok, 'the change of the first account');
+  user('hand-b').bio = 'Carpe diem'; // another text than the planned one
+  assert.deepEqual(await check(), [[true, false, 'Festina lente'], [true, false, 'Carpe diem']]);
+  assert.equal((await onPage('hand-b')).bio, 'Carpe diem');
+  for (const name of names) {
+    assert.ok(eventsOf('profile.text.progress').some(({ account, status, byHand }) => account === name && status === 'done' && byHand), 'the page follows');
+    assert.equal(requestsOf(name).filter(isBio).length, 1);
+  }
 });
 
 test('all three change account by account, a bio with Nitro only in the server', async () => {
