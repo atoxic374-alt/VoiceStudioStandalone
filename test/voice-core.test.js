@@ -939,16 +939,11 @@ test('selects primary media only when its media method and requested channel are
   assert.equal(primaryMediaTransportCheck(null, 'camera', 'room-1').reason, 'primary-voice-connection-missing');
 });
 
-test('restores the historical primary VoiceManager media path as the default', () => {
-  const { mediaTransportMode } = require('../server');
-  assert.equal(mediaTransportMode, 'primary');
-});
-
-test('blocks dedicated media fallback in primary mode even when no VoiceManager connection remains', () => {
-  const { dedicatedMediaFallbackAllowed } = require('../server');
-  assert.equal(dedicatedMediaFallbackAllowed({ voice: { connection: null } }), false);
+test('camera and Go Live go over the streaming library, never next to an open connection of the login library', () => {
+  const { mediaTransportMode, dedicatedMediaFallbackAllowed } = require('../server');
+  assert.equal(mediaTransportMode, 'streamer', 'when this changes, try the voice connection of the login library in a real call first');
+  assert.equal(dedicatedMediaFallbackAllowed({ voice: { connection: null } }), true);
   assert.equal(dedicatedMediaFallbackAllowed({ voice: { connection: {} } }), false);
-  assert.equal(dedicatedMediaFallbackAllowed({}), false);
 });
 
 test('releases the VoiceManager connection before Streamer owns the media handshake', () => {
@@ -3083,8 +3078,7 @@ test('the voice connection of the login library is used only when it can encrypt
   assert.equal(loginLibrarySupportsDave({ dependencies: { ws: '^8.0.0' } }), false);
   assert.equal(loginLibrarySupportsDave({ optionalDependencies: { '@snazzah/davey': '^0.1.0' } }), true);
   assert.equal(loginLibrarySupportsDave(undefined), false);
-  const installed = require('@lng2004/discord.js-selfbot-v13/package.json');
-  assert.equal(loginLibrarySupportsDave(installed), false, 'when this changes, retest the primary media transport');
+  assert.equal(loginLibrarySupportsDave(require('@lng2004/discord.js-selfbot-v13/package.json')), true);
 });
 
 test('closing a media streamer removes only its own listeners', () => {

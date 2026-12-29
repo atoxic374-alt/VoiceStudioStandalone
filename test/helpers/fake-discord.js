@@ -393,7 +393,7 @@ class FakeDiscord {
       fake.identify(this, user);
       return token;
     };
-    // Discord closes this socket with code 4017: the library cannot encrypt calls.
+    // The streaming library carries all media, so nothing should open this socket.
     VoiceConnection.prototype.connect = function connect() { fake.voiceSockets += 1; };
     return this;
   }

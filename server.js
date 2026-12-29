@@ -23,15 +23,13 @@ const AUTH_ENABLED = process.env.NODE_ENV === 'production' || process.env.VOICE_
 const app = express();
 const PORT = Number(process.env.PORT || 5050);
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data'));
-// Restore the October 21 media path: prefer the authenticated VoiceManager
-// connection for camera and Go Live. Streamer remains a guarded fallback only
-// after the primary owner is no longer active.
-// 'primary' = media goes over the login library's own voice connection. That
-// needs DAVE (Discord's end-to-end encryption): since March 2026 Discord closes
-// every voice socket without it (code 4017) outside Stage rooms. Until the login
-// library ships DAVE, the streaming library carries all media instead. Exactly
-// one of the two is used for a start; they never run side by side.
-const MEDIA_TRANSPORT_MODE = 'primary';
+// Camera and Go Live go over exactly one of two connections; they never run side by side.
+// 'streamer' = the streaming library, with a voice connection of its own. 'primary' = the
+// voice connection of the login library. That one needs DAVE (Discord's end-to-end
+// encryption): since March 2026 Discord closes every voice socket without it (code 4017)
+// outside Stage rooms. The login library has DAVE since 3.8.0, but its author has not tried
+// it in a real call yet and recommends the streaming library for video.
+const MEDIA_TRANSPORT_MODE = 'streamer';
 function loginLibrarySupportsDave(manifest) {
   const { dependencies, optionalDependencies, peerDependencies } = manifest || {};
   return Object.keys({ ...dependencies, ...optionalDependencies, ...peerDependencies }).some((name) => /davey|libdave/i.test(name));
