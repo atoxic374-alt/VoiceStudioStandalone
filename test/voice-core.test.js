@@ -14,7 +14,8 @@ if (!process.env.DATA_DIR) {
 const { app, sendVoiceOp, sendVoiceOpConfirmed, voiceFailureHints, installVoiceEventFilter, rotations, stateCycles, stateCycleStateForAccount, nextStateIndex, recordSuccessfulCycleState, isAccountManagedByActiveStateCycle, expectedMediaStateIsPresent, registerAccountStreamer, mediaStreamers, rotationControlledAccounts, taskConflict, beginAccountOperation, operationIsCurrent, endAccountOperation, clients, sendPlayingPhrase, playingSessions, stopPlayingSession, schedulePlaying, startAllPlayingSessions, stopAllPlayingSessions, handlePlayingDiscordCommand, randomRotationTargets, playPrimaryMediaAndWait, taskHasAccountElsewhere, operationKey, addPlayingAccounts, voiceConnectionChannelId, compactPrimaryVoiceClosingListeners, primaryMediaRetryError, recordPrimaryMediaFailure, primaryMediaFailures, clearPrimaryMediaFailure, cleanAccountRecords, buildAccountSnapshot, safeErrorSummary, guardVoiceWebSocketTeardown, normalizeExclusiveVoiceState, voiceRecoveryState, retryableError, isCaptchaChallengeError, isHardMediaFailure, isRateLimitFailure, discordRetryAfterMs, retryDelayWithJitter, retryMediaTransportImmediately, resetFailedCameraState, primaryMediaTransportIsActive, mediaWatchdogReadiness, mediaTransportReadyForTarget, syntheticStreams, waitForPrimaryVideoReady, waitForWebRtcReady, waitForMediaReadiness, withTimeout, cleanupTimedOutPrimaryVoice, clearVoiceFlags, cleanupPrimaryStreamAttempt, isRecoverableDiscordInteractionError, parseRotationChannelIds, removeAccountFromAutomationTasks } = require('../server');
 const { dueRotationAccounts, scheduleRotationTask, setRotationAccountPaused, rotationAccountPaused } = require('../server');
 const { failureResultFromError } = require('../server');
-const { Client } = require('@lng2004/discord.js-selfbot-v13');
+const { Client, Constants } = require('@lng2004/discord.js-selfbot-v13');
+const BaseMessageComponent = require('@lng2004/discord.js-selfbot-v13/src/structures/BaseMessageComponent');
 const VoiceWebSocket = require('@lng2004/discord.js-selfbot-v13/src/client/voice/networking/VoiceWebSocket');
 /** What a real client of the login library sends its requests with; `global.fetch` answers them here. */
 const libraryRest = () => Object.assign(new Client({ checkUpdate: false }).rest, { fetch: (url, init) => global.fetch(url, init) });
@@ -921,6 +922,19 @@ test('cancels a queued leave when the account has moved to another room before r
     clearPendingVoiceLeave(name, guildId);
     clients.delete(name);
   }
+});
+
+test('an event that the login library cannot handle does not end the server', () => {
+  const client = new Client({ checkUpdate: false });
+  client.ws.status = Constants.Status.READY;
+  assert.doesNotThrow(() => client.ws.handlePacket({ op: 0, t: 'MESSAGE_CREATE', d: null }));
+  client.destroy();
+});
+
+test('a message keeps its other components when the login library does not know one of them', () => {
+  const button = { type: 2, style: 1, label: 'Go', custom_id: 'go' };
+  const container = BaseMessageComponent.create({ type: 17, components: [{ type: 1, components: [button, { type: 999 }] }, { type: 998 }] });
+  assert.deepEqual(BaseMessageComponent.extractInteractiveComponents(container).map(({ customId, type }) => customId || type), ['go', 999, 998]);
 });
 
 test('requires a connected primary voice and initialized UDP socket before video transmission', () => {

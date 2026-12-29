@@ -9,6 +9,8 @@ const { EventEmitter } = require('events');
 const { monitorEventLoopDelay } = require('perf_hooks');
 const { Client, Constants, SnowflakeUtil, Util, Options } = require('@lng2004/discord.js-selfbot-v13');
 const APIRequest = require('@lng2004/discord.js-selfbot-v13/src/rest/APIRequest');
+const BaseMessageComponent = require('@lng2004/discord.js-selfbot-v13/src/structures/BaseMessageComponent');
+const WebSocketManager = require('@lng2004/discord.js-selfbot-v13/src/client/websocket/WebSocketManager');
 const helmet = require('helmet');
 
 const AUTH_COOKIE = 'voice_studio_auth';
@@ -222,6 +224,31 @@ process.on('unhandledRejection', (error) => {
   // Do not dump request objects, headers, cookies, or dependency stacks to Railway logs.
   console.error('[process] unhandled rejection:', safeErrorSummary(error));
 });
+// One event from Discord must not end the server with all its accounts, but an error of
+// the login library while it reads one would. Every account in a server gets the same
+// event, so each reason is logged only once.
+const loggedEventProblems = new Set();
+function logEventProblemOnce(text) {
+  if (loggedEventProblems.has(text) || loggedEventProblems.size >= 100) return;
+  loggedEventProblems.add(text);
+  console.warn(text);
+}
+const { handlePacket } = WebSocketManager.prototype;
+WebSocketManager.prototype.handlePacket = function handlePacketOrLeaveItOut(packet, shard) {
+  try { return handlePacket.call(this, packet, shard); }
+  catch (error) { logEventProblemOnce(`[discord] left out an event (${packet?.t}) that could not be handled: ${JSON.stringify(safeErrorSummary(error))}`); }
+  return true;
+};
+// Discord adds new types of message components, such as buttons. The library throws at one
+// that it does not know inside of a container, and the whole message would be lost. This
+// keeps the message: an unknown component stays in it as it came.
+const { create: createComponent } = BaseMessageComponent;
+BaseMessageComponent.create = (data, client) => {
+  const type = data?.type;
+  if (typeof type !== 'number' || Constants.MessageComponentTypes[type]) return createComponent.call(BaseMessageComponent, data, client);
+  logEventProblemOnce(`[discord] messages contain a component that the login library does not know (type ${type}); the rest of them is used`);
+  return Object.assign(new BaseMessageComponent({ type }), { type, data });
+};
 
 // Account tokens are persisted only as an authenticated AES-256-GCM payload.
 // Set DATA_ENCRYPTION_KEY in production to keep this storage independent from
