@@ -25,11 +25,12 @@ async function link(...names) {
   }
 }
 
-/** Writes a message and returns what became of the command: the result and the reactions. */
+/** Writes a message and returns what became of the command, as the page shows it. Discord is told nothing about it. */
 async function say(name, text, channelId = CHAT) {
-  const message = discord.say(name, text, channelId);
-  const { record } = await until(() => eventsOf('command.finished').find((event) => event.record.messageId === message.id), `the end of "${text}"`, 15_000);
-  return { ...record, reactions: message.reactions.join('') };
+  const { id } = discord.say(name, text, channelId);
+  const { record } = await until(() => eventsOf('command.finished').find((event) => event.record.messageId === id), `the end of "${text}"`, 15_000);
+  assert.deepEqual(discord.requests.filter(({ endpoint }) => endpoint.includes(id)), [], `a request about the message "${text}"`);
+  return record;
 }
 async function startRotation(accounts, guildId, channelIds, intervalMs = HOUR) {
   const { id } = await post('/api/voice/rotation/start', { accounts, guildId, channelIds, intervalMs });
@@ -62,18 +63,18 @@ describe('commands of one account', { concurrency: 32 }, () => {
   test('off leaves the room and on returns to it, without any automation', async () => {
     await link('plain');
     await join(['plain'], HUB, LOUNGE, { selfMute: true });
-    assert.equal((await say('plain', '!off')).reactions, '✅');
+    assert.equal((await say('plain', '!off')).ok, true);
     assert.equal(atDiscord('plain'), null);
     assert.equal((await say('plain', 'OFF')).ok, true, 'a second off changes nothing');
     assert.deepEqual(server.loadAutomationTasks().roomsBeforeOff.find(({ userId }) => userId === discord.users.get('plain').id)?.channelId, LOUNGE, 'a restart does not forget the room');
 
-    assert.equal((await say('plain', 'on')).reactions, '✅');
+    assert.equal((await say('plain', 'on')).ok, true);
     assert.deepEqual(atDiscord('plain'), { room: LOUNGE, mute: true, deaf: false });
     assert.equal((await say('plain', 'on')).ok, true, 'on for an account that is already on');
 
     await link('newcomer');
     const nothing = await say('newcomer', 'on');
-    assert.equal(nothing.reactions, '❌');
+    assert.equal(nothing.ok, false);
     assert.match(nothing.error, /Nothing to turn on/);
   });
 
@@ -123,7 +124,7 @@ describe('commands of one account', { concurrency: 32 }, () => {
     await say('strayed', 'off');
     const rotation = await startRotation(['strayed'], HUB, [GAMING, MUSIC]);
     await post('/api/voice/leave', { accounts: ['strayed'] });
-    assert.equal((await say('strayed', 'on')).reactions, '✅');
+    assert.equal((await say('strayed', 'on')).ok, true);
     const room = roomOf('strayed');
     assert.ok([GAMING, MUSIC].includes(room), 'a room of the rotation, not the one before off');
     assert.equal((await say('strayed', 'on')).ok, true);
@@ -131,17 +132,17 @@ describe('commands of one account', { concurrency: 32 }, () => {
     assert.ok(rotation.accountNextAt.strayed - Date.now() > HOUR - 60_000);
   });
 
-  test('a command is listed while it is carried out', async (t) => {
-  // The pause of 'off' keeps the command running long enough to be seen, so the pauses are on here.
-  process.env.STEP_PAUSE_SCALE = '1';
-  t.after(() => { process.env.STEP_PAUSE_SCALE = '0'; });
+  test('a command is listed while it is carried out', async () => {
     await link('listed');
     await join(['listed'], HUB, LOUNGE);
+    const letItGoOn = await server.acquireAutomationCommandLock('listed'); // as while a button of the page works on the account
     const message = discord.say('listed', 'off', CHAT);
     const { record } = await until(() => eventsOf('command.started').find((event) => event.record.messageId === message.id), 'the start of the command');
     assert.deepEqual([record.account, record.command], ['listed', 'off']);
     const shown = async () => (await settings()).recent.find(({ id }) => id === record.id);
     assert.equal((await shown()).running, true);
+    assert.equal(roomOf('listed'), LOUNGE);
+    letItGoOn();
     await until(() => eventsOf('command.finished').some((event) => event.record.id === record.id), 'the end of the command');
     assert.deepEqual([(await shown()).running, (await shown()).ok], [false, true]);
   });
@@ -186,7 +187,7 @@ describe('commands of one account', { concurrency: 32 }, () => {
     await join(['rover'], HUB, MUSIC);
     for (const [rooms, reason] of [[LOUNGE, /روم/], [`${LOUNGE} ${MAJLIS}`, new RegExp(MAJLIS)], [`${LOUNGE} ${CHAT}`, new RegExp(CHAT)]]) {
       const refused = await say('rover', `rot ${rooms}`);
-      assert.equal(refused.reactions, '❌');
+      assert.equal(refused.ok, false);
       assert.match(refused.error, reason);
     }
     assert.equal(roomOf('rover'), MUSIC);
@@ -207,7 +208,7 @@ describe('commands of one account', { concurrency: 32 }, () => {
     discord.addUser('stranger', { guilds: [HUB] });
     const messages = [discord.say('stranger', 'off', CHAT), discord.say('quiet', 'off the record', CHAT)];
     await sleep(1000);
-    assert.deepEqual(messages.map(({ reactions }) => reactions), [[], []]);
+    assert.deepEqual(eventsOf('command.started').filter(({ record }) => messages.some(({ id }) => id === record.messageId)), []);
     assert.equal(roomOf('quiet'), LOUNGE);
   });
 
@@ -216,13 +217,36 @@ describe('commands of one account', { concurrency: 32 }, () => {
     const rotation = await startRotation(['retired', 'partner'], HUB, [LOUNGE, GAMING]);
     await post('/api/playing/save', { account: 'retired', guildId: HUB, channelId: CHAT, steps: [{ button: 'Not there' }], intervalMs: 60_000 });
     await say('retired', 'off');
-    assert.equal((await say('retired', 'disconnect')).reactions, '✅');
+    assert.equal((await say('retired', 'disconnect')).ok, true);
     assert.equal(clients.has('retired'), false);
     assert.equal(atDiscord('retired'), null);
     assert.deepEqual(rotation.accounts, ['partner']);
     assert.equal(playingSessions.has('retired'), false);
     assert.deepEqual(server.loadAccounts().map(({ name }) => name).filter((name) => ['retired', 'partner'].includes(name)), ['partner']);
     assert.equal(server.loadAutomationTasks().roomsBeforeOff.some(({ userId }) => userId === discord.users.get('retired').id), false);
+  });
+});
+
+// The commands need no request of their own, so a refused token does not end them, and
+// Discord has nothing to refuse because of them.
+describe('commands of an account whose requests Discord refuses', () => {
+  test('they work like the buttons of the page, and the account stays', async () => {
+    await link('barred');
+    discord.answers.push(({ user }) => (user === 'barred' ? app.FakeDiscord.json(401, { message: '401: Unauthorized', code: 0 }) : undefined));
+    const requests = () => discord.requests.filter(({ user }) => user === 'barred').length;
+    const before = requests();
+    assert.equal((await say('barred', `rot ${LOUNGE} ${GAMING}`)).ok, true);
+    assert.ok([LOUNGE, GAMING].includes(roomOf('barred')));
+    await post('/api/voice/state-cycle/stop', { id: cycleOf('barred').id }); // its camera is not what this is about
+    assert.equal((await say('barred', 'off')).ok, true);
+    assert.equal(roomOf('barred'), null);
+    assert.equal((await say('barred', 'on')).ok, true);
+    assert.ok([LOUNGE, GAMING].includes(roomOf('barred')));
+    assert.equal((await say('barred', 'rot')).ok, false);
+    assert.equal(requests(), before, 'not one request');
+    assert.equal(clients.get('barred').requestsRefusedUntil, undefined);
+    assert.equal(clients.has('barred'), true);
+    server.removeAccountFromAutomationTasks('barred');
   });
 });
 
@@ -239,14 +263,14 @@ describe('commands for all accounts', () => {
   test('start and stop need an owner; an ignored command of an own account says why', async () => {
     await only('boss', 'actor');
     const refused = await say('actor', 'start');
-    assert.deepEqual([refused.reactions, refused.ignored], ['', true]);
+    assert.deepEqual([refused.ok, refused.ignored], [false, true]);
     assert.match(refused.error, /DISCORD_COMMAND_OWNERS/);
     assert.match((await say('boss', 'start')).error, /No Playing setup/);
 
     await post('/api/playing/save', { account: 'actor', guildId: HUB, channelId: CHAT, steps: [{ button: 'Join' }], intervalMs: 60_000 });
-    assert.equal((await say('boss', 'start')).reactions, '✅');
+    assert.equal((await say('boss', 'start')).ok, true);
     assert.equal(playingSessions.get('actor').active, true);
-    assert.equal((await say('boss', 'stop')).reactions, '✅');
+    assert.equal((await say('boss', 'stop')).ok, true);
     assert.equal(playingSessions.get('actor').active, false);
   });
 
@@ -257,9 +281,9 @@ describe('commands for all accounts', () => {
       const { settings: shown } = await settings();
       assert.deepEqual([shown.prefix, shown.channelId, shown.channelName, shown.owners], ['!', CHAT_2, 'chat-2', 1]);
       const elsewhere = await say('boss', 'stop');
-      assert.deepEqual([elsewhere.reactions, elsewhere.ignored], ['', true]);
+      assert.deepEqual([elsewhere.ok, elsewhere.ignored], [false, true]);
       assert.match(elsewhere.error, /DISCORD_COMMAND_CHANNEL_ID/);
-      assert.equal((await say('boss', 'stop', CHAT_2)).reactions, '✅');
+      assert.equal((await say('boss', 'stop', CHAT_2)).ok, true);
     } finally { delete process.env.DISCORD_COMMAND_CHANNEL_ID; }
   });
 
@@ -278,7 +302,7 @@ describe('commands for all accounts', () => {
     const before = names.map(atDiscord);
 
     const started = await say('boss', `!time 1h <#${MUSIC}>`);
-    assert.equal(started.reactions, '✅⚠️');
+    assert.equal(started.ok, true);
     assert.deepEqual(started.skipped.map(({ name }) => name).sort(), ['elsewhere', 'refused']);
     assert.ok(started.skipped.every(({ error }) => error));
     assert.deepEqual(roomsOf(...names), names.map(() => MUSIC));
@@ -295,7 +319,7 @@ describe('commands for all accounts', () => {
     assert.equal((await say('boss', `time 5m ${LOUNGE}`)).ok, false, 'only one at a time');
     assert.equal((await post('/api/voice/leave', { accounts: ['by-hand'] })).status, 409);
 
-    assert.equal((await say('boss', 'time off')).reactions, '✅');
+    assert.equal((await say('boss', 'time off')).ok, true);
     assert.deepEqual(names.map(atDiscord), before);
     assert.equal((await settings()).timedRoom, null);
     assert.deepEqual([here.pausedAccounts, there.pausedAccounts], [['switched-off'], []], 'who was off before stays off');
@@ -342,7 +366,7 @@ describe('commands for all accounts', () => {
     clients.get('cut-off').client.emit('shardDisconnect', { code: 4004 }, 0);
     await until(() => !clients.has('cut-off'), 'the account to go offline');
     const ended = await say('boss', 'time off');
-    assert.deepEqual([ended.reactions, ended.skipped], ['✅⚠️', [{ name: 'cut-off', error: 'Account is not connected' }]]);
+    assert.deepEqual([ended.ok, ended.skipped], [true, [{ name: 'cut-off', error: 'Account is not connected' }]]);
     await link('cut-off');
     await until(() => atDiscord('cut-off'), 'the account to return');
     assert.deepEqual(atDiscord('cut-off'), { room: LOUNGE, mute: false, deaf: true });
@@ -372,71 +396,5 @@ describe('commands for all accounts', () => {
     assert.equal((await say('boss', 'time off')).ok, false);
     assert.deepEqual(roomsOf('boss', 'one', 'two'), [null, LOUNGE, null]);
     assert.equal((await settings()).timedRoom, null);
-  });
-});
-
-describe('commands of an account whose requests Discord refuses', () => {
-  /** Every request about the reactions of this message, in order. */
-  const reactionsBy = (messageId) => discord.requests.filter(({ endpoint }) => endpoint.includes(`/messages/${messageId}/reactions/`))
-    .map(({ user, method, endpoint }) => `${user} ${method} ${decodeURIComponent(endpoint.split('/').at(-2))}`);
-  function drop(...names) {
-    for (const name of names) { clients.get(name).client.destroy(); clients.delete(name); }
-  }
-  before(() => drop(...clients.keys()));
-
-  test('one other account in the channel shows the result with one request, and the refused token is not used again', async () => {
-    discord.addUser('only-friends', { guilds: [FRIENDS] });
-    await link('only-friends', 'barred', 'helper', 'idle');
-    discord.answers.push(({ user }) => (user === 'barred' ? app.FakeDiscord.json(401, { message: '401: Unauthorized', code: 0 }) : undefined));
-
-    const first = await say('barred', `rot ${LOUNGE} ${GAMING}`);
-    assert.deepEqual([first.ok, first.reactions], [true, '✅'], 'the command works and its result is seen');
-    assert.ok([LOUNGE, GAMING].includes(roomOf('barred')));
-    assert.deepEqual(reactionsBy(first.messageId).filter((step) => !step.startsWith('barred')), ['helper PUT ✅']);
-
-    await until(() => clients.get('barred').requestsRefusedUntil, 'the refusal to be confirmed');
-    const second = await say('barred', 'rot');
-    assert.deepEqual([second.ok, second.reactions], [false, '❌']);
-    assert.deepEqual(reactionsBy(second.messageId), ['helper PUT ❌'], 'one request, and none with the refused token');
-    const inOtherServer = await say('barred', 'rot', FRIENDS_CHAT);
-    assert.deepEqual(reactionsBy(inOtherServer.messageId), ['only-friends PUT ❌'], 'only an account that is in the channel');
-    assert.equal(clients.has('barred'), true, 'the account stays');
-  });
-
-  test('no reaction is repeated in vain, and without another account the command still works', async () => {
-    const helpers = ['helper', 'idle', 'third'];
-    await link('third');
-    drop('only-friends');
-    const answer = (status, body) => app.FakeDiscord.json(status, body);
-    let reply = () => answer(403, { message: 'Missing Permissions', code: 50013 });
-    discord.answers.push(({ user, endpoint }) => (reply && helpers.includes(user) && endpoint.includes('/reactions/') ? reply(user) : undefined));
-    const inChat = async (channelId) => reactionsBy((await say('barred', 'rot', channelId)).messageId);
-    assert.deepEqual(await inChat(CHAT), ['helper PUT ❌', 'idle PUT ❌'], 'two at most');
-    assert.deepEqual(await inChat(CHAT), ['third PUT ❌'], 'who may not react here is not asked again');
-    assert.deepEqual(await inChat(CHAT), [], 'then nobody is');
-
-    // Not the fault of the account that helps: another one would only add a request.
-    reply = () => answer(404, { message: 'Unknown Message', code: 10008 });
-    assert.deepEqual(await inChat(CHAT_2), ['helper PUT ❌']);
-
-    // The app learns from the answers of Discord which token is not taken, one account at a time.
-    reply = (user) => (user === 'helper' ? answer(401, { message: '401: Unauthorized', code: 0 }) : undefined);
-    discord.answers.push(({ user }) => (reply && user === 'helper' ? answer(401, { message: '401: Unauthorized', code: 0 }) : undefined));
-    assert.deepEqual(await inChat(CHAT_2), ['helper PUT ❌', 'idle PUT ❌']);
-    await until(() => clients.get('helper').requestsRefusedUntil, 'the refusal of the helper to be confirmed');
-    assert.deepEqual(await inChat(CHAT_2), ['idle PUT ❌'], 'a refused helper is not chosen again');
-    assert.equal(clients.has('helper'), true, 'and it stays connected');
-    reply = null;
-
-    // Many commands in a short time: the reactions of others end before they are too many.
-    for (let command = 0; command < 12; command += 1) await say('barred', 'rot', CHAT_2);
-    const byOthers = discord.requests.filter(({ user, endpoint }) => [...helpers, 'only-friends'].includes(user) && endpoint.includes('/reactions/'));
-    assert.equal(byOthers.length, 10, 'ten in a minute, of all accounts and commands together');
-
-    drop(...helpers);
-    const alone = await say('barred', 'off');
-    assert.deepEqual([alone.ok, alone.reactions, reactionsBy(alone.messageId)], [true, '', []]);
-    assert.equal(roomOf('barred'), null);
-    assert.equal((await settings()).recent[0].ok, true, 'the page shows the result');
   });
 });

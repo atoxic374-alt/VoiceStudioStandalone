@@ -13,12 +13,17 @@ if (!process.env.DATA_DIR) {
 }
 const { app, sendVoiceOp, sendVoiceOpConfirmed, voiceFailureHints, installVoiceEventFilter, rotations, stateCycles, stateCycleStateForAccount, nextStateIndex, recordSuccessfulCycleState, isAccountManagedByActiveStateCycle, expectedMediaStateIsPresent, registerAccountStreamer, mediaStreamers, rotationControlledAccounts, taskConflict, beginAccountOperation, operationIsCurrent, endAccountOperation, clients, sendPlayingPhrase, playingSessions, stopPlayingSession, schedulePlaying, startAllPlayingSessions, stopAllPlayingSessions, handlePlayingDiscordCommand, randomRotationTargets, playPrimaryMediaAndWait, taskHasAccountElsewhere, operationKey, addPlayingAccounts, voiceConnectionChannelId, compactPrimaryVoiceClosingListeners, primaryMediaRetryError, recordPrimaryMediaFailure, primaryMediaFailures, clearPrimaryMediaFailure, cleanAccountRecords, buildAccountSnapshot, safeErrorSummary, guardVoiceWebSocketTeardown, normalizeExclusiveVoiceState, voiceRecoveryState, retryableError, isCaptchaChallengeError, isHardMediaFailure, isRateLimitFailure, discordRetryAfterMs, retryDelayWithJitter, retryMediaTransportImmediately, resetFailedCameraState, primaryMediaTransportIsActive, mediaWatchdogReadiness, mediaTransportReadyForTarget, syntheticStreams, waitForPrimaryVideoReady, waitForWebRtcReady, waitForMediaReadiness, withTimeout, cleanupTimedOutPrimaryVoice, clearVoiceFlags, cleanupPrimaryStreamAttempt, isRecoverableDiscordInteractionError, parseRotationChannelIds, removeAccountFromAutomationTasks } = require('../server');
 const { dueRotationAccounts, scheduleRotationTask, setRotationAccountPaused, rotationAccountPaused } = require('../server');
-const { failureResultFromError } = require('../server');
+const { failureResultFromError, liveEvents } = require('../server');
 const { Client, Constants } = require('@lng2004/discord.js-selfbot-v13');
 const BaseMessageComponent = require('@lng2004/discord.js-selfbot-v13/src/structures/BaseMessageComponent');
 const VoiceWebSocket = require('@lng2004/discord.js-selfbot-v13/src/client/voice/networking/VoiceWebSocket');
 /** What a real client of the login library sends its requests with; `global.fetch` answers them here. */
 const libraryRest = () => Object.assign(new Client({ checkUpdate: false }).rest, { fetch: (url, init) => global.fetch(url, init) });
+// What the page shows about every command, by the ID of its message. Discord is told nothing.
+const commandRecords = new Map();
+liveEvents.on('event', ({ type, record }) => { if (type === 'command.finished') commandRecords.set(record.messageId, record); });
+/** Whether each of these commands was carried out; undefined for one that is not listed. */
+const resultsOf = (...messageIds) => messageIds.map((id) => commandRecords.get(id)?.ok);
 
 test('captures delayed errors from a WebSocket after voice teardown without suppressing live errors', () => {
   const streamConnection = new EventEmitter();
@@ -1466,66 +1471,31 @@ test('stops every saved Playing session', () => {
   }
 });
 
-test('Discord start and stop commands control every Playing session with one reaction', async () => {
+test('Discord start and stop commands control every Playing session', async () => {
   const previousOwners = process.env.DISCORD_COMMAND_OWNERS;
   process.env.DISCORD_COMMAND_OWNERS = 'owner-1, owner-2';
   const saved = [...playingSessions.entries()];
   playingSessions.clear();
   const sessions = ['discord-command-1', 'discord-command-2'].map((account) => ({ account, channelId: 'text', steps: [{ button: 'Join' }], intervalMs: 60000, active: false, status: 'saved', timer: null }));
   sessions.forEach((session) => playingSessions.set(session.account, session));
-  const reacted = [];
-  let reactionAttempts = 0;
-  const channel = {};
   const client = { user: { id: 'owner-1' } };
+  const invoke = (id, content, authorId = 'owner-1') => handlePlayingDiscordCommand(client, { id, content, author: { id: authorId }, channel: {} });
+  const active = () => sessions.map((session) => session.active);
   try {
-    assert.equal(await handlePlayingDiscordCommand(client, { id: 'command-start', content: 'start', author: { id: 'owner-1' }, channel, react: async (emoji) => {
-      reactionAttempts += 1;
-      if (reactionAttempts === 1) { const error = new Error('temporary network reset'); error.code = 'ECONNRESET'; throw error; }
-      reacted.push(emoji);
-    } }), true);
-    assert.deepEqual(sessions.map((session) => session.active), [true, true]);
-    assert.deepEqual(reacted, ['⏳', '✅']);
-    assert.equal(reactionAttempts, 3);
-    assert.equal(await handlePlayingDiscordCommand(client, { id: 'command-stop', content: 'stop', author: { id: 'owner-1' }, channel, react: async (emoji) => reacted.push(emoji) }), true);
-    assert.deepEqual(sessions.map((session) => session.active), [false, false]);
-    assert.deepEqual(reacted, ['⏳', '✅', '⏳', '✅']);
-    assert.equal(await handlePlayingDiscordCommand(client, { id: 'command-stop', content: 'stop', author: { id: 'owner-1' }, channel, react: async (emoji) => reacted.push(emoji) }), false);
-    assert.deepEqual(reacted, ['⏳', '✅', '⏳', '✅']);
-    assert.equal(await handlePlayingDiscordCommand(client, { id: 'command-unauthorized', content: 'start', author: { id: 'not-an-owner' }, channel, react: async (emoji) => reacted.push(emoji) }), false);
-    assert.deepEqual(reacted, ['⏳', '✅', '⏳', '✅']);
+    assert.equal(await invoke('command-start', 'start'), true);
+    assert.deepEqual(active(), [true, true]);
+    assert.equal(await invoke('command-stop', 'stop'), true);
+    assert.deepEqual(active(), [false, false]);
+    assert.deepEqual(resultsOf('command-start', 'command-stop'), [true, true]);
+    assert.equal(await invoke('command-start', 'start'), false, 'another account that hears the same message');
+    assert.equal(await invoke('command-unauthorized', 'start', 'not-an-owner'), false);
+    assert.deepEqual(active(), [false, false]);
     sessions.forEach((session) => clearTimeout(session.timer));
   } finally {
     sessions.forEach((session) => playingSessions.delete(session.account));
     for (const [account, session] of saved) playingSessions.set(account, session);
     if (previousOwners === undefined) delete process.env.DISCORD_COMMAND_OWNERS;
     else process.env.DISCORD_COMMAND_OWNERS = previousOwners;
-  }
-});
-
-test('Discord command replaces its temporary processing reaction with the final result', async () => {
-  const previousChannel = process.env.DISCORD_COMMAND_CHANNEL_ID;
-  const previousPrefix = process.env.DISCORD_COMMAND_PREFIX;
-  const savedClients = [...clients.entries()];
-  const account = 'command-ack-test';
-  const client = { user: { id: 'command-ack-user' } };
-  process.env.DISCORD_COMMAND_CHANNEL_ID = '';
-  process.env.DISCORD_COMMAND_PREFIX = '!';
-  clients.set(account, { client });
-  const sequence = [];
-  try {
-    assert.equal(await handlePlayingDiscordCommand(client, {
-      id: 'command-ack-replace', content: '!off', author: { id: client.user.id }, channel: {},
-      react: async (emoji) => {
-        sequence.push(`add:${emoji}`);
-        if (emoji === '⏳') return { users: { remove: async (user) => sequence.push(`remove:${user.id}`) } };
-      },
-    }), true);
-    assert.deepEqual(sequence, ['add:⏳', 'remove:command-ack-user', 'add:✅']);
-  } finally {
-    clients.delete(account);
-    for (const [name, entry] of savedClients) clients.set(name, entry);
-    if (previousChannel === undefined) delete process.env.DISCORD_COMMAND_CHANNEL_ID; else process.env.DISCORD_COMMAND_CHANNEL_ID = previousChannel;
-    if (previousPrefix === undefined) delete process.env.DISCORD_COMMAND_PREFIX; else process.env.DISCORD_COMMAND_PREFIX = previousPrefix;
   }
 });
 
@@ -1572,8 +1542,7 @@ test('Discord on/off commands control only the rotation of the connected account
   clients.set(accountB, { client: clientB });
   rotations.set(taskId, task);
   stateCycles.set(cycleId, cycle);
-  const reacted = [];
-  const invoke = (listener, id, content, authorId) => handlePlayingDiscordCommand(listener, { id, content, channel: { id: 'commands' }, author: { id: authorId }, react: async (emoji) => reacted.push(emoji) });
+  const invoke = (listener, id, content, authorId) => handlePlayingDiscordCommand(listener, { id, content, channel: { id: 'commands' }, author: { id: authorId } });
   try {
     // Another connected account hearing the same message cannot control account A.
     assert.equal(await invoke(clientB, 'rotation-wrong-account', '!off', 'discord-account-a'), false);
@@ -1599,7 +1568,7 @@ test('Discord on/off commands control only the rotation of the connected account
     assert.deepEqual(cycle.accountStateIdx, { [accountA]: 1 });
     assert.deepEqual(cycle.stateHistory, { [accountA]: [0, 1] });
     assert.deepEqual(task.accounts, [accountA, accountB]);
-    assert.deepEqual(reacted, ['⏳', '✅', '⏳', '✅', '⏳', '✅', '⏳', '✅']);
+    assert.deepEqual(resultsOf('rotation-off', 'rotation-off-again', 'rotation-on', 'rotation-on-again'), [true, true, true, true]);
   } finally {
     rotations.delete(taskId);
     stateCycles.delete(cycleId);
@@ -1654,8 +1623,7 @@ test('Discord off pauses and disconnects a state-only task, while on rejoins its
   clients.set(account, { client });
   stateCycles.set(cycleId, cycle);
   voiceSessions.set(`${account}__${guildId}`, { name: account, guildId, channelId: roomId, selfMute: true, selfDeaf: false, selfVideo: false, selfStream: false });
-  const reacted = [];
-  const invoke = (id, content) => handlePlayingDiscordCommand(client, { id, content, author: { id: userId }, channel: {}, react: async (emoji) => reacted.push(emoji) });
+  const invoke = (id, content) => handlePlayingDiscordCommand(client, { id, content, author: { id: userId }, channel: {} });
   try {
     const offCommand = invoke('off-leave-command', '!off');
     const onCommand = invoke('on-rejoin-command', '!on');
@@ -1664,7 +1632,7 @@ test('Discord off pauses and disconnects a state-only task, while on rejoins its
     assert.equal(guild.voiceStates.cache.get(userId).channelId, roomId);
     assert.equal(client.voice.connection.channel.id, roomId);
     assert.deepEqual(sent.map((payload) => payload.channel_id), [null, roomId]);
-    assert.deepEqual(reacted, ['⏳', '⏳', '✅', '✅']);
+    assert.deepEqual(resultsOf('off-leave-command', 'on-rejoin-command'), [true, true]);
   } finally {
     stateCycles.delete(cycleId);
     clients.delete(account);
@@ -1695,11 +1663,9 @@ test('Discord off pauses every task even with ambiguous room rotations, while on
   process.env.DISCORD_COMMAND_CHANNEL_ID = 'commands';
   process.env.DISCORD_COMMAND_PREFIX = '!';
   clients.set(account, { client: accountClient });
-  const reacted = [];
-  const invoke = (id, content, channelId = 'commands') => handlePlayingDiscordCommand(accountClient, { id, content, channel: { id: channelId }, author: { id: 'rotation-self-id' }, react: async (emoji) => reacted.push(emoji) });
+  const invoke = (id, content, channelId = 'commands') => handlePlayingDiscordCommand(accountClient, { id, content, channel: { id: channelId }, author: { id: 'rotation-self-id' } });
   try {
     assert.equal(await invoke('discord-rotation-no-task', '!off'), true);
-    assert.deepEqual(reacted, ['⏳', '✅']);
     rotations.set(firstId, first);
     rotations.set(secondId, second);
     stateCycles.set(firstCycleId, firstCycle);
@@ -1710,11 +1676,10 @@ test('Discord off pauses every task even with ambiguous room rotations, while on
     assert.deepEqual(second.pausedAccounts, [account]);
     assert.deepEqual(firstCycle.pausedAccounts, [account]);
     assert.deepEqual(secondCycle.pausedAccounts, [account]);
-    assert.deepEqual(reacted, ['⏳', '✅', '⏳', '✅']);
     assert.equal(await invoke('discord-rotation-on-ambiguous', '!on'), true);
     assert.deepEqual(first.pausedAccounts, [account]);
     assert.deepEqual(second.pausedAccounts, [account]);
-    assert.deepEqual(reacted, ['⏳', '✅', '⏳', '✅', '⏳', '❌']);
+    assert.deepEqual(resultsOf('discord-rotation-no-task', 'discord-rotation-all-off', 'discord-rotation-wrong-channel', 'discord-rotation-on-ambiguous'), [true, true, false, false]);
   } finally {
     rotations.delete(firstId); rotations.delete(secondId);
     stateCycles.delete(firstCycleId); stateCycles.delete(secondCycleId);
@@ -1744,12 +1709,11 @@ test('Discord on is idempotent for an already-running rotation and state cycle',
   clients.set(account, { client });
   rotations.set(rotationId, rotation);
   stateCycles.set(cycleId, cycle);
-  const reacted = [];
   try {
-    assert.equal(await handlePlayingDiscordCommand(client, { id: 'rotation-already-on-command', content: '!on', author: { id: client.user.id }, channel: {}, react: async (emoji) => reacted.push(emoji) }), true);
+    assert.equal(await handlePlayingDiscordCommand(client, { id: 'rotation-already-on-command', content: '!on', author: { id: client.user.id }, channel: {} }), true);
     assert.deepEqual(rotation.pausedAccounts, []);
     assert.deepEqual(cycle.pausedAccounts, []);
-    assert.deepEqual(reacted, ['⏳', '✅']);
+    assert.deepEqual(resultsOf('rotation-already-on-command'), [true]);
   } finally {
     rotations.delete(rotationId);
     stateCycles.delete(cycleId);
@@ -1761,7 +1725,7 @@ test('Discord on is idempotent for an already-running rotation and state cycle',
   }
 });
 
-test('Discord on keeps both task types paused and reacts with failure if room resumption fails', async () => {
+test('Discord on keeps both task types paused and fails if room resumption fails', async () => {
   const previousOwners = process.env.DISCORD_COMMAND_OWNERS;
   const previousChannel = process.env.DISCORD_COMMAND_CHANNEL_ID;
   const previousPrefix = process.env.DISCORD_COMMAND_PREFIX;
@@ -1778,12 +1742,11 @@ test('Discord on keeps both task types paused and reacts with failure if room re
   clients.set(account, { client });
   rotations.set(rotationId, rotation);
   stateCycles.set(cycleId, cycle);
-  const reacted = [];
   try {
-    assert.equal(await handlePlayingDiscordCommand(client, { id: 'rotation-resume-failure-command', content: '!on', author: { id: client.user.id }, channel: {}, react: async (emoji) => reacted.push(emoji) }), true);
+    assert.equal(await handlePlayingDiscordCommand(client, { id: 'rotation-resume-failure-command', content: '!on', author: { id: client.user.id }, channel: {} }), true);
     assert.deepEqual(rotation.pausedAccounts, [account]);
     assert.deepEqual(cycle.pausedAccounts, [account]);
-    assert.deepEqual(reacted, ['⏳', '❌']);
+    assert.deepEqual(resultsOf('rotation-resume-failure-command'), [false]);
   } finally {
     rotations.delete(rotationId);
     stateCycles.delete(cycleId);
@@ -1984,7 +1947,7 @@ test('reserves account slots up to the configured account limit without concurre
     for (const [name, entry] of previous) clients.set(name, entry);
   }
 });
-test('Discord rot is self-authenticated and validates the current server voice rooms before reacting', async () => {
+test('Discord rot is self-authenticated and validates the current server voice rooms', async () => {
   const previousChannel = process.env.DISCORD_COMMAND_CHANNEL_ID;
   const previousPrefix = process.env.DISCORD_COMMAND_PREFIX;
   const savedClients = [...clients.entries()];
@@ -1997,16 +1960,14 @@ test('Discord rot is self-authenticated and validates the current server voice r
   clients.set(account, { client });
   process.env.DISCORD_COMMAND_CHANNEL_ID = '';
   process.env.DISCORD_COMMAND_PREFIX = '!';
-  const reacted = [];
   const invoke = (id, authorId, guildArg, content = '!rot 123456789012345678 234567890123456789') => handlePlayingDiscordCommand(client, {
     id, content, guild: guildArg, channel: { id: 'rot-validation-channel', guild: guildArg }, author: { id: authorId },
-    react: async (emoji) => reacted.push(emoji),
   });
   try {
     assert.equal(await invoke('rot-validation-not-self', 'someone-else', guild), false);
     assert.equal(await invoke('rot-validation-text-room', client.user.id, guild), true);
     assert.equal(await invoke('rot-validation-no-guild', client.user.id, null, 'rot 123456789012345678 345678901234567890'), true);
-    assert.deepEqual(reacted, ['⏳', '❌', '⏳', '❌']);
+    assert.deepEqual(resultsOf('rot-validation-not-self', 'rot-validation-text-room', 'rot-validation-no-guild'), [undefined, false, false]);
     assert.equal([...rotations.values()].some((task) => (task.accounts || []).includes(account)), false);
     assert.equal([...stateCycles.values()].some((task) => (task.accounts || []).includes(account)), false);
   } finally {
@@ -2053,17 +2014,15 @@ test('Discord rot succeeds and keeps room rotation when the first state applicat
   process.env.DISCORD_COMMAND_PREFIX = '!';
   Math.random = () => 0;
   clients.set(account, { client });
-  const reacted = [];
   try {
     assert.equal(await handlePlayingDiscordCommand(client, {
       id: `rot-state-failure-command-${suffix}`, content: `!rot ${firstRoomId} ${secondRoomId}`,
       guild, channel: { id: `rot-state-failure-text-${suffix}`, guild }, author: { id: userId },
-      react: async (emoji) => reacted.push(emoji),
     }), true);
     assert.equal(guild.voiceStates.cache.get(userId).channelId, firstRoomId, 'the initial room move succeeded before state application failed');
     assert.ok([...rotations.values()].some((task) => (task.accounts || []).includes(account)), 'room rotation remains active even when optional state setup fails');
-    assert.ok([...stateCycles.values()].some((task) => (task.accounts || []).includes(account)), 'voice-state cycling does not control the rot reaction');
-    assert.deepEqual(reacted, ['⏳', '✅']);
+    assert.ok([...stateCycles.values()].some((task) => (task.accounts || []).includes(account)), 'the voice states do not decide the result of rot');
+    assert.deepEqual(resultsOf(`rot-state-failure-command-${suffix}`), [true]);
   } finally {
     removeAccountFromAutomationTasks(account);
     voiceSessions.delete(`${account}__${guildId}`);
@@ -2230,18 +2189,16 @@ test('Discord off succeeds when the gateway leave is deferred and queued for ret
   clients.set(account, { client });
   stateCycles.set(cycleId, cycle);
   voiceSessions.set(`${account}__${guildId}`, { name: account, guildId, channelId: roomId });
-  const reacted = [];
   try {
     assert.equal(await handlePlayingDiscordCommand(client, {
       id: `off-gateway-command-${suffix}`, content: '!off', author: { id: userId }, channel: {},
-      react: async (emoji) => reacted.push(emoji),
     }), true);
     assert.deepEqual(cycle.pausedAccounts, [account]);
     assert.equal(disconnects, 1);
     assert.equal(client.voice.connection, null);
     assert.equal(voiceSessions.has(`${account}__${guildId}`), false);
     assert.equal(pendingVoiceLeaves.get(`${account}__${guildId}`)?.channelId, roomId);
-    assert.deepEqual(reacted, ['⏳', '✅']);
+    assert.deepEqual(resultsOf(`off-gateway-command-${suffix}`), [true]);
   } finally {
     stateCycles.delete(cycleId);
     clients.delete(account);
@@ -2276,15 +2233,13 @@ test('Discord off queues a leave for a saved room even when no automation or Gat
   process.env.DISCORD_COMMAND_PREFIX = '!';
   clients.set(account, { client });
   voiceSessions.set(`${account}__${guildId}`, { name: account, guildId, channelId: roomId, selfMute: true });
-  const reacted = [];
   try {
     assert.equal(await handlePlayingDiscordCommand(client, {
       id: `off-saved-command-${suffix}`, content: '!off', author: { id: userId }, channel: {},
-      react: async (emoji) => reacted.push(emoji),
     }), true);
     assert.equal(voiceSessions.has(`${account}__${guildId}`), false);
     assert.equal(pendingVoiceLeaves.get(`${account}__${guildId}`)?.channelId, roomId);
-    assert.deepEqual(reacted, ['⏳', '✅']);
+    assert.deepEqual(resultsOf(`off-saved-command-${suffix}`), [true]);
   } finally {
     clients.delete(account);
     voiceSessions.delete(`${account}__${guildId}`);
@@ -2331,16 +2286,14 @@ test('Discord on does not cancel a queued off leave when the Gateway cannot conf
   stateCycles.set(cycleId, cycle);
   voiceSessions.set(`${account}__${guildId}`, { name: account, guildId, channelId: roomId });
   queuePendingVoiceLeave(account, guildId, roomId, { selfMute: false });
-  const reacted = [];
   try {
     const result = await handlePlayingDiscordCommand(client, {
       id: `on-gateway-command-${suffix}`, content: '!on', author: { id: userId }, channel: {},
-      react: async (emoji) => reacted.push(emoji),
     });
     assert.equal(result, true);
     assert.deepEqual(cycle.pausedAccounts, [account]);
     assert.equal(pendingVoiceLeaves.get(`${account}__${guildId}`)?.channelId, roomId);
-    assert.deepEqual(reacted, ['⏳', '❌']);
+    assert.deepEqual(resultsOf(`on-gateway-command-${suffix}`), [false]);
   } finally {
     stateCycles.delete(cycleId);
     clients.delete(account);
@@ -2369,14 +2322,12 @@ test('Discord on is a successful no-op when several rotation and state tasks are
   clients.set(account, { client });
   for (const task of rotationsForAccount) rotations.set(task.id, task);
   for (const task of cyclesForAccount) stateCycles.set(task.id, task);
-  const reacted = [];
   try {
     assert.equal(await handlePlayingDiscordCommand(client, {
       id: `on-multiple-active-command-${suffix}`, content: '!on', author: { id: client.user.id }, channel: {},
-      react: async (emoji) => reacted.push(emoji),
     }), true);
     assert.ok([...rotationsForAccount, ...cyclesForAccount].every((task) => task.pausedAccounts.length === 0));
-    assert.deepEqual(reacted, ['⏳', '✅']);
+    assert.deepEqual(resultsOf(`on-multiple-active-command-${suffix}`), [true]);
   } finally {
     for (const id of taskIds) rotations.delete(id);
     for (const id of cycleIds) stateCycles.delete(id);
@@ -2418,19 +2369,17 @@ test('Discord on waits for an in-flight room rotation before immediately resumin
   clients.set(account, { client });
   rotations.set(taskId, rotation);
   voiceSessions.set(`${account}__${guildId}`, { name: account, guildId, channelId: roomId, selfMute: false, selfDeaf: false });
-  const reacted = [];
   let completed = false;
   try {
     const command = handlePlayingDiscordCommand(client, {
       id: `on-running-command-${suffix}`, content: '!on', author: { id: userId }, channel: {},
-      react: async (emoji) => reacted.push(emoji),
     }).then((result) => { completed = true; return result; });
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(completed, false, 'on must wait rather than skip an active move');
     rotation.running = false;
     assert.equal(await command, true);
     assert.deepEqual(rotation.pausedAccounts, []);
-    assert.deepEqual(reacted, ['⏳', '✅']);
+    assert.deepEqual(resultsOf(`on-running-command-${suffix}`), [true]);
   } finally {
     rotations.delete(taskId);
     clients.delete(account);
@@ -2484,22 +2433,16 @@ test('timed room Discord commands require an allow-listed owner and duplicate me
   process.env.DISCORD_COMMAND_OWNERS = 'time-owner-regression';
   process.env.DISCORD_COMMAND_PREFIX = '';
   try {
-    const reactions = [];
-    const makeMessage = (id, authorId) => ({
-      id, content: 'time invalid', author: { id: authorId }, channel: {},
-      react: async (emoji) => reactions.push(emoji),
-    });
+    const makeMessage = (id, authorId) => ({ id, content: 'time invalid', author: { id: authorId }, channel: {} });
     const listener = { user: { id: 'connected-bot-account' } };
     assert.equal(await handlePlayingDiscordCommand(listener, makeMessage('time-nonowner', 'ordinary-user')), false);
-    assert.deepEqual(reactions, [], 'non-owner commands are ignored before reactions or state changes');
     assert.equal(await handlePlayingDiscordCommand(listener, makeMessage('time-owner', 'time-owner-regression')), true);
     assert.equal(await handlePlayingDiscordCommand(listener, makeMessage('time-owner', 'time-owner-regression')), false);
-    assert.deepEqual(reactions, ['⏳', '❌'], 'authorized owner input is processed, while malformed input is rejected and duplicate delivery is ignored');
+    assert.deepEqual(resultsOf('time-nonowner', 'time-owner'), [undefined, false], 'the text of a stranger is not listed, and malformed input of the owner is rejected');
     assert.ok(commandLogs.some((entry) => entry.event === 'received' && entry.messageId === 'time-nonowner'));
     assert.ok(commandLogs.some((entry) => entry.event === 'ignored' && entry.reason === 'owner_not_allowlisted'));
     assert.ok(commandLogs.some((entry) => entry.event === 'ignored' && entry.reason === 'duplicate_message'));
-    assert.ok(commandLogs.some((entry) => entry.event === 'reaction_added' && entry.emoji === '⏳'));
-    assert.ok(commandLogs.some((entry) => entry.event === 'execution_finished' && entry.accepted === false && entry.finalReactionAdded));
+    assert.ok(commandLogs.some((entry) => entry.event === 'execution_finished' && entry.accepted === false));
     assert.ok(commandLogs.every((entry) => !Object.hasOwn(entry, 'content')), 'diagnostic records omit message contents');
   } finally {
     for (const method of Object.keys(originalConsole)) console[method] = originalConsole[method];
@@ -2568,7 +2511,7 @@ test('timed room lock rejects conflicting voice changes and remains held through
   }
 });
 
-test('disconnect command requires the connected account itself and preserves it if destroy fails', async () => {
+test('disconnect removes the account that wrote it, also when its connection does not close cleanly', async () => {
   const previousPrefix = process.env.DISCORD_COMMAND_PREFIX;
   const account = `self-disconnect-regression-${Date.now()}`;
   let destroyCalls = 0;
@@ -2576,22 +2519,17 @@ test('disconnect command requires the connected account itself and preserves it 
     user: { id: `${account}-user` },
     destroy: async () => { destroyCalls += 1; throw new Error('simulated gateway close failure'); },
   };
-  const reactions = [];
   clients.set(account, { client });
   process.env.DISCORD_COMMAND_PREFIX = '';
-  const message = (id, authorId) => ({
-    id, content: 'disconnect', author: { id: authorId }, channel: {},
-    react: async (emoji) => { reactions.push(emoji); },
-  });
+  const message = (id, authorId) => ({ id, content: 'disconnect', author: { id: authorId }, channel: {} });
   try {
     assert.equal(await handlePlayingDiscordCommand(client, message(`${account}-other`, 'different-user')), false);
     assert.equal(clients.has(account), true, 'a different account must not disconnect this account');
-    assert.deepEqual(reactions, [], 'unauthorized attempts should not receive command reactions');
 
     assert.equal(await handlePlayingDiscordCommand(client, message(`${account}-self`, client.user.id)), true);
     assert.equal(destroyCalls, 1);
-    assert.equal(clients.get(account)?.client, client, 'failed destroy must not remove the live client from memory');
-    assert.deepEqual(reactions, ['⏳', '✅', '❌']);
+    assert.equal(clients.has(account), false, 'as with the button of the page');
+    assert.deepEqual(resultsOf(`${account}-other`, `${account}-self`), [undefined, true]);
   } finally {
     clients.delete(account);
     if (previousPrefix === undefined) delete process.env.DISCORD_COMMAND_PREFIX;
@@ -2782,35 +2720,6 @@ test('a refused credential of somebody else cannot remove or replace a live acco
   } finally {
     clients.delete(account);
     if (previous !== undefined) clients.set(account, previous);
-  }
-});
-
-test('a stalled processing reaction cannot block Discord command execution or the final reaction attempt', async () => {
-  const previousPrefix = process.env.DISCORD_COMMAND_PREFIX;
-  const previousChannel = process.env.DISCORD_COMMAND_CHANNEL_ID;
-  const savedClients = [...clients.entries()];
-  const account = `stalled-reaction-${Date.now()}`;
-  const client = { user: { id: `${account}-user` } };
-  const attempted = [];
-  clients.set(account, { client });
-  process.env.DISCORD_COMMAND_PREFIX = '!';
-  process.env.DISCORD_COMMAND_CHANNEL_ID = '';
-  const startedAt = Date.now();
-  try {
-    assert.equal(await handlePlayingDiscordCommand(client, {
-      id: `${account}-message`, content: '!off', author: { id: client.user.id }, channel: {},
-      react: async (emoji) => {
-        attempted.push(emoji);
-        if (emoji === '⏳') return new Promise(() => {});
-      },
-    }), true);
-    assert.ok(Date.now() - startedAt < 6000, 'a non-settling Discord reaction must time out');
-    assert.deepEqual(attempted, ['⏳', '✅']);
-  } finally {
-    clients.delete(account);
-    for (const [name, entry] of savedClients) clients.set(name, entry);
-    if (previousPrefix === undefined) delete process.env.DISCORD_COMMAND_PREFIX; else process.env.DISCORD_COMMAND_PREFIX = previousPrefix;
-    if (previousChannel === undefined) delete process.env.DISCORD_COMMAND_CHANNEL_ID; else process.env.DISCORD_COMMAND_CHANNEL_ID = previousChannel;
   }
 });
 

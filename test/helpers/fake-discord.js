@@ -32,7 +32,6 @@ class FakeDiscord {
     this.presences = new Map(); // user id -> the activities its connection shows to others
     this.voiceSockets = 0; // attempts to open the login library's voice socket
     this.voiceEndpoint = 'voice.invalid:443'; // where cameras and streams connect to, unless the user has its own `voiceEndpoint`
-    this.messages = new Map(); // id -> message, with the reactions the app added
     this.invites = new Map(); // code -> { guild, afterMs, flags }
     this.voiceTokens = new Map(); // token -> who may connect to a voice server with it
     this.counter = 0;
@@ -142,8 +141,7 @@ class FakeDiscord {
     const author = this.users.get(name);
     const guild = [...this.guilds.values()].find(({ channels }) => channels.some(({ id }) => id === channelId));
     const { user, ...member } = this.memberPayload(author);
-    const message = { id: String(900000000000000000n + BigInt(++this.counter)), content, reactions: [] };
-    this.messages.set(message.id, message);
+    const message = { id: String(900000000000000000n + BigInt(++this.counter)), content };
     for (const session of [...this.online.values()]) {
       if (!session.user.guilds.has(guild.id)) continue;
       this.dispatch(session, 'MESSAGE_CREATE', {
@@ -367,13 +365,6 @@ class FakeDiscord {
       const newMember = !user.guilds.has(guild.id);
       setTimeout(() => this.admit(user.username, guild.id), afterMs).unref();
       return json(200, { ...answer, new_member: newMember, show_verification_form: guild.admission === 'rules' });
-    }
-    const [, messageId, emoji] = endpoint.match(/^\/channels\/\d+\/messages\/(\d+)\/reactions\/([^/]+)\/@me$/) || [];
-    if (this.messages.has(messageId)) {
-      const { reactions } = this.messages.get(messageId);
-      if (method === 'PUT') reactions.push(decodeURIComponent(emoji));
-      else reactions.splice(reactions.indexOf(decodeURIComponent(emoji)), 1);
-      return new Response(null, { status: 204 });
     }
     const [, guildId, topic] = endpoint.match(/^\/guilds\/(\d+)\/(.+)$/) || [];
     const guild = this.guilds.get(guildId);

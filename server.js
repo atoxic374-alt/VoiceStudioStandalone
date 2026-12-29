@@ -112,10 +112,8 @@ const { loadStreamingLibrary, transportProblem, openGoLive, PictureSender } = re
 // writes in the same instant. The same length every time; nothing is randomized.
 // STEP_PAUSE_SCALE=0 skips the waiting; the test helper sets it. Read at each call.
 function stepPauseScale() { return Math.max(0, Number(process.env.STEP_PAUSE_SCALE ?? 1) || 0); }
-async function applyStepPause(accountKey, kind, fallbackMs, isStillValid = () => true) {
-  if (!isStillValid()) return false;
+async function applyStepPause(accountKey, kind, fallbackMs) {
   await new Promise((resolve) => setTimeout(resolve, Math.max(150, Number(fallbackMs) || 600) * stepPauseScale()));
-  return isStillValid();
 }
 
 // Every file of the page counts, also one that is added later.
@@ -1739,97 +1737,6 @@ function logPlayingCommand(event, details = {}, level = 'info') {
   else if (level === 'warn') console.warn(line);
   else console.log(line);
 }
-const REACTION_HELPERS_TRIED = 2; // the second only when Discord does not allow the first
-const HELPED_REACTIONS_PER_MINUTE = 10; // of all accounts together; the page shows every result anyway
-const helpedReactionTimes = [];
-/**
- * Connected accounts that may react to a message of this channel in place of the account
- * with this client. Read from what the Gateway already told; nothing is asked from Discord.
- */
-function reactionHelpers(channelId, client) {
-  return [...clients].filter(([, entry]) => {
-    if (entry.client === client || requestsArePaused(entry) || entry.noReactionsIn?.has(String(channelId))) return false;
-    const channel = entry.client?.channels?.cache?.get?.(String(channelId || ''));
-    if (typeof channel?.messages?.react !== 'function') return false;
-    // A private conversation has no permissions.
-    return typeof channel.permissionsFor !== 'function' || !!channel.permissionsFor(entry.client.user)?.has(['VIEW_CHANNEL', 'READ_MESSAGE_HISTORY', 'ADD_REACTIONS']);
-  }).slice(0, REACTION_HELPERS_TRIED);
-}
-/**
- * Discord refuses the requests of the account that wrote the command, so its reaction
- * cannot be set with its token. Another account of the owner that is in the same
- * channel sets it, so that the result of the command is still seen. Only the result: that
- * is one request for a command, where "⏳" would make three of it.
- */
-async function reactWithAnotherAccount(message, emoji, command, messageKey) {
-  if (emoji === '⏳') return false;
-  const { channelId, id: messageId } = message;
-  const unavailable = (reason) => {
-    logPlayingCommand('reaction_unavailable', { command, emoji, messageId: messageKey || null, reason: `Discord refuses the token of this account, and ${reason}` }, 'warn');
-    return false;
-  };
-  for (const [name, entry] of reactionHelpers(channelId, message.client)) {
-    const { client } = entry;
-    while (helpedReactionTimes[0] < Date.now() - 60_000) helpedReactionTimes.shift();
-    if (helpedReactionTimes.length >= HELPED_REACTIONS_PER_MINUTE) return unavailable('other accounts reacted often enough in this minute');
-    helpedReactionTimes.push(Date.now());
-    try {
-      await withTimeout(client.channels.cache.get(String(channelId)).messages.react(messageId, emoji), 2500, 'Discord reaction request timed out');
-      logPlayingCommand('reaction_added', { command, emoji, messageId: messageKey || null, helper: name });
-      const remove = () => client.api.channels(channelId).messages(messageId).reactions(encodeURIComponent(emoji), '@me').delete();
-      return { users: { remove } };
-    } catch (error) {
-      const status = Number(error?.httpStatus || error?.status || 0);
-      logPlayingCommand('reaction_failed', { command, emoji, messageId: messageKey || null, helper: name, status: status || null, error: redact(error?.message || error).slice(0, 500) }, 'warn');
-      // Not asked again in this channel while it stays connected.
-      if (status === 403) (entry.noReactionsIn ||= new Set()).add(String(channelId));
-      // Anything else is the same for every account (a limit, an outage, a deleted
-      // message), or the reaction may still arrive: a second account would only add to it.
-      if (![401, 403].includes(status)) return unavailable('Discord did not take the reaction of another one');
-    }
-  }
-  return unavailable('no other connected account can react here');
-}
-async function reactToPlayingCommand(message, emoji, command, messageKey) {
-  if (typeof message?.react !== 'function') {
-    logPlayingCommand('reaction_unavailable', { command, emoji, messageId: messageKey || null, reason: 'message.react is not a function' }, 'warn');
-    console.warn(`[playing-command] cannot add ${emoji}: Discord message has no react() method command=${command} message=${messageKey || 'unknown'}`);
-    return false;
-  }
-  const writer = message.client && [...clients.values()].find((entry) => entry.client === message.client);
-  if (requestsArePaused(writer)) return reactWithAnotherAccount(message, emoji, command, messageKey);
-  const transientCodes = new Set(['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'ECONNREFUSED', 'UND_ERR_SOCKET']);
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
-    try {
-      const reaction = await withTimeout(
-        Promise.resolve().then(() => message.react(emoji)),
-        2500,
-        'Discord reaction request timed out',
-      );
-      logPlayingCommand('reaction_added', { command, emoji, messageId: messageKey || null, attempt });
-      return reaction || true;
-    } catch (error) {
-      if (error?.message === 'Discord reaction request timed out') error.code = 'REACTION_TIMEOUT';
-      const code = String(error?.code || error?.cause?.code || '');
-      const status = Number(error?.status || error?.statusCode || error?.httpStatus || 0);
-      const retryable = code !== 'REACTION_TIMEOUT' && (transientCodes.has(code) || status === 429 || status >= 500);
-      logPlayingCommand('reaction_failed', {
-        command, emoji, messageId: messageKey || null, attempt,
-        retryable, code: code || null, status: status || null,
-        error: redact(error?.message || error).slice(0, 500),
-      }, retryable && attempt < 3 ? 'warn' : 'error');
-      if (status === 401 && message.client) return reactWithAnotherAccount(message, emoji, command, messageKey);
-      if (!retryable || attempt === 3) {
-        console.warn(`[playing-command] unable to add ${emoji} command=${command} message=${messageKey || 'unknown'} attempts=${attempt}:`, redact(error?.message || error));
-        return false;
-      }
-      const delay = attempt * 300;
-      console.warn(`[playing-command] transient reaction error; retry ${attempt + 1}/3 command=${command}:`, redact(error?.message || error));
-      await new Promise((resolve) => setTimeout(resolve, delay));
-    }
-  }
-  return false;
-}
 const handledPlayingCommands = new Set();
 const channelMismatchLogs = new Map();
 const ownerMismatchLogs = new Map();
@@ -2255,19 +2162,17 @@ function createRotationTask({ channels, randomOrder = false, ...options }) {
 function createStateCycleTask({ states, randomOrder = true, ...options }) {
   return createTask('cycle', { ...options, states, randomOrder: randomOrder !== false, accountStateIdx: {}, accountPendingStateIdx: {}, stateHistory: {} });
 }
-// beforeStep(name, isStillValid) may delay a scheduled step or, by resolving to
-// false, skip it. It never runs before the first step of a task.
-function attachRotationRunner(task, { beforeStep = null } = {}) {
+function attachRotationRunner(task) {
   task.scheduleNext = () => scheduleRotationTask(task);
   task.runTick = async () => {
     if (task.active === false || task.running || task.addingAccounts) return;
     const dueAccounts = dueRotationAccounts(task);
     if (!dueAccounts.length) { scheduleRotationTask(task); return; }
     task.currentIdx = (Number(task.currentIdx || 0) + 1) % task.channels.length;
-    await runRotationStep(task, dueAccounts, { beforeStep });
+    await runRotationStep(task, dueAccounts);
   };
 }
-async function runRotationStep(task, accounts, { beforeStep = null, event = 'task.completed', byHand = false } = {}) {
+async function runRotationStep(task, accounts, { event = 'task.completed', byHand = false } = {}) {
   const runToken = Number(task.runToken || 0);
   const isCurrent = () => task.active !== false && Number(task.runToken || 0) === runToken;
   const canMove = (name) => isCurrent() && (task.accounts || []).includes(name) && !rotationAccountPaused(task, name);
@@ -2281,7 +2186,7 @@ async function runRotationStep(task, accounts, { beforeStep = null, event = 'tas
     results = await mapWithConcurrency(accounts, AUTOMATION_CONCURRENCY, async (name, index) => {
       let result = skipped(name);
       try {
-        if (canMove(name) && (!beforeStep || await beforeStep(name, () => canMove(name)))) {
+        if (canMove(name)) {
           result = await moveRotationAccount(name, task, rotationPreferredChannel(name, task, index, randomTargets?.get(name)), { runToken, byHand });
         }
       } catch (error) { result = { name, ok: false, error: error?.message || String(error) }; }
@@ -2303,7 +2208,7 @@ async function runRotationStep(task, accounts, { beforeStep = null, event = 'tas
   }
   return results;
 }
-function attachStateCycleRunner(task, { beforeStep = null } = {}) {
+function attachStateCycleRunner(task) {
   task.scheduleNext = () => {
     clearTimeout(task.timer);
     task.timer = null;
@@ -2312,10 +2217,10 @@ function attachStateCycleRunner(task, { beforeStep = null } = {}) {
   task.runTick = async () => {
     if (task.active === false) return;
     if (task.running || task.addingAccounts || Number(task.nextAt) > Date.now()) { task.scheduleNext(); return; }
-    await runStateCycleStep(task, { beforeStep });
+    await runStateCycleStep(task);
   };
 }
-async function runStateCycleStep(task, { beforeStep = null, worker = advanceStateCycleAccount, event = 'task.completed', byHand = false } = {}) {
+async function runStateCycleStep(task, { worker = advanceStateCycleAccount, event = 'task.completed', byHand = false } = {}) {
   const runToken = Number(task.runToken || 0);
   const isCurrent = () => task.active !== false && Number(task.runToken || 0) === runToken;
   const canApply = (name) => isCurrent() && (task.accounts || []).includes(name) && !rotationAccountPaused(task, name);
@@ -2327,7 +2232,7 @@ async function runStateCycleStep(task, { beforeStep = null, worker = advanceStat
     results = await mapWithConcurrency(accounts, AUTOMATION_CONCURRENCY, async (name) => {
       let result = skipped(name);
       try {
-        if (canApply(name) && (!beforeStep || await beforeStep(name, () => canApply(name)))) {
+        if (canApply(name)) {
           if (task.manualHolds) delete task.manualHolds[name];
           result = await worker(task, name, runToken, { byHand });
         }
@@ -2501,24 +2406,13 @@ function forgetRoomBeforeOff(name, guildId) {
   if (roomsBeforeOff.delete(String(getClient(name)?.user?.id || ''))) persistAutomationTasks();
 }
 async function turnAccountOff(name, client) {
-  const tasks = automationTasksForAccount(name);
-  for (const task of tasks) setRotationAccountPaused(task, name, true);
-  const stillOff = await applyStepPause(
-    name,
-    'offStep',
-    500,
-    () => tasks.every((task) => task.active === false || rotationAccountPaused(task, name))
-  );
-  if (!stillOff) return { ok: false, error: 'The automation of this account was resumed before it left its room' };
-  const results = await Promise.all(voiceGuildIds(name).map((guildId) => requestVoiceLeave(name, guildId)));
+  for (const task of automationTasksForAccount(name)) setRotationAccountPaused(task, name, true);
+  const left = await leaveCurrentVoiceRoom(name);
   // A second `off` finds no room; the one from the first stays saved.
-  const room = results.find((result) => result.channelId);
-  if (room) roomsBeforeOff.set(String(client.user.id), { guildId: String(room.guildId), channelId: String(room.channelId), voiceState: room.voiceState });
+  if (left.channelId) roomsBeforeOff.set(String(client.user.id), { guildId: String(left.guildId), channelId: String(left.channelId), voiceState: left.voiceState });
   persistAutomationTasks();
-  const failed = results.find((result) => !result.ok);
-  if (failed) return { ok: false, error: failed.error || 'Discord did not confirm leaving the voice room' };
   // While the Gateway reconnects the leave is queued. The command is accepted.
-  return { ok: true, queued: results.some((result) => result.deferred) };
+  return left.ok ? { ok: true, queued: left.deferred === true } : { ok: false, error: left.error || 'Discord did not confirm leaving the voice room' };
 }
 async function turnAccountOn(name, client) {
   const rotationTasks = rotationTasksForAccount(name);
@@ -2540,15 +2434,6 @@ async function turnAccountOn(name, client) {
   // An account that was taken out of its rotation's rooms goes back there at once too.
   const resumesRotation = !!rotation && (paused.includes(rotation) || !current);
   if (resumesRotation && !await waitForRotationIdle(rotation)) return { ok: false, error: 'The room rotation did not finish its current move in time; send on again' };
-  if (rotation ? resumesRotation : paused.length > 0) {
-    const canResume = await applyStepPause(
-      name,
-      'onStep',
-      750,
-      () => !timedRoomAccountLocked(name) && (rotation ? [rotation] : tasks).some((task) => task.active !== false)
-    );
-    if (!canResume) return { ok: false, error: 'The automation of this account changed before it was resumed' };
-  }
   // The state cycle continues first, so that entering the room applies its state.
   for (const task of paused) if (task !== rotation) setRotationAccountPaused(task, name, false);
   const flags = { selfMute: !!saved?.voiceState?.selfMute, selfDeaf: !!saved?.voiceState?.selfDeaf };
@@ -2595,25 +2480,20 @@ function parseRotationChannelIds(value) {
   if (ids.length < 2) return { ok: false, error: 'يلزم معرفا روم صوتي مختلفان على الأقل' };
   return { ok: true, ids };
 }
-async function startDiscordAccountRotation(client, message, account, rawIds) {
+/** `rot`: the page's two start buttons, one for the rooms and one for the voice states. */
+async function startRotationWithStates(message, account, rawIds) {
   const parsed = parseRotationChannelIds(rawIds);
   if (!parsed.ok) return parsed;
   const guildId = String(message.guild?.id || message.channel?.guild?.id || '');
   if (!guildId) return { ok: false, error: 'أرسل الأمر داخل السيرفر الذي يحتوي الرومات' };
-  const guild = client?.guilds?.cache?.get?.(guildId);
-  if (!guild) return { ok: false, error: 'الحساب الذي أرسل الأمر غير موجود في هذا السيرفر' };
-  for (const channelId of parsed.ids) {
-    // A room that is full now can have a free place at its turn.
-    const target = validateTarget(client, guildId, channelId, { ignoreCapacity: true });
-    if (!target.ok) return { ok: false, error: `الروم ${channelId}: ${target.error}` };
-  }
-  const rooms = parsed.ids;
-  // Each account owns at most one room task and one state task globally. Remove
-  // stale memberships first so command repetition cannot accumulate timers.
-  removeAccountFromAutomationTasks(account);
-  const rotation = createRotationTask({ accounts: [account], guildId, guildName: guild.name, channels: rooms, intervalMs: 15 * 60 * 1000 });
-  const cycle = createStateCycleTask({
-    accounts: [account], guildId, guildName: guild.name, intervalMs: 10 * 60 * 1000,
+  const rotation = startRotation({ accounts: [account], guildId, channels: parsed.ids, intervalMs: 15 * 60_000, replaces: ['rotation', 'cycle'] });
+  if (!rotation.ok) return rotation;
+  // A voice state needs a room. As on the page, both tasks go on when the account cannot
+  // enter one now: their next steps try again, and the reason is shown.
+  const [entered] = await rotation.firstStep;
+  // Somebody can have stopped the rotation on the page meanwhile.
+  if (!taskIsGone(rotation.task)) startStateCycle({
+    accounts: [account], guildId, intervalMs: 10 * 60_000,
     states: [
       { selfMute: false, selfDeaf: false, selfVideo: false, selfStream: false },
       { selfMute: true, selfDeaf: false, selfVideo: false, selfStream: false },
@@ -2621,92 +2501,14 @@ async function startDiscordAccountRotation(client, message, account, rawIds) {
       { selfMute: false, selfDeaf: false, selfVideo: false, selfStream: true },
     ],
   });
-  attachRotationRunner(rotation, { beforeStep: (name, isStillValid) => applyStepPause(name, 'rotStep', 1100, isStillValid) });
-  attachStateCycleRunner(cycle, { beforeStep: (name, isStillValid) => applyStepPause(name, 'rotStep', 950, isStillValid) });
-  const isRotationCurrent = () => rotations.get(rotation.id) === rotation;
-  const isCycleCurrent = () => stateCycles.get(cycle.id) === cycle;
-  const abandonIfSuperseded = () => {
-    // A UI task replaces only its own type. Continue initializing the still-live
-    // half of a rot pair; abort only when neither task remains current.
-    if (isRotationCurrent() || isCycleCurrent()) return false;
-    removeAccountFromAutomationTasks(account, ['rotation', 'cycle'], [rotation.id, cycle.id]);
-    return true;
-  };
-  rotations.set(rotation.id, rotation);
-  persistAutomationTasks();
-  emitLive('task.started', { id: rotation.id, taskType: 'rotation', accounts: [account], guildId, channels: rooms });
-  try {
-    const canProceedFirstMove = await applyStepPause(
-      account,
-      'rotStep',
-      1200,
-      () => !abandonIfSuperseded() && isRotationCurrent()
-    );
-    if (!canProceedFirstMove) {
-      return { ok: false, error: 'تم استبدال هذه المهمة بأمر rot أحدث' };
-    }
-    let roomResult = await moveRotationAccount(account, rotation, rotationPreferredChannel(account, rotation, 0), { byHand: true });
-    if (abandonIfSuperseded()) return { ok: false, error: 'تم استبدال هذه المهمة بأمر rot أحدث' };
-    // If off/on crossed the first move, retry once when the account is now
-    // resumed; if it is still paused, preserve the task rather than deleting it.
-    if (roomResult.skipped && !rotationAccountPaused(rotation, account)) {
-      roomResult = await moveRotationAccount(account, rotation, rotationPreferredChannel(account, rotation, 0), { byHand: true });
-      if (abandonIfSuperseded()) return { ok: false, error: 'تم استبدال هذه المهمة بأمر rot أحدث' };
-    }
-    const roomPaused = rotationAccountPaused(rotation, account);
-    if ((!roomResult.ok || roomResult.skipped) && !roomPaused) throw new Error(roomResult.error || 'تعذر دخول أول روم في التدوير');
-    if (!roomPaused) {
-      const confirmedChannelId = voiceSessions.get(sessionKey(account, guildId))?.channelId;
-      if (!roomResult.channelId || String(confirmedChannelId || '') !== String(roomResult.channelId)) {
-        throw new Error('لم يتم تأكيد دخول الحساب إلى أول روم؛ لم تبدأ دورة الحالات');
-      }
-      logMediaEvent('info', 'automation.discord_rot_room_confirmed', { account, guildId, channelId: roomResult.channelId });
-    }
-    if (roomPaused) roomResult = { name: account, ok: true, skipped: true, paused: true, channelId: rotation.accountTargets?.[account] || null };
-    if (!isCycleCurrent()) {
-      const competingCycle = [...stateCycles.values()].some((task) => task.active !== false && (task.accounts || []).includes(account));
-      if (!competingCycle) {
-        if (roomPaused) {
-          cycle.pausedAccounts = [account];
-          cycle.accountPauseState = { [account]: true };
-        }
-        stateCycles.set(cycle.id, cycle);
-        persistAutomationTasks();
-        emitLive('task.started', { id: cycle.id, taskType: 'cycle', accounts: [account], guildId });
-      }
-    }
-    if (isRotationCurrent()) {
-      recordTaskResult(rotation, roomResult);
-      rotation.initializing = false;
-      rotation.running = false;
-      if (!rotationAccountPaused(rotation, account)) rotation.accountNextAt[account] = Date.now() + rotation.intervalMs;
-      syncRotationTaskNextAt(rotation);
-      rotation.scheduleNext();
-      persistAutomationTasks();
-      emitLive('task.initialized', { id: rotation.id, taskType: 'rotation', nextAt: rotation.nextAt, results: rotation.lastResults });
-    }
-    // Entering the room decides the result of rot. The first voice state runs in
-    // the background, so a slow camera start cannot turn a joined room into ❌.
-    if (isCycleCurrent()) {
-      runStateCycleStep(cycle, { event: 'task.initialized' })
-        .then((results) => {
-          const failed = results.find((item) => !item.ok);
-          if (failed) logMediaEvent('warn', 'automation.discord_rot_initial_state_failed', { account, guildId, rotationId: rotation.id, stateCycleId: cycle.id, error: failed.error || 'Initial voice state was not confirmed' });
-        })
-        .catch((error) => logMediaEvent('warn', 'automation.discord_rot_initial_state_failed', { account, guildId, rotationId: rotation.id, stateCycleId: cycle.id, error: error?.message || String(error) }));
-    }
-    const roomJoinConfirmed = !roomPaused && roomResult.ok && !!roomResult.channelId
-      && String(voiceSessions.get(sessionKey(account, guildId))?.channelId || '') === String(roomResult.channelId);
-    const initialSetupOk = isRotationCurrent() && roomJoinConfirmed;
-    return { ok: initialSetupOk, error: initialSetupOk ? undefined : 'تعذر تأكيد دخول الحساب وبدء تدوير الرومات', rotationId: isRotationCurrent() ? rotation.id : undefined, stateCycleId: isCycleCurrent() ? cycle.id : undefined, channels: rooms };
-  } catch (error) {
-    removeAccountFromAutomationTasks(account, ['rotation', 'cycle'], [rotation.id, cycle.id]);
-    logMediaEvent('error', 'automation.discord_rot_setup_failed', { account, guildId, error: error.message });
-    return { ok: false, error: error.message || 'تعذر إنشاء التدوير' };
-  }
+  return { ok: true, skipped: entered.ok ? [] : [entered] };
 }
 
-// Discord only shows ✅ or ❌. The reason is kept here for the dashboard.
+// ---------------------------------------------------------------------------
+// The commands that are written in Discord are shortcuts for buttons of the page: each
+// one calls the functions of its button and nothing else. For the command itself nothing
+// is sent to Discord, no reaction and no answer. What became of it is shown on the page.
+// ---------------------------------------------------------------------------
 const recentCommands = [];
 function commandStarted(messageId, command, account = null) {
   const record = { id: crypto.randomUUID(), messageId, at: Date.now(), command: redact(command).slice(0, 180), account, running: true, ok: false, ignored: false, error: null, skipped: [] };
@@ -2739,24 +2541,26 @@ function commandSettings() {
   };
 }
 async function runDiscordCommand(command, { client, message, account }) {
+  // It can have been removed or linked anew while the command waited for its turn.
+  if (account && clients.get(account)?.client !== client) return { ok: false, error: 'Account is not connected' };
   if (/^time(?:\s|$)/.test(command)) return startTimedRoomOverride(client, message, parseTimedRoomCommand(command));
   if (command === 'start') return startAllPlayingSessions().results.length ? { ok: true } : { ok: false, error: 'No Playing setup is saved yet' };
   if (command === 'stop') { stopAllPlayingSessions(); return { ok: true }; }
+  if (command === 'disconnect') return removeAccountForGood(account, 'discord-self-command');
   const conflict = timedRoomConflict([account]);
   if (conflict) return { ok: false, error: conflict };
   if (command === 'off') return turnAccountOff(account, client);
   if (command === 'on') return turnAccountOn(account, client);
-  return startDiscordAccountRotation(client, message, account, command.replace(/^rot\s*/, ''));
+  return startRotationWithStates(message, account, command.replace(/^rot\s*/, ''));
 }
 
 async function handlePlayingDiscordCommand(client, message) {
   const command = playingCommandText(message);
   const isRotationCommand = command === 'on' || command === 'off';
   const isRotationSetupCommand = /^rot(?:\s|$)/.test(command);
-  const isSelfDisconnectCommand = command === 'disconnect';
   const isTimedRoomCommand = /^time(?:\s|$)/.test(command);
   const isPlayingCommand = command === 'start' || command === 'stop';
-  const isSelfAutomationCommand = isRotationCommand || isRotationSetupCommand || isSelfDisconnectCommand;
+  const isSelfAutomationCommand = isRotationCommand || isRotationSetupCommand || command === 'disconnect';
   const isOwnerCommand = isPlayingCommand || isTimedRoomCommand;
   const isCommandCandidate = isOwnerCommand || isSelfAutomationCommand;
   if (!isCommandCandidate) return false;
@@ -2832,14 +2636,6 @@ async function handlePlayingDiscordCommand(client, message) {
     if (handledPlayingCommands.size > 1000) handledPlayingCommands.delete(handledPlayingCommands.values().next().value);
   }
   const record = commandStarted(messageKey, command, rotationAccount || connectedAccountName(authorId));
-  // Acknowledge before waiting behind another command or UI automation start. A
-  // reaction that takes long does not hold the command back.
-  const processingReaction = reactToPlayingCommand(message, '⏳', command, messageKey);
-  const removeReaction = async (reaction) => {
-    if (typeof reaction?.users?.remove !== 'function') return;
-    try { await reaction.users.remove(client.user); }
-    catch (error) { logPlayingCommand('reaction_remove_failed', { ...commandContext, account: rotationAccount, error: redact(error?.message || error).slice(0, 500) }, 'warn'); }
-  };
   const executionStartedAt = Date.now();
   let releaseCommandLock = () => {};
   let result = { ok: false, error: 'The command failed unexpectedly' };
@@ -2848,27 +2644,15 @@ async function handlePlayingDiscordCommand(client, message) {
     else if (isSelfAutomationCommand) releaseCommandLock = await acquireAutomationCommandLock(rotationAccount);
     logPlayingCommand('execution_started', { ...commandContext, account: rotationAccount });
     try {
-      // The account cannot react any more once it is disconnected.
-      result = isSelfDisconnectCommand ? { ok: true } : await runDiscordCommand(command, { client, message, account: rotationAccount });
+      result = await runDiscordCommand(command, { client, message, account: rotationAccount });
     } catch (error) {
       result = { ok: false, error: redact(error?.message || error).slice(0, 500) || 'The command failed unexpectedly' };
       logPlayingCommand('execution_error', { ...commandContext, account: rotationAccount, error: result.error }, 'error');
     }
-    await removeReaction(await processingReaction);
-    let finalReaction = await reactToPlayingCommand(message, result.ok ? '✅' : '❌', command, messageKey);
-    if (result.ok && result.skipped?.length) await reactToPlayingCommand(message, '⚠️', command, messageKey);
-    if (isSelfDisconnectCommand) {
-      try { result = await disconnectAccountFromSelfCommand(rotationAccount, authorId); }
-      catch (error) { result = { ok: false, error: redact(error?.message || error).slice(0, 500) }; }
-      if (!result.ok) {
-        await removeReaction(finalReaction);
-        finalReaction = await reactToPlayingCommand(message, '❌', command, messageKey);
-      }
-    }
     logPlayingCommand('execution_finished', {
       ...commandContext, account: rotationAccount, accepted: !!result.ok,
-      finalReactionAdded: !!finalReaction,
       reason: result.ok ? 'completed' : result.error || 'rejected',
+      ...(result.skipped?.length ? { skipped: result.skipped.map(({ name, error }) => ({ name, error })) } : {}),
       durationMs: Date.now() - executionStartedAt,
     }, result.ok ? 'info' : 'warn');
     return true;
@@ -7440,40 +7224,21 @@ app.post('/api/discord/reconnect', async (req, res) => {
   catch (error) { return fail(res, error, 400); }
   finally { releaseAccountConnectSlots(reserved); release(); }
 });
-async function disconnectAccountFromSelfCommand(name, requesterId) {
-  const accountName = String(name || '');
-  const entry = clients.get(accountName);
-  const accountId = String(entry?.client?.user?.id || '');
-  const matchingAccounts = [...clients.entries()].filter(([, candidate]) => String(candidate?.client?.user?.id || '') === String(requesterId || ''));
-  if (!entry?.client || !requesterId || accountId !== String(requesterId) || matchingAccounts.length !== 1) {
-    return { ok: false, error: 'disconnect is allowed only from the uniquely connected account itself' };
-  }
-  if (timedRoomAccountLocked(accountName)) {
-    const restored = await finishTimedRoomOverride('account-self-disconnect');
-    logPlayingCommand('self_disconnect_ended_timed_override', {
-      account: accountName, ok: !!restored?.ok, failures: restored?.skipped?.length || 0,
-    }, restored?.ok ? 'info' : 'warn');
-  }
-  if (typeof entry.client.destroy !== 'function') {
-    return { ok: false, error: 'Could not close this account connection: destroy is unavailable' };
-  }
+/**
+ * Removes an account for good, from the page and from everything that is saved: the page
+ * does it for the chosen accounts, `disconnect` for the one that wrote it. The account
+ * itself stays as it is on Discord: this only closes the connection.
+ */
+function removeAccountForGood(name, source) {
+  if (!clients.has(name) && !savedAccountRecords.has(name)) return { name, ok: false, error: 'This account is not saved on the server' };
   try {
-    await entry.client.destroy();
-    if (entry.client.ws && entry.client.ws.destroyed !== true) {
-      throw new Error('Discord WebSocket did not confirm destruction');
-    }
-  }
-  catch (error) {
-    const message = redact(error?.message || error).slice(0, 500);
-    logPlayingCommand('self_disconnect_destroy_failed', { account: accountName, accountId, error: message }, 'error');
-    return { ok: false, error: `Could not close this account connection: ${message}` };
-  }
-  removeAccount(accountName, 'discord-self-command');
-  logPlayingCommand('account_self_disconnected', { account: accountName, accountId, source: 'discord-command' });
-  return { ok: true, name: accountName };
+    const client = clients.get(name)?.client;
+    removeAccount(name, source);
+    Promise.resolve(client?.destroy?.()).catch(() => {});
+    console.log(`[accounts] removed ${name}: ${source === 'dashboard' ? 'chosen by the owner in the page' : 'by its own command "disconnect"'}`);
+    return { name, ok: true };
+  } catch (error) { return { name, ok: false, error: redact(error?.message || error) }; }
 }
-// For good, from the page and from everything that is saved. The accounts themselves stay
-// as they are on Discord: this only closes the connection.
 app.post('/api/accounts/removal/open', (req, res) => {
   if (openByPassword(req, res, REMOVAL_COOKIE)) ok(res, { openForMs: PASSWORD_OPEN_MS });
 });
@@ -7482,16 +7247,7 @@ app.post('/api/accounts/removal', (req, res) => {
   if (!isOpenByPassword(req, REMOVAL_COOKIE)) return fail(res, new Error('Enter the password for removing accounts first'), 403);
   const names = cleanAccounts(req.body?.accounts);
   if (!names.length) return fail(res, new Error('حدد حساباً واحداً على الأقل'), 400);
-  const results = names.map((name) => {
-    if (!clients.has(name) && !savedAccountRecords.has(name)) return { name, ok: false, error: 'This account is not saved on the server' };
-    try {
-      const client = clients.get(name)?.client;
-      removeAccount(name, 'dashboard');
-      Promise.resolve(client?.destroy?.()).catch(() => {});
-      console.log(`[accounts] removed ${name}: chosen by the owner in the page`);
-      return { name, ok: true };
-    } catch (error) { return { name, ok: false, error: redact(error?.message || error) }; }
-  });
+  const results = names.map((name) => removeAccountForGood(name, 'dashboard'));
   // Otherwise the next start would bring them back.
   return ok(res, { results, summary: summary(results), saved: persistConnectedAccounts() });
 });
@@ -7861,6 +7617,33 @@ function otherServerTaskConflict(accounts, guildId, type) {
   if (!names.length) return null;
   return `الحسابات ${names.join(', ')} عليها ${type === 'rotation' ? 'تدوير حالات' : 'تدوير رومات'} في سيرفر آخر؛ أوقفه أولًا`;
 }
+/**
+ * The page's button and `rot` start a rotation here, with the accounts locked. It ends the
+ * tasks of the kinds in `replaces` for these accounts. `firstStep` resolves to one result
+ * for each account once it has entered its first room or could not.
+ */
+function startRotation({ accounts, guildId, guildName, channels, intervalMs, randomOrder, replaces = ['rotation'] }) {
+  const conflict = timedRoomConflict(accounts, guildId)
+    || (replaces.includes('cycle') ? null : otherServerTaskConflict(accounts, guildId, 'rotation'));
+  if (conflict) return { ok: false, status: 409, error: conflict };
+  const targetFailures = validateRotationTargetsForAccounts(accounts, guildId, channels);
+  if (targetFailures.length) {
+    const details = targetFailures.map((item) => `${item.name}${item.channelId ? ` (${item.channelId})` : ''}: ${item.error}`).join(' | ');
+    return { ok: false, status: 400, error: `Rotation was not started because selected accounts cannot access every target: ${details}`, results: targetFailures };
+  }
+  // A replacement takes over only these accounts; peers in their existing task
+  // stay enrolled. The new task is registered before any voice work starts, so
+  // two starts can never overlap.
+  for (const name of accounts) removeAccountFromAutomationTasks(name, replaces);
+  const task = createRotationTask({ accounts, guildId, guildName, channels, intervalMs, randomOrder });
+  attachRotationRunner(task);
+  rotations.set(task.id, task);
+  persistAutomationTasks();
+  emitLive('task.started', { id: task.id, taskType: 'rotation', initializing: true, accounts: task.accounts });
+  const firstStep = runRotationStep(task, [...task.accounts], { event: 'task.initialized', byHand: true });
+  firstStep.catch((error) => logMediaEvent('error', 'automation.rotation_initialization_failed', { id: task.id, guildId, error: error?.message || String(error) }));
+  return { ok: true, task, firstStep };
+}
 app.post('/api/voice/rotation/start', async (req, res) => {
   const accounts = cleanAccounts(req.body?.accounts);
   const channels = cleanChannelIds(req.body?.channelIds);
@@ -7868,29 +7651,13 @@ app.post('/api/voice/rotation/start', async (req, res) => {
   if (!accounts.length || !guildId || channels.length < 2) return fail(res, new Error('At least two channels and one account are required'), 400);
   const releaseCommandLocks = await acquireAutomationCommandLocks(accounts);
   try {
-    const conflict = timedRoomConflict(accounts, guildId) || otherServerTaskConflict(accounts, guildId, 'rotation');
-    if (conflict) return fail(res, new Error(conflict), 409);
-    const targetFailures = validateRotationTargetsForAccounts(accounts, guildId, channels);
-    if (targetFailures.length) {
-      const details = targetFailures.map((item) => `${item.name}${item.channelId ? ` (${item.channelId})` : ''}: ${item.error}`).join(' | ');
-      return fail(res, new Error(`Rotation was not started because selected accounts cannot access every target: ${details}`), 400, { results: targetFailures });
-    }
-    // A replacement takes over only these accounts; peers in their existing task
-    // stay enrolled. The new task is registered before any voice work starts, so
-    // two starts can never overlap.
-    for (const name of accounts) removeAccountFromAutomationTasks(name, ['rotation']);
-    const task = createRotationTask({
+    const { task, ...started } = startRotation({
       accounts, guildId, guildName: req.body?.guildName, channels,
-      intervalMs: taskIntervalMs(req.body?.intervalMs, 60_000), randomOrder: req.body?.randomOrder === true,
+      intervalMs: taskIntervalMs(req.body?.intervalMs, 60_000), randomOrder: req.body?.randomOrder,
     });
-    attachRotationRunner(task);
-    rotations.set(task.id, task);
-    persistAutomationTasks();
-    emitLive('task.started', { id: task.id, taskType: 'rotation', initializing: true, accounts: task.accounts });
+    if (!started.ok) return fail(res, new Error(started.error), started.status, started.results ? { results: started.results } : {});
     // Entering a room can take seconds per account; the browser gets its answer
     // now and follows the progress through live events.
-    runRotationStep(task, [...task.accounts], { event: 'task.initialized', byHand: true })
-      .catch((error) => logMediaEvent('error', 'automation.rotation_initialization_failed', { id: task.id, guildId, error: error?.message || String(error) }));
     return ok(res, { id: task.id, started: true, initializing: true, accounts: task.accounts, summary: { total: accounts.length, ok: 0, failed: 0, skipped: 0, pending: accounts.length, retries: 0 } });
   } finally { releaseCommandLocks(); }
 });
@@ -8087,6 +7854,24 @@ function validCycleStates(states) {
     && ['selfMute', 'selfDeaf', 'selfVideo', 'selfStream'].every((key) => item[key] === undefined || typeof item[key] === 'boolean')
     && !(item.selfDeaf === true && (item.selfVideo === true || item.selfStream === true)));
 }
+/** The page's button and `rot` start a task of voice states here, with the accounts locked. */
+function startStateCycle({ accounts, guildId, guildName, states, intervalMs, randomOrder }) {
+  const conflict = timedRoomConflict(accounts, guildId) || otherServerTaskConflict(accounts, guildId, 'cycle');
+  if (conflict) return { ok: false, status: 409, error: conflict };
+  // Same-kind replacement, as for rotations. The previous cycle stays until the
+  // new request is known to be valid.
+  for (const name of accounts) removeAccountFromAutomationTasks(name, ['cycle']);
+  const task = createStateCycleTask({ accounts, guildId, guildName, states, randomOrder, intervalMs });
+  attachStateCycleRunner(task);
+  stateCycles.set(task.id, task);
+  persistAutomationTasks();
+  emitLive('task.started', { id: task.id, taskType: 'cycle', initializing: true, accounts: task.accounts });
+  // Camera and Go Live start one after another through the media queue, which
+  // can take minutes for many accounts; nobody waits for that.
+  runStateCycleStep(task, { event: 'task.initialized', byHand: true })
+    .catch((error) => logMediaEvent('error', 'state_cycle.initialization_failed', { taskId: task.id, error: error?.message || String(error) }));
+  return { ok: true, task };
+}
 app.post('/api/voice/state-cycle/start', async (req, res) => {
   const accounts = cleanAccounts(req.body?.accounts);
   const guildId = String(req.body?.guildId || '').trim();
@@ -8095,20 +7880,8 @@ app.post('/api/voice/state-cycle/start', async (req, res) => {
   if (!validCycleStates(states)) return fail(res, new Error('State cycle contains an invalid voice state'), 400);
   const releaseCommandLocks = await acquireAutomationCommandLocks(accounts);
   try {
-    const conflict = timedRoomConflict(accounts, guildId) || otherServerTaskConflict(accounts, guildId, 'cycle');
-    if (conflict) return fail(res, new Error(conflict), 409);
-    // Same-kind replacement, as for rotations and `rot`. The previous cycle stays
-    // until the new request is known to be valid.
-    for (const name of accounts) removeAccountFromAutomationTasks(name, ['cycle']);
-    const task = createStateCycleTask({ accounts, guildId, guildName: req.body?.guildName, states, randomOrder: req.body?.randomOrder, intervalMs: taskIntervalMs(req.body?.intervalMs, 300_000) });
-    attachStateCycleRunner(task);
-    stateCycles.set(task.id, task);
-    persistAutomationTasks();
-    emitLive('task.started', { id: task.id, taskType: 'cycle', initializing: true, accounts: task.accounts });
-    // Camera and Go Live start one after another through the media queue, which
-    // can take minutes for many accounts; the request does not wait for that.
-    runStateCycleStep(task, { event: 'task.initialized', byHand: true })
-      .catch((error) => logMediaEvent('error', 'state_cycle.initialization_failed', { taskId: task.id, error: error?.message || String(error) }));
+    const { task, ...started } = startStateCycle({ accounts, guildId, guildName: req.body?.guildName, states, randomOrder: req.body?.randomOrder, intervalMs: taskIntervalMs(req.body?.intervalMs, 300_000) });
+    if (!started.ok) return fail(res, new Error(started.error), started.status);
     return ok(res, { id: task.id, started: true, initializing: true, summary: { total: accounts.length, ok: 0, failed: 0, pending: accounts.length } });
   } finally { releaseCommandLocks(); }
 });
@@ -9039,7 +8812,7 @@ if (require.main === module) {
   process.once('SIGINT', () => { persistBeforeExit(); process.exit(0); });
 }
 
-module.exports = { runPostJoinSteps, normalizeConnectedAccountNames, setAccountGuildTag, captureAccountIdentity, currentIdentityName, withProfileWriteLock, pendingServerJoins, discordPreflightError, isPermanentConnectionError, connectionFailureMessage, connectOneWithRetry, app, clients, accountLimit: limit, parseAccountLimit, voiceSessions, rotations, stateCycles, stateCycleStateForAccount, nextStateIndex, compactStateHistory, recordSuccessfulCycleState, getRateLimitBucket, pruneRateLimitBuckets, reserveAccountConnectSlots, releaseAccountConnectSlots, playingSessions, stopPlayingSession, schedulePlaying, startAllPlayingSessions, addPlayingAccounts, stopAllPlayingSessions, handlePlayingDiscordCommand, parseRotationChannelIds, startDiscordAccountRotation, removeAccountFromAutomationTasks, rotationTasksForAccount, rotationAccountPaused, rotationAccountDeadline, dueRotationAccounts, scheduleRotationTask, setRotationAccountPaused, resumeRotationAccount, rotationControlledAccounts, isAccountManagedByActiveStateCycle, expectedMediaStateIsPresent, taskConflict, operationKey, beginAccountOperation, operationIsCurrent, endAccountOperation, sendVoiceOp, sendVoiceOpConfirmed, validateTarget, validateMediaTarget, voiceFailureHints, mediaJoinDiagnostics, installVoiceEventFilter, confirmLiveMediaTarget, voiceConnectionChannelId, compactPrimaryVoiceClosingListeners, hardenVoiceConnection, cleanupPrimaryStreamAttempt, guardVoiceWebSocketTeardown, safeErrorSummary, buildAccountSnapshot, primaryMediaRetryError, recordPrimaryMediaFailure, primaryMediaFailures, startSyntheticStream, stopSyntheticStream, registerAccountStreamer, mediaStreamers, mediaQueueSnapshot, enqueueGlobalMediaStart, ensureSyntheticVideo, normalizeExclusiveVoiceState, voiceRecoveryState, retryableError, isCaptchaChallengeError, retryMediaTransportImmediately, primaryMediaTransportIsActive, mediaWatchdogReadiness, mediaTransportReadyForTarget, syntheticStreams, waitForPrimaryVideoReady, waitForWebRtcReady, waitForMediaReadiness, withTimeout, clearVoiceFlags, cleanAccountRecords, saveReadableAccountJson, saveAccounts, loadAccounts, cleanPlayingSteps, sendPlayingPhrase, randomRotationTargets, playPrimaryMediaAndWait, taskHasAccountElsewhere, automationAccountCheck, projectGatewayVoiceState, buildClientSnapshots, buildVoiceGuildCatalog, buildPlayingChannelCatalog, invalidateVoiceGuildCatalog, scheduleCatalogEvent, liveEvents, isRecoverableDiscordInteractionError };
+module.exports = { runPostJoinSteps, normalizeConnectedAccountNames, setAccountGuildTag, captureAccountIdentity, currentIdentityName, withProfileWriteLock, pendingServerJoins, discordPreflightError, isPermanentConnectionError, connectionFailureMessage, connectOneWithRetry, app, clients, accountLimit: limit, parseAccountLimit, voiceSessions, rotations, stateCycles, stateCycleStateForAccount, nextStateIndex, compactStateHistory, recordSuccessfulCycleState, getRateLimitBucket, pruneRateLimitBuckets, reserveAccountConnectSlots, releaseAccountConnectSlots, playingSessions, stopPlayingSession, schedulePlaying, startAllPlayingSessions, addPlayingAccounts, stopAllPlayingSessions, handlePlayingDiscordCommand, parseRotationChannelIds, removeAccountFromAutomationTasks, rotationTasksForAccount, rotationAccountPaused, rotationAccountDeadline, dueRotationAccounts, scheduleRotationTask, setRotationAccountPaused, resumeRotationAccount, rotationControlledAccounts, isAccountManagedByActiveStateCycle, expectedMediaStateIsPresent, taskConflict, operationKey, beginAccountOperation, operationIsCurrent, endAccountOperation, sendVoiceOp, sendVoiceOpConfirmed, validateTarget, validateMediaTarget, voiceFailureHints, mediaJoinDiagnostics, installVoiceEventFilter, confirmLiveMediaTarget, voiceConnectionChannelId, compactPrimaryVoiceClosingListeners, hardenVoiceConnection, cleanupPrimaryStreamAttempt, guardVoiceWebSocketTeardown, safeErrorSummary, buildAccountSnapshot, primaryMediaRetryError, recordPrimaryMediaFailure, primaryMediaFailures, startSyntheticStream, stopSyntheticStream, registerAccountStreamer, mediaStreamers, mediaQueueSnapshot, enqueueGlobalMediaStart, ensureSyntheticVideo, normalizeExclusiveVoiceState, voiceRecoveryState, retryableError, isCaptchaChallengeError, retryMediaTransportImmediately, primaryMediaTransportIsActive, mediaWatchdogReadiness, mediaTransportReadyForTarget, syntheticStreams, waitForPrimaryVideoReady, waitForWebRtcReady, waitForMediaReadiness, withTimeout, clearVoiceFlags, cleanAccountRecords, saveReadableAccountJson, saveAccounts, loadAccounts, cleanPlayingSteps, sendPlayingPhrase, randomRotationTargets, playPrimaryMediaAndWait, taskHasAccountElsewhere, automationAccountCheck, projectGatewayVoiceState, buildClientSnapshots, buildVoiceGuildCatalog, buildPlayingChannelCatalog, invalidateVoiceGuildCatalog, scheduleCatalogEvent, liveEvents, isRecoverableDiscordInteractionError };
 Object.assign(module.exports, { clearPrimaryMediaFailure, discordRetryAfterMs, failureResultFromError, isHardMediaFailure, isRateLimitFailure, resetFailedCameraState, retryDelayWithJitter, pendingVoiceLeaves, queuePendingVoiceLeave, clearPendingVoiceLeave, flushPendingVoiceLeavesForAccount, requestVoiceLeave, primaryVoiceTransportReady, cleanupTimedOutPrimaryVoice, ensurePrimaryVoiceConnectionReady });
 Object.assign(module.exports, { primaryMediaTransportCheck });
 Object.assign(module.exports, { dedicatedMediaFallbackAllowed });
