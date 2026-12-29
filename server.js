@@ -750,6 +750,10 @@ const ACCOUNT_RESTORE_CONCURRENCY = Math.max(1, Math.min(3, Number(process.env.A
 const ACCOUNT_RETRY_MS = Math.max(1000, Number(process.env.ACCOUNT_RETRY_MS || 5 * 60_000));
 const ACCOUNT_CONNECT_CONCURRENCY = Math.max(1, Math.min(3, Number(process.env.ACCOUNT_CONNECT_CONCURRENCY || 2)));
 const TOKEN_RECHECK_DELAY_MS = 1000;
+// The version of Discord's API: 9, which Discord's own app uses, or 10. Every request and
+// the Gateway use the same one, so that an account never talks to Discord in two versions.
+const DISCORD_API_VERSION = /^v?10$/i.test(String(process.env.DISCORD_API_VERSION || '').trim()) ? 10 : 9;
+const DISCORD_API = `https://discord.com/api/v${DISCORD_API_VERSION}`;
 const DISCORD_PREFLIGHT_TIMEOUT_MS = Math.max(3000, Math.min(15000, Number(process.env.DISCORD_PREFLIGHT_TIMEOUT_MS || 8000)));
 // A single process-wide FIFO gate serializes media handshakes across accounts
 // and callers. It covers setup/confirmation only, not the lifetime of a stream.
@@ -4919,7 +4923,7 @@ function requestTokenOwner(token, clientOptions) {
   const defaults = Options.createDefault();
   const headers = Object.entries(clientOptions?.http?.headers || {}).filter(([, value]) => value !== undefined);
   const superProperties = Buffer.from(JSON.stringify(defaults.ws.properties), 'ascii').toString('base64');
-  return fetch('https://discord.com/api/v9/users/@me', {
+  return fetch(`${DISCORD_API}/users/@me`, {
     headers: { 'User-Agent': defaults.http.headers['User-Agent'], 'X-Super-Properties': superProperties, ...Object.fromEntries(headers), Authorization: token },
     signal: AbortSignal.timeout(DISCORD_PREFLIGHT_TIMEOUT_MS),
   });
@@ -6121,6 +6125,8 @@ async function connectOne(token, name) {
         // Discord can limit joining for hours. The library would wait in silence and
         // join much later; this way the person is told how long the limit lasts.
         rejectOnRateLimit: ({ method, route }) => method === 'post' && route.startsWith('/invites/'),
+        http: { version: DISCORD_API_VERSION },
+        ws: { version: DISCORD_API_VERSION },
     };
     client = new Client(clientOptions);
     // Discord tells it at the login and when it changes; nothing means it is done.
@@ -8248,7 +8254,7 @@ async function discordUserRestOnce(accountName, endpoint, options = {}) {
     ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
   };
   const timeoutMs = Math.max(5000, Number(options.timeoutMs || 15_000));
-  const response = await fetch(`https://discord.com/api/v9${endpoint}`, {
+  const response = await fetch(`${DISCORD_API}${endpoint}`, {
     method,
     headers,
     ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
@@ -9007,6 +9013,7 @@ if (require.main === module) {
   app.listen(PORT, '0.0.0.0', (error) => {
     // Going on would log every account in a second time, without a page to control it.
     if (error) { console.error(`Voice Studio cannot listen on port ${PORT}: ${error.message}`); process.exit(1); }
+    console.log(`[discord] API v${DISCORD_API_VERSION}`);
     console.log(`Voice Studio listening on http://localhost:${PORT}`); console.log(`[storage] dataDir=${DATA_DIR}; accountFile=${resolveDataFile('accounts.enc')}; activeTokensFile=${ACTIVE_TOKENS_FILE}; failedTokensFile=${FAILED_TOKENS_FILE}`); persistAccountSnapshots(); setInterval(() => { try { reconcileVoiceSessions(); } catch (error) { console.warn('[voice] session reconciliation failed:', error.message); } }, VOICE_RECONCILE_INTERVAL_MS).unref?.(); startVoiceWatchdog(); startupRestorePromise = restoreStartupState(); startupRestorePromise.catch((error) => console.warn('[restore] restore failed:', redact(error?.message || error))).then(startSavedProfileRotations);
   });
   const persistBeforeExit = () => { try { persistConnectedAccounts(); persistAccountSnapshots(); persistSessions(); persistAutomationTasks(); persistPlayingSessions(); } catch (error) { console.warn('[storage] final persistence failed:', error.message); } };
