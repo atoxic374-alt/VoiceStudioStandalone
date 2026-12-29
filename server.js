@@ -275,7 +275,10 @@ function persistenceKeyCandidates() {
     'voice-studio-local-storage',
   ].filter(Boolean).map(String))].map(persistenceKey);
 }
-const PORTABLE_DATA_NAMES = ['accounts.enc', 'voice-sessions.json', 'automation-tasks.json', 'playing-sessions.json', 'profile-texts.json'];
+// The device of each account and its session. Without them an account that is restored
+// on another server (or after a restart onto a new disk) would get a new device.
+const IDENTITY_DATA_NAMES = ['discord-client-profiles.json', 'account-session-contexts.json'];
+const PORTABLE_DATA_NAMES = ['accounts.enc', 'voice-sessions.json', 'automation-tasks.json', 'playing-sessions.json', 'profile-texts.json', ...IDENTITY_DATA_NAMES];
 function canonicalPortableName(name) {
   const safeName = path.basename(String(name || ''));
   return PORTABLE_DATA_NAMES.find((fileName) => {
@@ -309,9 +312,20 @@ function decryptAccountPayload(contents) {
   return false;
 }
 const sha256 = (contents) => crypto.createHash('sha256').update(contents).digest('hex');
+// The devices of the accounts and their sessions as they are on disk now (the memory
+// is written first, so the file is the same as what the accounts use).
+function identityBackupContents() {
+  humanSuite.flushIdentity();
+  const contents = {};
+  for (const name of IDENTITY_DATA_NAMES) {
+    const file = path.join(DATA_DIR, name);
+    if (fs.existsSync(file)) contents[name] = fs.readFileSync(file, 'utf8');
+  }
+  return contents;
+}
 // Everything that a move to another server needs, also of accounts that are not
-// connected now. The page names what is not in it: the logs, the binding of the
-// client's device and the device data of the accounts.
+// connected now. The page names what is not in it: the logs and the binding of the
+// client's device.
 function portableBackupPayload() {
   const accounts = allAccountRecords();
   if (!accounts.length) throw new Error('There are no saved accounts to back up yet');
@@ -325,6 +339,7 @@ function portableBackupPayload() {
     'playing-sessions.json': JSON.stringify([...playingSessions.values()].map(({ timer, running, ...session }) => session), null, 2),
     // Only with something in it: an older version refuses a backup with a file that it does not know.
     ...(profileRotations.size || Object.values(profileTextLists).some((list) => list.length) ? { 'profile-texts.json': profileTextsFile() } : {}),
+    ...identityBackupContents(),
   };
   const files = Object.entries(contents).map(([name, text]) => {
     const data = Buffer.from(text);
@@ -430,7 +445,11 @@ function consumePortableBackup() {
       if (!name.toLowerCase().startsWith('accounts.enc')) JSON.parse(contents.toString('utf8').replace(/^\uFEFF/, '').trim());
       return { name, contents };
     });
-    const previousFiles = PORTABLE_DATA_NAMES.flatMap((fileName) => listDataFiles(fileName));
+    // A backup made before the devices were kept leaves the devices here as they are.
+    const carriesIdentity = decoded.some((item) => IDENTITY_DATA_NAMES.includes(item.name));
+    const previousFiles = PORTABLE_DATA_NAMES
+      .filter((fileName) => carriesIdentity || !IDENTITY_DATA_NAMES.includes(fileName))
+      .flatMap((fileName) => listDataFiles(fileName));
     const recoveryDir = path.join(DATA_DIR, `.pre-portable-import-${Date.now()}`);
     const moved = [];
     const imported = [];
@@ -455,6 +474,7 @@ function consumePortableBackup() {
       }
       fs.writeFileSync(`${PORTABLE_BACKUP_MARKER}.tmp`, sourceHash, { mode: 0o600 });
       fs.renameSync(`${PORTABLE_BACKUP_MARKER}.tmp`, PORTABLE_BACKUP_MARKER);
+      if (carriesIdentity) humanSuite.reloadIdentity();
       console.log(`[storage] imported portable backup ${path.basename(importFile)} with ${staged.length} data files; ${moved.length} previous data files preserved in a recovery folder`);
     } catch (error) {
       for (const file of imported) fs.rmSync(file, { force: true });
@@ -5542,6 +5562,12 @@ function roomAfterOff(client) {
   const guild = client.guilds?.cache?.get?.(room.guildId);
   return { guildId: room.guildId, guildName: guild?.name || room.guildId, channelId: room.channelId, channelName: guild?.channels?.cache?.get?.(room.channelId)?.name || room.channelId };
 }
+// The simulated device and proxy of an account, read without creating either: the
+// same record the login uses, so the page shows what Discord is shown.
+function accountDeviceOf(name) {
+  try { return humanSuite.describeAccount(name) || null; }
+  catch (error) { console.warn('[devices] unable to read the device of', name, error.message); return null; }
+}
 function buildClientSnapshots() {
   normalizeConnectedAccountNames();
   const sessionByName = new Map([...voiceSessions.values()].map((session) => [session.name, session]));
@@ -5581,6 +5607,7 @@ function buildClientSnapshots() {
       texts: profileTextsOf(entry.client),
       serverTexts: serverTextsOf(entry.client),
       serverBio: hasServerBio(entry.client),
+      device: accountDeviceOf(name),
     };
   });
   const connectedNames = new Set(snapshots.map((item) => item.name.toLocaleLowerCase()));
@@ -5590,6 +5617,7 @@ function buildClientSnapshots() {
     snapshots.push({
       name, username: name, displayName: name, nickname: name, id: null, avatar: null,
       status: 'offline',
+      device: accountDeviceOf(name),
       health: { name, state: 'degraded', credentialState: failure?.status || null, gatewayStatus: null, username: name, lastError: failure?.error || 'Not connected; saved account retained.', lastLoginAt: savedAt, lastAttemptAt: failure?.lastAttemptAt || null, retryAt: loginLimitLeftMs(name) ? failure.retryAt : null },
       voice: null,
     });
@@ -9098,7 +9126,7 @@ if (require.main === module) {
     if (error) { console.error(`Voice Studio cannot listen on port ${PORT}: ${error.message}`); process.exit(1); }
     console.log(`Voice Studio listening on http://localhost:${PORT}`); logDeviceCatalogStatus(); refreshWebBuildNumber().then((build) => console.log('[devices] Discord web build: ' + (build ?? 'not read, fallback in use'))); setInterval(() => refreshWebBuildNumber(), 6 * 60 * 60 * 1000).unref?.(); console.log(`[storage] dataDir=${DATA_DIR}; accountFile=${resolveDataFile('accounts.enc')}; activeTokensFile=${ACTIVE_TOKENS_FILE}; failedTokensFile=${FAILED_TOKENS_FILE}`); persistAccountSnapshots(); setInterval(() => { try { reconcileVoiceSessions(); } catch (error) { console.warn('[voice] session reconciliation failed:', error.message); } }, VOICE_RECONCILE_INTERVAL_MS).unref?.(); startVoiceWatchdog(); startupRestorePromise = restoreStartupState(); startupRestorePromise.catch((error) => console.warn('[restore] restore failed:', redact(error?.message || error))).then(startSavedProfileRotations);
   });
-  const persistBeforeExit = () => { try { humanSuite.flushRhythm(); persistConnectedAccounts(); persistAccountSnapshots(); persistSessions(); persistAutomationTasks(); persistPlayingSessions(); } catch (error) { console.warn('[storage] final persistence failed:', error.message); } };
+  const persistBeforeExit = () => { try { humanSuite.flushIdentity(); persistConnectedAccounts(); persistAccountSnapshots(); persistSessions(); persistAutomationTasks(); persistPlayingSessions(); } catch (error) { console.warn('[storage] final persistence failed:', error.message); } };
   process.once('SIGTERM', () => { persistBeforeExit(); process.exit(0); });
   process.once('SIGINT', () => { persistBeforeExit(); process.exit(0); });
 }

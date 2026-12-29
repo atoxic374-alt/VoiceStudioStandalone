@@ -1,6 +1,6 @@
 // What every account has now: nickname, bio and status side by side.
 import { accountStatus, accountTitle, findClient, isOnline, refresh, store } from './core.js';
-import { alphabetical, t } from './i18n.js';
+import { alphabetical, ltr, t } from './i18n.js';
 import { shownInServer } from './nickname.js';
 import { rotationOf } from './profile-rotation.js';
 import { avatar, byId, chip, countdown, empty, h, icon, iconButton, nameLine, renderList } from './ui.js';
@@ -10,12 +10,29 @@ const PAGE = 20;
 let shown = PAGE;
 let edit = () => {};
 
+// The simulated device of the account (the one its login uses) and its proxy, as the server keeps them.
+function deviceText(device) {
+  if (!device) return t('device.none');
+  const system = [device.os, device.osVersion].filter(Boolean).join(' ');
+  const browser = [device.browser, device.browserVersion].filter(Boolean).join(' ');
+  const proxy = device.proxy?.enabled ? t('device.proxy', { label: device.proxy.label || device.proxy.region || '—' }) : t('device.noProxy');
+  return [system, browser, device.locale, device.timezone, proxy].filter(Boolean).join(' · ');
+}
+// What the connection needs from the owner: Discord asks for an action, or refuses requests for now.
+function connectionTags(client) {
+  const health = client.health || {};
+  return [
+    health.requiredAction && { text: t('connection.requiredAction'), tone: 'warn' },
+    health.requestsRefused && { text: t('connection.requestsRefused'), tone: 'error' },
+  ].filter(Boolean);
+}
 function rowData(client, tagsOf) {
   const online = isOnline(client);
   const { server, texts } = shownInServer(client.name);
   return {
     name: client.name, title: accountTitle(client), avatar: client.avatar,
-    tags: online ? tagsOf(client) : [{ text: t(`status.${accountStatus(client)}`), tone: 'warn' }],
+    device: deviceText(client.device),
+    tags: [...(online ? tagsOf(client) : [{ text: t(`status.${accountStatus(client)}`), tone: 'warn' }]), ...connectionTags(client)],
     cells: FIELDS.map((field) => {
       const rotation = rotationOf(client.name, field);
       return {
@@ -33,11 +50,11 @@ function cell({ field, text, rotation, here }) {
     text ? h('p', {}, h('bdi', {}, text)) : h('p', { class: 'is-none' }, text === '' ? t('current.none') : '—'),
     here && h('small', {}, t('nickname.nowIn', here)));
 }
-function currentRow({ name, title, tags, cells }) {
+function currentRow({ name, title, device, tags, cells }) {
   return h('div', { class: 'row now-row' },
     h('div', { class: 'now-who' },
       h('div', { class: 'row-who' }, avatar(findClient(name), name),
-        h('span', { class: 'row-text' }, h('strong', {}, nameLine(title)), title !== name && h('small', {}, nameLine(name)))),
+        h('span', { class: 'row-text' }, h('strong', {}, nameLine(title)), title !== name && h('small', {}, nameLine(name)), h('small', { class: 'now-device' }, ltr(device)))),
       h('div', { class: 'row-tags' }, tags.map(({ text, tone }) => chip(text, tone)))),
     cells.map(cell),
     iconButton(t('current.edit', { account: title }), 'edit', { dataset: { act: 'edit' }, onclick: () => edit(name) }));
