@@ -148,7 +148,7 @@ export const MESSAGES = {
   'backup.empty': ['لا توجد حسابات محفوظة بعد، فلا شيء لتنزيله.', 'No account is saved yet, so there is nothing to download.'],
   'backup.unreadable': ['تعذر فتح ملف الحسابات المحفوظة على هذا الخادم، فالنسخة فيها الحسابات المتصلة الآن فقط. أصلح مفتاح التشفير أولًا.', 'The saved account file could not be opened on this server, so the backup only holds the accounts that are connected now. Correct the encryption key first.'],
   'backup.noKey': ['لم تُضبط كلمة مرور ولا مفتاح تشفير على هذا الخادم، فالملف مشفّر بمفتاح معروف في الكود. لا تعطه لأحد.', 'This server has no password and no encryption key, so the file is encrypted with a key that is known from the code. Never give it to anyone.'],
-  'backup.missing': ['ليست في النسخة: السجلات، وارتباط كلمة مرور العميل بجهازه، وبيانات أجهزة الحسابات.', 'Not in the backup: the logs, the device that the client password is bound to, and the device data of the accounts.'],
+  'backup.missing': ['ليست في النسخة: السجلات، وارتباط كلمة مرور العميل بجهازه.', 'Not in the backup: the logs and the device that the client password is bound to.'],
   'backup.restore': ['كيف أستعيدها على خادم آخر؟', 'How do I restore it on another server?'],
   'backup.step.key': ['ضع في الخادم الجديد قيمة {key} نفسها، وإلا لن تُفتح الحسابات.', 'Give the new server the same value of {key}; without it the accounts cannot be opened.'],
   'backup.step.file': ['ضع الملف باسمه في مجلد البيانات (DATA_DIR).', 'Put the file into the data folder (DATA_DIR) under its own name.'],

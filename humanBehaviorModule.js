@@ -199,6 +199,24 @@ function writePrivateJson(filePath, value) {
   fs.renameSync(tmpPath, filePath);
 }
 
+/**
+ * A device file that cannot be read must not be replaced silently: the next save
+ * would write an empty file over every device and session in it. Its content is
+ * kept beside it first, so that the devices can still be recovered by hand.
+ */
+function keepUnreadableCopy(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const copy = `${filePath}.unreadable-${Date.now()}`;
+    fs.copyFileSync(filePath, copy, fs.constants.COPYFILE_EXCL);
+    console.warn(`[devices] ${path.basename(filePath)} could not be read; its content is kept as ${path.basename(copy)}`);
+    return copy;
+  } catch (error) {
+    console.warn(`[devices] ${path.basename(filePath)} could not be read and its copy failed (${error.message})`);
+    return null;
+  }
+}
+
 /** The same file as writePrivateJson, written without blocking the event loop. */
 async function writeTextPrivate(filePath, text) {
   await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
@@ -441,6 +459,7 @@ class AccountSessionContextStore {
         }
       }
     } catch {
+      keepUnreadableCopy(this.filePath);
       this.contexts = {};
     }
   }
@@ -695,6 +714,7 @@ class ClientProfileStore {
         this.profiles = legacy;
       }
     } catch {
+      keepUnreadableCopy(this.filePath);
       this.profiles = {};
     }
   }
@@ -839,6 +859,41 @@ class ClientProfileStore {
       __humanProfile: profile,
       __sessionContext: sessionCtx,
     };
+  }
+
+  /**
+   * What the device of an account is, as the simulator uses it, and where its
+   * proxy stands. Read only: nothing is created for an account that has no device
+   * yet, which gives null.
+   */
+  describeAccount(accountKey) {
+    const key = accountStoreKey(accountKey);
+    const record = this.profiles[key];
+    if (!record) return null;
+    const ctx = this._ensureContextStore().contexts[key] || null;
+    return {
+      profileId: record.profileId || null,
+      browser: record.browser || null,
+      browserVersion: record.browserVersion || null,
+      os: record.os || null,
+      osVersion: record.osVersion || null,
+      locale: record.locale || null,
+      timezone: record.timezone || null,
+      createdAt: record.createdAt || null,
+      lastUsedAt: record.lastUsedAt || null,
+      sessionCreatedAt: ctx?.createdAt || null,
+      contextSource: ctx?.contextProperties?.source || null,
+      proxy: {
+        enabled: Boolean(ctx?.proxyContext?.enabled),
+        label: ctx?.proxyContext?.label || '',
+        region: ctx?.proxyContext?.region || '',
+      },
+    };
+  }
+
+  /** Writes the session contexts at once, for the moment the process stops. */
+  flushContexts() {
+    this._ensureContextStore().flushSync();
   }
 
   /** Deletes what is stored about an account, so that the next one with its name does not inherit it. */
@@ -1177,6 +1232,20 @@ function createHumanBehaviorSuite(options = {}) {
     /** Writes the rhythm changes that are still in memory (call before the process stops). */
     flushRhythm() {
       return simulator.flushRhythm();
+    },
+    /** The device of an account and its proxy, read only (null when it has none yet). */
+    describeAccount(name) {
+      return profileStore.describeAccount(name);
+    },
+    /** Writes everything that identifies an account and is still in memory: rhythm, device, session. */
+    flushIdentity() {
+      simulator.flushRhythm();
+      profileStore.flushContexts();
+    },
+    /** Reads the devices and sessions from their files again, after a backup was put in their place. */
+    reloadIdentity() {
+      profileStore._load();
+      profileStore._ensureContextStore()._load();
     },
     PROFILE_CATALOG,
     sleep,
