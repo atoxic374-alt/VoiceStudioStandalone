@@ -74,7 +74,8 @@ export const loadCommands = loader(async () => {
   store.commands = { settings, timedRoom, recent };
 });
 export const loadProfile = loader(async () => {
-  const { nitro } = await api('/api/profile/status');
+  const { nitro, texts } = await api('/api/profile/status');
+  store.texts = texts;
   for (const [name, details] of Object.entries(nitro || {})) store.nitro.set(name.toLocaleLowerCase(), details);
 });
 export const loadJoins = loader(async () => {
@@ -151,6 +152,11 @@ const handlers = {
     refresh();
   },
   'profile.tag.progress': (event) => emit('tag-progress', event),
+  'profile.text.progress': (event) => {
+    emit('text-progress', event);
+    if (event.status === 'done') snapshotSoon();
+  },
+  'profile.text.list': (event) => { store.texts.lists[event.field] = event.list; refresh(); },
 };
 function handle(event) {
   if (handlers[event.type]) handlers[event.type](event);

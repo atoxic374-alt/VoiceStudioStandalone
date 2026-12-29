@@ -1,7 +1,9 @@
-// Which accounts have Nitro, and the server tag they show.
+// The accounts of the section, their Nitro and the server tag they show. The card for
+// nickname, bio and status is in nickname.js.
 import { on, post, refresh, store, titleOf } from '../core.js';
 import { count, ltr, serverText, t } from '../i18n.js';
 import { loadProfile } from '../live.js';
+import { drawNickname, initNickname } from '../nickname.js';
 import { runOperation } from '../operations.js';
 import { accountItems, createPicker } from '../picker.js';
 import { byId, empty, errorText, feedback, guildIcon, h, nameLine, renderList, setDisabled, setText, showFailure, withBusy } from '../ui.js';
@@ -34,39 +36,6 @@ async function checkNitro() {
     if (errors) showFailure(note, t('profile.checkNitro'), `${text} ${errors}`);
     else feedback(note, text, 'success');
   } catch (error) { showFailure(note, t('profile.checkNitro'), errorText(error)); }
-}
-
-// --- Nickname, bio and status ----------------------------------------------
-// Each box holds the values to pick from, one per line; an empty box means the
-// server makes the values up.
-const IDENTITY = {
-  nickname: { box: 'identityPickNickname', pool: 'identityNicknames' },
-  bio: { box: 'identityPickBio', pool: 'identityBios' },
-  status: { box: 'identityPickStatus', pool: 'identityStatuses' },
-};
-const identityLines = (id) => byId(id).value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-const describeIdentity = (result) => {
-  if (!result.ok) return { tone: 'error', text: serverText(result.error || result.message) };
-  const text = Object.entries(result.values || {}).map(([field, value]) => `${t(`identity.${field}`)}: ${ltr(value)}`).join(' · ');
-  return { tone: 'success', text };
-};
-async function applyIdentity() {
-  const accounts = picker.value();
-  const note = byId('identityFeedback');
-  const fields = Object.keys(IDENTITY).filter((field) => byId(IDENTITY[field].box).checked);
-  if (!fields.length) return showFailure(note, t('identity.title'), t('identity.pickOne'));
-  const pools = Object.fromEntries(fields.map((field) => [field, identityLines(IDENTITY[field].pool)]));
-  await runOperation({
-    title: t('identity.applying'),
-    accounts,
-    describe: describeIdentity,
-    run: async () => {
-      const fieldFlags = Object.fromEntries(fields.map((field) => [field, true]));
-      const { results = [] } = await post('/api/profile/identity/apply', { accounts, fields: fieldFlags, pools });
-      return { results: results.map((result) => ({ ...result, name: result.account })) };
-    },
-  });
-  refresh();
 }
 
 // --- Server tags -----------------------------------------------------------
@@ -149,15 +118,15 @@ export const profile = {
     const press = (id, action) => byId(id).addEventListener('click', (event) => withBusy(event.currentTarget, action).finally(refresh));
     press('nitroButton', checkNitro);
     press('tagsButton', findTags);
-    press('identityButton', applyIdentity);
     press('tagRemoveButton', () => changeTag(null, picker.value()));
+    initNickname();
   },
   show() { loadProfile().catch(() => {}); },
   render() {
     picker.setItems(accountItems(store.clients, { tags: accountTags }));
     const chosen = picker.value();
     setDisabled(byId('nitroButton'), !chosen.length);
-    setDisabled(byId('identityButton'), !chosen.length);
+    drawNickname(chosen);
     renderTags(chosen);
   },
 };

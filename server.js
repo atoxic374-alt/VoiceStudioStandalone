@@ -94,6 +94,7 @@ const FAILED_TOKENS_FILE = path.join(DATA_DIR, 'failed-tokens.json');
 const VOICE_STATE_FILE = path.join(DATA_DIR, 'voice-sessions.json');
 const AUTOMATION_TASKS_FILE = path.join(DATA_DIR, 'automation-tasks.json');
 const PLAYING_FILE = path.join(DATA_DIR, 'playing-sessions.json');
+const PROFILE_TEXTS_FILE = path.join(DATA_DIR, 'profile-texts.json');
 const PLAYING_LOG_FILE = path.join(DATA_DIR, 'playing-events.log');
 const REFUSED_ACCOUNTS_FILE = path.join(DATA_DIR, 'refused-accounts.log');
 const CLIENT_BIND_FILE = path.join(DATA_DIR, 'client-binding.json');
@@ -273,7 +274,7 @@ function persistenceKeyCandidates() {
     'voice-studio-local-storage',
   ].filter(Boolean).map(String))].map(persistenceKey);
 }
-const PORTABLE_DATA_NAMES = ['accounts.enc', 'voice-sessions.json', 'automation-tasks.json', 'playing-sessions.json'];
+const PORTABLE_DATA_NAMES = ['accounts.enc', 'voice-sessions.json', 'automation-tasks.json', 'playing-sessions.json', 'profile-texts.json'];
 function canonicalPortableName(name) {
   const safeName = path.basename(String(name || ''));
   return PORTABLE_DATA_NAMES.find((fileName) => {
@@ -321,6 +322,8 @@ function portableBackupPayload() {
     'voice-sessions.json': JSON.stringify(savedVoiceSessions(), null, 2),
     'automation-tasks.json': JSON.stringify({ version: 1, ...tasks, savedAt: Date.now() }, null, 2),
     'playing-sessions.json': JSON.stringify([...playingSessions.values()].map(({ timer, running, ...session }) => session), null, 2),
+    // Only with something in it: an older version refuses a backup with a file that it does not know.
+    ...(Object.values(profileTextLists).some((list) => list.length) ? { 'profile-texts.json': JSON.stringify(profileTextLists, null, 2) } : {}),
   };
   const files = Object.entries(contents).map(([name, text]) => {
     const data = Buffer.from(text);
@@ -5471,6 +5474,7 @@ function buildClientSnapshots() {
       health: accountHealth(name, entry),
       voice: voice ? { guildId: voice.guildId, guildName: guild?.name || voice.guildId, guildIcon: guild?.iconURL?.({ size: 64 }) || null, channelId: voice.channelId, channelName: channel?.name || voice.channelId, selfMute: !!voice.selfMute, selfDeaf: !!voice.selfDeaf, selfVideo: !!voice.selfVideo, selfStream: !!voice.selfStream } : null,
       off: voice ? null : roomAfterOff(entry.client),
+      texts: profileTextsOf(entry.client),
     };
   });
   const connectedNames = new Set(snapshots.map((item) => item.name.toLocaleLowerCase()));
@@ -8046,7 +8050,7 @@ async function restoreAutomationTasks(saved = loadAutomationTasks()) {
  * back at every start what was removed since.
  */
 function setMergedCopiesAside() {
-  const savers = { 'accounts.enc': persistConnectedAccounts, 'voice-sessions.json': persistSessions, 'automation-tasks.json': persistAutomationTasks, 'playing-sessions.json': persistPlayingSessions };
+  const savers = { 'accounts.enc': persistConnectedAccounts, 'voice-sessions.json': persistSessions, 'automation-tasks.json': persistAutomationTasks, 'playing-sessions.json': persistPlayingSessions, 'profile-texts.json': persistProfileTextLists };
   const folder = path.join(DATA_DIR, `.merged-copies-${Date.now()}`);
   for (const [name, save] of Object.entries(savers)) {
     const copies = listDataFiles(name).filter((file) => file.name !== name);
@@ -8261,7 +8265,8 @@ app.get('/api/profile/status', (_req, res) => {
   for (const [key, val] of profileNitroCache.entries()) {
     nitro[key] = val;
   }
-  return ok(res, { nitro });
+  const limits = Object.fromEntries(Object.entries(PROFILE_TEXTS).map(([field, { limit }]) => [field, limit]));
+  return ok(res, { nitro, texts: { limits, lists: profileTextLists } });
 });
 
 app.post('/api/profile/nitro/check', async (req, res) => {
@@ -8447,92 +8452,139 @@ app.post('/api/profile/tags/apply', async (req, res) => {
 });
 
 // --- Nickname, bio and status ----------------------------------------------
-// Each field takes the values the owner typed (one per line). When none is
-// typed, values are made up from the lists below. Every account gets its own
-// value until the list runs out.
-const IDENTITY_LIMITS = { nickname: 32, bio: 190, status: 128 };
-const AUTO_IDENTITY = {
-  nickname: ['Majesty', 'Mohammed', 'Only A', 'Royal', 'Shadow', 'Nova', 'Falcon', 'Zero', 'Phantom', 'Blaze', 'Titan', 'Viper', 'Sultan', 'Eclipse', 'Orbit', 'Raven', 'Storm', 'Luna', 'Ghost', 'Vortex'],
-  bio: ['Stay focused.', 'Quiet, but present.', 'Living one day at a time.', 'Coffee first, then everything else.', 'Dream big, move quietly.', 'Just here to vibe.', 'Less talk, more action.', 'هدوء وثقة', 'أحب التركيز والهدوء', 'نعيش اللحظة'],
-  status: ['Busy building', 'Listening to music', 'Taking a break', 'Online and focused', 'In my zone', 'Be right back', 'Chilling', 'مشغول الآن', 'في الاستراحة', 'أستمع للموسيقى'],
+// The three texts of a profile. They work alike, but every request changes only
+// one of them, so that a new nickname can never overwrite a bio. `key` is what
+// Discord calls it, `value` writes a text the way Discord wants it (an empty one
+// removes it), and `keep` stores the answer in the connection of the account.
+const PROFILE_TEXTS = {
+  nickname: { limit: 32, endpoint: '/users/@me', key: 'global_name', value: (text) => text || null, keep: (client, value) => { client.user.globalName = value; } },
+  bio: { limit: 190, endpoint: '/users/@me/profile', key: 'bio', value: (text) => text, keep: (client, value) => { client.user.bio = value; } },
+  status: {
+    limit: 128,
+    endpoint: '/users/@me/settings',
+    key: 'custom_status',
+    value: (text) => (text ? { text, emoji_id: null, emoji_name: null, expires_at: null } : null),
+    keep: (client, value) => { if (client.settings) client.settings.customStatus = value; },
+  },
 };
-
-function cleanIdentityPool(value, max) {
-  const lines = Array.isArray(value) ? value : String(value || '').split(/\r?\n/);
-  return lines.map((line) => String(line || '').replace(/\s+/g, ' ').trim().slice(0, max)).filter(Boolean);
+/** The text in Discord's form of a value, '' for none; undefined when Discord did not say. */
+function profileTextOf(value) {
+  if (value === undefined) return undefined;
+  if (value === null || typeof value === 'string') return (value || '').trim();
+  // A standard emoji stands before the status, so it is part of what people read.
+  return [value.emoji_id ? '' : value.emoji_name, value.text].filter(Boolean).join(' ').trim();
 }
-
-// Returns a function that hands out the values one by one, shuffled, so that
-// neighbouring accounts do not get the same value until the list is used up.
-function identityValues(field, pool) {
-  const source = pool.length ? pool : AUTO_IDENTITY[field];
-  let bag = [];
-  return () => {
-    if (!bag.length) {
-      bag = [...source];
-      for (let i = bag.length - 1; i > 0; i -= 1) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [bag[i], bag[j]] = [bag[j], bag[i]];
-      }
-    }
-    return bag.pop();
+/** What the account shows now, as far as its own connection knows it. */
+function profileTextsOf(client) {
+  return {
+    nickname: profileTextOf(client?.user?.globalName),
+    bio: profileTextOf(client?.user?.bio),
+    status: profileTextOf(client?.settings?.customStatus),
   };
 }
+/** The reasons in Discord's answer to a value it does not accept, without the JSON around them. */
+function refusedValueReasons(errors) {
+  if (!errors || typeof errors !== 'object') return [];
+  if (Array.isArray(errors._errors)) return errors._errors.map((item) => item?.message).filter(Boolean);
+  return Object.values(errors).flatMap(refusedValueReasons);
+}
 
-async function setAccountIdentity(name, values, identity) {
-  const rateLimit = { rateLimitBudgetMs: TAG_RATE_LIMIT_BUDGET_MS };
+// The owner's own nicknames, bios and statuses, to choose from in the page.
+const PROFILE_LIST_MAX = 1000;
+const cleanProfileLines = (lines) => [...new Set((Array.isArray(lines) ? lines : [])
+  .map((line) => (typeof line === 'string' ? line.replace(/\s+/g, ' ').trim() : '')).filter(Boolean))];
+const profileTextLists = loadProfileTextLists();
+function loadProfileTextLists() {
+  const lists = { nickname: [], bio: [], status: [] };
+  for (const file of listDataFiles('profile-texts.json')) {
+    try {
+      const saved = JSON.parse(fs.readFileSync(file.fullPath, 'utf8').replace(/^\uFEFF/, '').trim());
+      for (const field of Object.keys(lists)) lists[field] = cleanProfileLines([...lists[field], ...cleanProfileLines(saved?.[field])]).slice(0, PROFILE_LIST_MAX);
+    } catch (error) { console.warn(`[profile] the saved lists could not be read from ${file.name}:`, error.message); }
+  }
+  return lists;
+}
+function persistProfileTextLists(lists = profileTextLists) {
+  const temp = `${PROFILE_TEXTS_FILE}.tmp`;
+  try { fs.writeFileSync(temp, JSON.stringify(lists, null, 2), { mode: 0o600 }); fs.renameSync(temp, PROFILE_TEXTS_FILE); return true; }
+  catch (error) { try { fs.rmSync(temp, { force: true }); } catch {} console.warn('[profile] unable to save the lists:', error.message); return false; }
+}
+
+// Adds and removes single lines, so that two open pages do not undo each other.
+app.post('/api/profile/texts/list', (req, res) => {
+  const { field, add, remove } = req.body || {};
+  if (!Object.hasOwn(PROFILE_TEXTS, String(field))) return fail(res, new Error('اختر النيكنيم أو البايو أو الستاتس'), 400);
+  const lines = cleanProfileLines(add);
+  const tooLong = lines.filter((text) => [...text].length > PROFILE_TEXTS[field].limit);
+  const removed = new Set(cleanProfileLines(remove));
+  const kept = profileTextLists[field].filter((text) => !removed.has(text));
+  const known = new Set([...kept, ...tooLong]);
+  const added = lines.filter((text) => !known.has(text));
+  const list = [...added, ...kept];
+  if (added.length && list.length > PROFILE_LIST_MAX) return fail(res, new Error(`القائمة لا تتسع لأكثر من ${PROFILE_LIST_MAX} نص`), 400);
+  if (!persistProfileTextLists({ ...profileTextLists, [field]: list })) return fail(res, new Error('تعذر حفظ القائمة على الخادم'), 500);
+  profileTextLists[field] = list;
+  emitLive('profile.text.list', { field, list });
+  return ok(res, { list, added: added.length, known: lines.length - added.length - tooLong.length, tooLong });
+});
+
+async function setProfileText(name, field, text, identity) {
+  const { limit, endpoint, key, value, keep } = PROFILE_TEXTS[field];
+  const base = { account: name, field };
+  const progress = (status, details) => emitLive('profile.text.progress', { ...base, status, ...details });
+  const clientNow = () => clients.get(currentIdentityName(identity))?.client;
+  progress('running');
   try {
     if (!identity) throw new Error(`Account is not connected: ${name}`);
-    if ('nickname' in values) {
-      const me = await withProfileWriteLock(identity.name, () => discordUserRest(name, '/users/@me', {
-        identity, method: 'PATCH', body: { global_name: values.nickname }, ...rateLimit,
-      }));
-      if (me?.global_name !== undefined && (me.global_name || '') !== values.nickname) {
-        throw new Error('استلم Discord الطلب لكن النيكنيم لم يتغير');
-      }
-      const cacheKey = name.toLocaleLowerCase();
-      if (profileNitroCache.has(cacheKey)) profileNitroCache.set(cacheKey, { ...profileNitroCache.get(cacheKey), globalName: values.nickname });
-    }
-    if ('bio' in values) {
-      const me = await withProfileWriteLock(identity.name, () => discordUserRest(name, '/users/@me', {
-        identity, method: 'PATCH', body: { bio: values.bio }, ...rateLimit,
-      }));
-      if (me?.bio !== undefined && (me.bio || '') !== values.bio) {
-        throw new Error('استلم Discord الطلب لكن البايو لم يتغير');
-      }
-    }
-    if ('status' in values) {
-      const settings = await withProfileWriteLock(identity.name, () => discordUserRest(name, '/users/@me/settings', {
-        identity, method: 'PATCH', body: { custom_status: { text: values.status, emoji_name: null, expires_at: null } }, ...rateLimit,
-      }));
-      if (settings?.custom_status !== undefined && (settings.custom_status?.text || '') !== values.status) {
-        throw new Error('استلم Discord الطلب لكن الستاتس لم يتغير');
-      }
-    }
-    return { account: name, ok: true, values, message: 'تم التغيير' };
+    if ([...text].length > limit) throw new Error(`النص أطول من المسموح (${limit} حرفًا كحد أقصى)`);
+    let before;
+    const answer = await withProfileWriteLock(identity.name, () => {
+      before = profileTextsOf(clientNow())[field];
+      return discordUserRest(name, endpoint, {
+        identity,
+        method: 'PATCH',
+        body: { [key]: value(text) },
+        rateLimitBudgetMs: TAG_RATE_LIMIT_BUDGET_MS,
+        onRateLimit: (waitMs) => progress('running', { message: `طلب Discord الانتظار ${Math.ceil(waitMs / 1000)} ثانية، ثم نكمل تلقائيًا` }),
+      });
+    });
+    // Discord may tidy a text up, so its answer is what the account shows now. It
+    // failed only if the old text is still there. The answer can also hold the
+    // token of the account: nothing else of it is used.
+    const shown = answer?.[key] === undefined ? value(text) : answer[key];
+    const now = profileTextOf(shown);
+    if (now !== text && now === before) throw new Error('استلم Discord الطلب لكنه لم يغيّر النص');
+    // The page shows the new text at once, not only after the event from Discord.
+    const client = clientNow();
+    if (client?.user) keep(client, shown);
+    const result = { ok: true, ...base, text: now, before };
+    progress('done', result);
+    return result;
   } catch (error) {
-    const message = error?.message || String(error);
-    return { account: name, ok: false, values: {}, error: message, message };
+    const waitMs = error?.status === 429 ? discordRetryAfterMs(error) : 0;
+    const message = waitMs ? `Discord يحد من هذا التغيير الآن؛ أعد المحاولة بعد ${Math.ceil(waitMs / 1000)} ثانية`
+      : refusedValueReasons(error?.rawError?.errors).join(' — ') || discordErrorDetails(error, 'فشل التغيير');
+    const result = { ok: false, ...base, error: redact(message) };
+    progress('failed', result);
+    return result;
   }
 }
 
-app.post('/api/profile/identity/apply', async (req, res) => {
-  const accounts = cleanAccounts(req.body?.accounts);
+app.post('/api/profile/texts/apply', async (req, res) => {
+  const { field, changes } = req.body || {};
+  if (!Object.hasOwn(PROFILE_TEXTS, String(field))) return fail(res, new Error('اختر النيكنيم أو البايو أو الستاتس'), 400);
+  // An empty text removes what the account has, so a missing one is no change at all.
+  const texts = new Map((Array.isArray(changes) ? changes : []).filter((change) => typeof change?.text === 'string')
+    .map(({ account, text }) => [String(account || '').trim(), text.trim()]));
+  const accounts = cleanAccounts([...texts.keys()]);
   if (!accounts.length) return fail(res, new Error('حدد حساباً واحداً على الأقل'), 400);
-  const wanted = ['nickname', 'bio', 'status'].filter((field) => req.body?.fields?.[field] === true);
-  if (!wanted.length) return fail(res, new Error('حدد النيكنيم أو البايو أو الستاتس'), 400);
-  const pools = req.body?.pools || {};
-  const next = Object.fromEntries(wanted.map((field) => [field, identityValues(field, cleanIdentityPool(pools[field], IDENTITY_LIMITS[field]))]));
-  const identities = accounts.map((name) => captureAccountIdentity(name));
 
   const results = [];
+  const identities = accounts.map((name) => captureAccountIdentity(name));
   for (let i = 0; i < accounts.length; i += 1) {
     const name = accounts[i];
-    const values = Object.fromEntries(wanted.map((field) => [field, next[field]()]));
-    results.push(await setAccountIdentity(name, values, identities[i]));
-    if (i < accounts.length - 1) {
-      await applyHumanStepPause(name, 'profileStep', 550);
-    }
+    results.push(await setProfileText(name, field, texts.get(name), identities[i]));
+    if (i < accounts.length - 1) await applyHumanStepPause(name, 'profileStep', 550);
   }
   const summary = {
     total: results.length,

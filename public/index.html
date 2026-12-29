@@ -173,23 +173,39 @@
             <div id="profileAccounts"></div>
             <p class="feedback" id="profileFeedback" role="status" hidden></p>
           </div>
-          <div class="card" id="identityCard">
-            <div class="card-head"><h2 data-i18n="identity.title"></h2></div>
-            <p class="note" data-i18n="identity.note"></p>
-            <div class="field-row">
-              <label class="field"><span data-i18n="identity.nicknames"></span><textarea class="input" id="identityNicknames" rows="4" autocomplete="off" spellcheck="false"></textarea><small data-i18n="identity.nicknamesNote"></small></label>
-              <label class="field"><span data-i18n="identity.bios"></span><textarea class="input" id="identityBios" rows="4" autocomplete="off" spellcheck="false"></textarea><small data-i18n="identity.biosNote"></small></label>
-              <label class="field"><span data-i18n="identity.statuses"></span><textarea class="input" id="identityStatuses" rows="4" autocomplete="off" spellcheck="false"></textarea><small data-i18n="identity.statusesNote"></small></label>
+          <div class="card">
+            <div class="card-head">
+              <h2 data-i18n="nickname.title"></h2>
+              <div class="tabs" role="group" data-i18n-label="nickname.tabs">
+                <button type="button" data-text-field="nickname" data-i18n="nickname.tab.nickname"></button>
+                <button type="button" data-text-field="bio" data-i18n="nickname.tab.bio"></button>
+                <button type="button" data-text-field="status" data-i18n="nickname.tab.status"></button>
+              </div>
             </div>
+            <p class="note" id="nicknameNote"></p>
+            <div class="columns">
+              <div class="stack">
+                <h3 data-i18n="nickname.list"></h3>
+                <p class="note" data-i18n="nickname.listNote"></p>
+                <div id="nicknameLists"></div>
+                <label class="field"><span data-i18n="nickname.add"></span><textarea class="input" id="nicknameAdd" rows="3" autocomplete="off" spellcheck="false" dir="auto"></textarea></label>
+                <div class="actions">
+                  <button class="button" type="button" id="nicknameAddButton"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span data-i18n="nickname.addButton"></span></button>
+                  <button class="button ghost" type="button" id="nicknameDelete"><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg><span data-i18n="nickname.delete"></span></button>
+                </div>
+              </div>
+              <div class="stack">
+                <div class="card-head"><h3 data-i18n="nickname.preview"></h3><button class="button small" type="button" id="nicknameShuffle"><svg class="icon" aria-hidden="true"><use href="#i-shuffle"/></svg><span></span></button></div>
+                <p class="note" id="nicknameSource" hidden></p>
+                <div class="rows rows-compact" id="nicknameRows"></div>
+              </div>
+            </div>
+            <p class="feedback" id="nicknameFeedback" role="status" hidden></p>
             <div class="actions">
-              <label class="check"><input type="checkbox" id="identityPickNickname" checked><span data-i18n="identity.nickname"></span></label>
-              <label class="check"><input type="checkbox" id="identityPickBio" checked><span data-i18n="identity.bio"></span></label>
-              <label class="check"><input type="checkbox" id="identityPickStatus" checked><span data-i18n="identity.status"></span></label>
+              <button class="button primary" type="button" id="nicknameApply"><svg class="icon" aria-hidden="true"><use href="#i-edit"/></svg><span></span></button>
+              <button class="button" type="button" id="nicknameUndo" hidden><svg class="icon" aria-hidden="true"><use href="#i-rotate"/></svg><span></span></button>
+              <button class="button ghost" type="button" id="nicknameRemove"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg><span></span></button>
             </div>
-            <div class="actions">
-              <button class="button primary" type="button" id="identityButton"><svg class="icon" aria-hidden="true"><use href="#i-tag"/></svg><span data-i18n="identity.apply"></span></button>
-            </div>
-            <p class="feedback" id="identityFeedback" role="status" hidden></p>
           </div>
           <div class="card">
             <div class="card-head"><h2 data-i18n="tags.title"></h2></div>

@@ -1,0 +1,236 @@
+// The card that changes the nickname, the bio or the status of the chosen accounts.
+// All three work alike and each has a list of its own. The rows show what every
+// account gets, and exactly that is sent: the server makes nothing up.
+import { findClient, on, post, refresh, store, titleOf } from './core.js';
+import { count, isolate, serverText, t } from './i18n.js';
+import { loadSnapshot } from './live.js';
+import { runOperation } from './operations.js';
+import { createPicker } from './picker.js';
+import { suggestTexts } from './profile-ideas.js';
+import { avatar, byId, confirmAction, empty, errorText, feedback, h, iconButton, nameLine, renderList, setDisabled, setText, showFailure, withBusy } from './ui.js';
+
+const FIELDS = ['nickname', 'bio', 'status'];
+const state = Object.fromEntries(FIELDS.map((name) => [name, {
+  root: null,
+  picker: null, // the owner's own list
+  adding: '', // what is written in the box and not in the list yet
+  texts: new Map(), // account → its new text; an empty one leaves the account as it is
+  typed: new Set(), // the accounts whose text was written by hand
+  source: '', // what was ticked when the texts were dealt out
+  replaced: new Map(), // account → what the last change took away
+}]));
+let field = FIELDS[0];
+let accounts = [];
+
+const tabs = () => document.querySelectorAll('[data-text-field]');
+const textNow = (kind, name) => findClient(name)?.texts?.[kind];
+const allTextsNow = () => store.clients.map((client) => client.texts?.[field] || '');
+const linesOf = (text) => [...new Set(text.split(/\r?\n/).map((line) => line.replace(/\s+/g, ' ').trim()).filter(Boolean))];
+
+// --- The new texts ---------------------------------------------------------
+// Every chosen account gets a text. Other ticks in the list deal out anew, but
+// what was written by hand stays until new texts are asked for.
+function fillIn({ again = false } = {}) {
+  const own = state[field];
+  const { texts, typed } = own;
+  const ticked = own.picker.value();
+  const source = ticked.join('\n');
+  if (again) typed.clear();
+  if (again || source !== own.source) for (const name of [...texts.keys()]) if (!typed.has(name)) texts.delete(name);
+  own.source = source;
+  const missing = accounts.filter((name) => !texts.has(name));
+  if (!missing.length) return;
+  const given = accounts.filter((name) => texts.has(name)).map((name) => texts.get(name));
+  suggestTexts(field, missing.length, { own: ticked, given, taken: allTextsNow() }).forEach((text, index) => texts.set(missing[index], text));
+}
+function another(name) {
+  const { picker, texts, typed } = state[field];
+  const present = texts.get(name) || '';
+  const ticked = picker.value();
+  const others = ticked.filter((text) => text !== present);
+  const given = accounts.filter((other) => other !== name).map((other) => texts.get(other) || '');
+  const [text] = suggestTexts(field, 1, { own: others.length ? others : ticked, given, taken: [present, ...allTextsNow()] });
+  texts.set(name, text);
+  typed.delete(name);
+  refresh();
+}
+const changes = () => accounts
+  .map((account) => ({ account, text: (state[field].texts.get(account) || '').trim() }))
+  .filter(({ account, text }) => text && text !== textNow(field, account));
+
+function accountRow(name) {
+  const { texts, typed } = state[field];
+  const title = titleOf(name);
+  const now = textNow(field, name);
+  const input = h('input', {
+    class: 'input', type: 'text', dir: 'auto', autocomplete: 'off', spellcheck: 'false', maxlength: store.texts.limits[field],
+    placeholder: t('nickname.skip'), 'aria-label': t('nickname.newFor', { account: title }), dataset: { account: name },
+    oninput: () => { texts.set(name, input.value); typed.add(name); refresh(); },
+  });
+  return h('div', { class: 'row text-row' },
+    avatar(findClient(name), name),
+    h('span', { class: 'row-text' },
+      h('strong', {}, nameLine(title)),
+      now !== undefined && h('small', { title: now || null }, now ? t('nickname.now', { text: now }) : t('nickname.nowNone'))),
+    input,
+    iconButton(t('nickname.another'), 'cycle', { onclick: () => another(name) }));
+}
+
+// --- Changing the accounts -------------------------------------------------
+const describe = (result) => {
+  if (result.ok) return { tone: 'success', text: result.text ? isolate(result.text) : t('nickname.removed') };
+  if (result.error) return { tone: 'error', text: serverText(result.error) };
+  return { tone: 'pending', text: serverText(result.message) || t('nickname.running') };
+};
+/** Returns what the server answered for every account that was changed. */
+async function send(kind, title, wanted) {
+  const names = wanted.map(({ account }) => account);
+  const done = new Map();
+  await runOperation({
+    title,
+    accounts: names,
+    describe,
+    run: async (update) => {
+      const show = (result) => {
+        if (result.ok) done.set(result.account, result);
+        update({ ...result, name: result.account });
+      };
+      const stop = on('text-progress', (event) => { if (event.field === kind && names.includes(event.account)) show(event); });
+      try {
+        const { results = [] } = await post('/api/profile/texts/apply', { field: kind, changes: wanted });
+        results.forEach(show);
+      } finally { stop(); }
+    },
+  });
+  loadSnapshot().catch(() => {}); // The names of the accounts are on the whole page.
+  return [...done.values()];
+}
+async function change(kind, title, wanted) {
+  const done = await send(kind, title, wanted);
+  // Discord may have tidied a text up; the row then shows what became of it.
+  for (const { account, text } of done) if (text) state[kind].texts.set(account, text);
+  // Without knowing what was there before, there is nothing to put back.
+  const before = done.filter((result) => result.before !== undefined && result.before !== result.text);
+  if (before.length) state[kind].replaced = new Map(before.map((result) => [result.account, result.before]));
+}
+async function putBack() {
+  const { replaced } = state[field];
+  const done = await send(field, t('nickname.undoing'), [...replaced].map(([account, text]) => ({ account, text })));
+  for (const { account } of done) replaced.delete(account); // The others can be tried again.
+}
+async function remove() {
+  const kind = field;
+  const names = [...accounts];
+  const title = t(`nickname.remove.${kind}`);
+  const text = t(`nickname.removeText.${kind}`, { count: count(names.length, 'account') });
+  if (await confirmAction({ title, text, action: t('nickname.removeNow') })) await change(kind, title, names.map((account) => ({ account, text: '' })));
+}
+
+// --- The owner's own list --------------------------------------------------
+async function addToList() {
+  const kind = field;
+  const own = state[kind];
+  const note = byId('nicknameFeedback');
+  const lines = linesOf(own.adding);
+  if (!lines.length) {
+    byId('nicknameAdd').focus();
+    feedback(note, t('nickname.addFirst'), 'warn');
+    return;
+  }
+  try {
+    const { list, added, known, tooLong } = await post('/api/profile/texts/list', { field: kind, add: lines });
+    store.texts.lists[kind] = list;
+    // Whoever adds a name wants to use it, so it is ticked.
+    own.picker.set([...own.picker.wanted(), ...lines.filter((text) => !tooLong.includes(text))]);
+    own.adding = tooLong.join('\n');
+    feedback(note, [
+      added && t('nickname.added', { count: added }),
+      known && t('nickname.known', { count: known }),
+      tooLong.length && t('nickname.tooLong', { count: tooLong.length, limit: store.texts.limits[kind] }),
+    ].filter(Boolean).join(' '), tooLong.length ? 'warn' : 'success');
+  } catch (error) { showFailure(note, t('nickname.addButton'), errorText(error)); }
+}
+async function deleteFromList() {
+  const kind = field;
+  const { picker } = state[kind];
+  const ticked = picker.value();
+  const agreed = await confirmAction({
+    title: t('nickname.delete'),
+    text: t('nickname.deleteText', { count: count(ticked.length, 'choice') }),
+    action: t('nickname.deleteNow'),
+  });
+  if (!agreed) return;
+  try {
+    store.texts.lists[kind] = (await post('/api/profile/texts/list', { field: kind, remove: ticked })).list;
+    picker.set([]);
+  } catch (error) { showFailure(byId('nicknameFeedback'), t('nickname.delete'), errorText(error)); }
+}
+
+export function initNickname() {
+  for (const name of FIELDS) {
+    const root = h('div');
+    byId('nicknameLists').append(root);
+    state[name].root = root;
+    state[name].picker = createPicker(root, { noun: 'choice', label: 'nickname.list', emptyText: 'nickname.listEmpty', onChange: () => refresh() });
+  }
+  for (const tab of tabs()) {
+    tab.addEventListener('click', () => { field = tab.dataset.textField; feedback(byId('nicknameFeedback')); refresh(); });
+  }
+  byId('nicknameAdd').addEventListener('input', (event) => { state[field].adding = event.target.value; });
+  byId('nicknameShuffle').addEventListener('click', () => { fillIn({ again: true }); refresh(); });
+  const press = (id, action) => byId(id).addEventListener('click', (event) => withBusy(event.currentTarget, action).finally(refresh));
+  press('nicknameAddButton', addToList);
+  press('nicknameDelete', deleteFromList);
+  press('nicknameApply', () => change(field, t(`nickname.apply.${field}`), changes()));
+  press('nicknameUndo', putBack);
+  press('nicknameRemove', remove);
+}
+
+function sourceText(ticked, ready) {
+  if (!accounts.length) return '';
+  if (!ready) return t('nickname.same');
+  if (!ticked) return t('nickname.auto');
+  return t(ticked < accounts.length ? 'nickname.repeats' : 'nickname.fromList');
+}
+export function drawNickname(chosen) {
+  accounts = chosen;
+  const own = state[field];
+  const { limits, lists } = store.texts;
+  for (const tab of tabs()) tab.setAttribute('aria-pressed', String(tab.dataset.textField === field));
+  setText(byId('nicknameNote'), t(`nickname.note.${field}`, { limit: limits[field] || '…' }));
+
+  for (const name of FIELDS) state[name].root.hidden = name !== field;
+  own.picker.setItems((lists[field] || []).map((text) => ({ id: text, title: text })));
+  const ticked = own.picker.value().length;
+  const box = byId('nicknameAdd');
+  if (box.value !== own.adding) box.value = own.adding;
+  box.placeholder = t(`nickname.example.${field}`);
+  setDisabled(byId('nicknameDelete'), !ticked);
+
+  fillIn();
+  const ready = changes().length;
+  const source = sourceText(ticked, ready);
+  setText(byId('nicknameSource'), source);
+  byId('nicknameSource').hidden = !source;
+  const rows = byId('nicknameRows');
+  renderList(rows, accounts, {
+    key: (name) => name,
+    signature: (name) => JSON.stringify([field, titleOf(name), findClient(name)?.avatar, textNow(field, name), limits[field]]),
+    render: accountRow,
+    emptyNode: empty(t('nickname.needAccounts'), 'users'),
+  });
+  for (const input of rows.querySelectorAll('input')) {
+    const text = own.texts.get(input.dataset.account) || '';
+    if (input.value !== text) input.value = text;
+  }
+  setText(byId('nicknameShuffle').lastElementChild, t(ticked ? 'nickname.dealAgain' : 'nickname.makeOthers'));
+  setDisabled(byId('nicknameShuffle'), !accounts.length);
+
+  const action = t(`nickname.apply.${field}`);
+  setText(byId('nicknameApply').lastElementChild, ready ? `${action} (${count(ready, 'account')})` : action);
+  setDisabled(byId('nicknameApply'), !ready);
+  byId('nicknameUndo').hidden = !own.replaced.size;
+  setText(byId('nicknameUndo').lastElementChild, t('nickname.undo', { count: count(own.replaced.size, 'account') }));
+  setText(byId('nicknameRemove').lastElementChild, t(`nickname.remove.${field}`));
+  setDisabled(byId('nicknameRemove'), !accounts.length);
+}
