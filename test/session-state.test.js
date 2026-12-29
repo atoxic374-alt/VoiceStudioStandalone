@@ -7,7 +7,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { AccountSessionContextStore } = require('../humanBehaviorModule');
+const { AccountSessionContextStore, createHumanBehaviorSuite } = require('../humanBehaviorModule');
+
+/** A stand-in for the copy of an answer that the library hands over. */
+const answer = (...cookies) => ({ headers: { getSetCookie: () => cookies } });
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -166,5 +169,76 @@ describe('account session state', () => {
     store.migrate('Alice', 'Carol');
     assert.equal(store.liveState('Carol').sessionId, 'gateway-1');
     assert.equal(store.liveState('Alice').sessionId, null);
+  });
+
+  test('an answer that repeats the same cookies changes nothing and writes nothing', async () => {
+    const { store, file } = freshStore();
+    assert.deepEqual(store.applyCookies('Alice', { __dcfduid: 'd1' }), ['__dcfduid']);
+    await store.flush();
+    const revision = store.liveState('Alice').revision;
+    let saves = 0;
+    const original = store._save.bind(store);
+    store._save = () => { saves += 1; original(); };
+
+    for (let i = 0; i < 1000; i += 1) assert.deepEqual(store.applyCookies('Alice', { __dcfduid: 'd1' }), []);
+    assert.equal(saves, 0);
+    assert.equal(store.liveState('Alice').revision, revision);
+    assert.equal(store.stats.cookieUpdates, 1);
+    assert.ok(fs.existsSync(file));
+  });
+
+  test('reads of an account that changed nothing do not write the file', () => {
+    const { store } = freshStore();
+    store.updateContext('Alice', { cookies: { __dcfduid: 'd1' } });
+    let saves = 0;
+    const original = store._save.bind(store);
+    store._save = () => { saves += 1; original(); };
+    for (let i = 0; i < 100; i += 1) store.getOrCreateContext('Alice');
+    assert.equal(saves, 0);
+  });
+
+  test('cookies are captured from any answer that sets them, and other cookies are ignored', () => {
+    const suite = createHumanBehaviorSuite({ dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'capture-')) });
+    const changed = suite.profiles.captureResponseCookies('Alice', answer('__dcfduid=abc; Path=/', 'theme=dark; Path=/', '__sdcfduid=xyz; Path=/'));
+    assert.deepEqual(changed.sort(), ['__dcfduid', '__sdcfduid']);
+    assert.equal(suite.profiles.liveAccountState('Alice').cookieHeader, '__dcfduid=abc; __sdcfduid=xyz');
+    assert.deepEqual(suite.profiles.captureResponseCookies('Alice', answer('__dcfduid=abc; Path=/')), []);
+    assert.deepEqual(suite.profiles.captureResponseCookies('Alice', answer('__dcfduid=new; Path=/')), ['__dcfduid']);
+    assert.equal(suite.profiles.liveAccountState('Alice').cookieHeader, '__dcfduid=new; __sdcfduid=xyz');
+  });
+
+  test('a cookie value that is too long is not stored', () => {
+    const suite = createHumanBehaviorSuite({ dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'capture-')) });
+    const huge = 'x'.repeat(600);
+    assert.deepEqual(suite.profiles.captureResponseCookies('Alice', answer(`__dcfduid=${huge}; Path=/`)), []);
+    assert.equal(suite.profiles.liveAccountState('Alice').cookieHeader, '');
+  });
+
+  test('a hundred accounts under interleaved updates keep their own cookies', async () => {
+    const { store, file } = freshStore();
+    const names = Array.from({ length: 100 }, (_, i) => `account-${i}`);
+    const expected = new Map();
+    let seed = 7;
+    const random = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
+    for (let round = 0; round < 20; round += 1) {
+      for (let i = 0; i < 500; i += 1) {
+        const name = names[Math.floor(random() * names.length)];
+        const value = `v${round}-${Math.floor(random() * 3)}`;
+        store.applyCookies(name, { __dcfduid: value });
+        expected.set(name, value);
+      }
+    }
+    // Each account reads only its own value, straight from memory.
+    for (const name of names) {
+      if (expected.has(name)) assert.equal(store.liveState(name).cookieHeader, `__dcfduid=${expected.get(name)}`);
+    }
+    // And the file, once written, holds the same values for each account.
+    await store.flush();
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8')).contexts;
+    assert.equal(Object.keys(saved).length, names.length);
+    for (const name of names) {
+      const key = Object.keys(saved).find((k) => saved[k].accountLabel === name);
+      assert.equal(saved[key].cookies.__dcfduid, expected.get(name));
+    }
   });
 });

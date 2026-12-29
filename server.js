@@ -6188,7 +6188,11 @@ async function connectOne(token, name) {
   let requiredAction = null;
   let onRequiredAction = () => {};
   try {
-    await warmUpDiscordCookies(profileAccountName);
+    // A page load is one more request from this server: it waits its turn in the
+    // login queue, which spaces the requests of many accounts apart.
+    if (PAGE_COOKIES_ENABLED && !humanSuite.profiles.getAccountContextSummary(profileAccountName).cookieKeys.includes('__dcfduid')) {
+      await humanSuite.loginQueue.enqueue(() => warmUpDiscordCookies(profileAccountName), { accountName: profileAccountName });
+    }
     clientOptions = humanSuite.profiles.makeClientOptions(
       profileAccountName,
       {
@@ -6208,6 +6212,19 @@ async function connectOne(token, name) {
     // The cookies and the page load are kept under the profile name, as before.
     accountNameOfClient.set(client, () => profileAccountName);
     applyLiveCookies(client, profileAccountName);
+    // Every answer of Discord can set cookies, as a browser keeps them. The library
+    // hands over a copy of each answer: only its headers are read, and its body is
+    // cancelled, so the copy is not kept in memory.
+    client.on?.('apiResponse', (_request, response) => {
+      try {
+        const changed = humanSuite.profiles.captureResponseCookies(profileAccountName, response);
+        // Names only: the values are session identifiers and stay out of the logs.
+        if (changed.length > 0 && process.env.DEBUG_SESSION_STATE === '1') console.log(`[cookies] ${profileAccountName}: Discord set ${changed.join(', ')}`);
+      } catch {
+        // Ignore: a cookie that cannot be read must not affect the answer itself.
+      }
+      response?.body?.cancel?.()?.catch?.(() => {});
+    });
     // Discord tells it at the login and when it changes; nothing means it is done.
     client.on('raw', (packet) => {
       if (packet?.t !== 'READY' && packet?.t !== 'USER_REQUIRED_ACTION_UPDATE') return;

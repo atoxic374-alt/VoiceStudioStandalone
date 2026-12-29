@@ -224,7 +224,8 @@ function cookiesFromResponse(response) {
   const found = {};
   for (const line of lines) {
     const match = /^(__dcfduid|__sdcfduid)=([^;]*)/.exec(String(line || ''));
-    if (match && match[2]) found[match[1]] = match[2];
+    // A real Discord cookie is short; a longer value is not stored.
+    if (match && match[2] && match[2].length <= 512) found[match[1]] = match[2];
   }
   return found;
 }
@@ -457,6 +458,7 @@ class AccountSessionContextStore {
     this.refreshing = new Map();
     // session_id of each account, in memory only: a new process opens a new Gateway session.
     this.sessionIds = new Map();
+    this.stats = { cookieUpdates: 0 };
     this._dirty = false;
     this._writeQueued = false;
     this._writing = Promise.resolve();
@@ -568,6 +570,19 @@ class AccountSessionContextStore {
     ctx.revision = (ctx.revision || 0) + 1;
     ctx.updatedAt = new Date().toISOString();
     this._save();
+  }
+
+  /**
+   * Stores the cookies whose values are new or changed. Returns the names that changed:
+   * an answer that repeats the same cookies changes nothing, writes nothing.
+   */
+  applyCookies(accountKey, found) {
+    const current = this.getOrCreateContext(accountKey).cookies || {};
+    const changedNames = Object.keys(found).filter((name) => current[name] !== found[name]);
+    if (changedNames.length === 0) return [];
+    this.updateContext(accountKey, { cookies: Object.fromEntries(changedNames.map((name) => [name, found[name]])) });
+    this.stats.cookieUpdates += 1;
+    return changedNames;
   }
 
   /** The values a request of this account sends now, read from memory. `revision` rises with every change of cookies or session_id. */
@@ -682,13 +697,12 @@ class AccountSessionContextStore {
       this._save();
     } else {
       const ctx = this.contexts[k];
-      if (profile?.profileId && !ctx.profileId) {
-        ctx.profileId = profile.profileId;
-      }
-      if (profile?.locale) ctx.contextProperties.locale = profile.locale;
-      if (profile?.timezone) ctx.contextProperties.timezone = profile.timezone;
-      ctx.updatedAt = nowIso;
-      this._save();
+      let changed = false;
+      if (profile?.profileId && !ctx.profileId) { ctx.profileId = profile.profileId; changed = true; }
+      if (profile?.locale && ctx.contextProperties.locale !== profile.locale) { ctx.contextProperties.locale = profile.locale; changed = true; }
+      if (profile?.timezone && ctx.contextProperties.timezone !== profile.timezone) { ctx.contextProperties.timezone = profile.timezone; changed = true; }
+      // A read that changes nothing writes nothing.
+      if (changed) { ctx.updatedAt = nowIso; this._save(); }
     }
     return this.contexts[k];
   }
@@ -696,8 +710,10 @@ class AccountSessionContextStore {
   updateContext(accountKey, patch = {}, profile = null) {
     const ctx = this.getOrCreateContext(accountKey, profile);
     const nowIso = new Date().toISOString();
+    let changed = false;
     if (patch.sessionId !== undefined) this.setSessionId(accountKey, patch.sessionId);
     if (patch.cookies && typeof patch.cookies === 'object') {
+      const beforeCookies = cookieHeaderOf(ctx);
       ctx.cookies = {
         __dcfduid: patch.cookies.__dcfduid !== undefined ? patch.cookies.__dcfduid : ctx.cookies.__dcfduid,
         __sdcfduid: patch.cookies.__sdcfduid !== undefined ? patch.cookies.__sdcfduid : ctx.cookies.__sdcfduid,
@@ -707,13 +723,17 @@ class AccountSessionContextStore {
         },
         rawHeader: patch.cookies.rawHeader !== undefined ? String(patch.cookies.rawHeader) : (ctx.cookies.rawHeader || ''),
       };
-      ctx.revision = (ctx.revision || 0) + 1;
+      if (cookieHeaderOf(ctx) !== beforeCookies) {
+        ctx.revision = (ctx.revision || 0) + 1;
+        changed = true;
+      }
     }
     if (patch.contextProperties && typeof patch.contextProperties === 'object') {
       ctx.contextProperties = {
         ...(ctx.contextProperties || {}),
         ...patch.contextProperties,
       };
+      changed = true;
     }
     if (patch.proxyContext && typeof patch.proxyContext === 'object') {
       ctx.proxyContext = {
@@ -724,12 +744,16 @@ class AccountSessionContextStore {
             ? Boolean(patch.proxyContext.enabled)
             : Boolean(patch.proxyContext.label || patch.proxyContext.endpointHost || patch.proxyContext.ipHint || ctx.proxyContext?.enabled),
       };
+      changed = true;
     }
     if (profile?.profileId && !ctx.profileId) {
       ctx.profileId = profile.profileId;
+      changed = true;
     }
-    ctx.updatedAt = nowIso;
-    this._save();
+    if (changed) {
+      ctx.updatedAt = nowIso;
+      this._save();
+    }
     return ctx;
   }
 
@@ -943,6 +967,17 @@ class ClientProfileStore {
 
   setAccountSessionId(accountKey, sessionId) {
     return this._ensureContextStore().setSessionId(accountKey, sessionId);
+  }
+
+  /** Keeps the Discord cookies that this answer sets, as a browser keeps them. Returns the names that changed. */
+  captureResponseCookies(accountKey, response) {
+    const found = cookiesFromResponse(response);
+    if (Object.keys(found).length === 0) return [];
+    return this._ensureContextStore().applyCookies(accountKey, found);
+  }
+
+  cookieUpdateCount() {
+    return this._ensureContextStore().stats.cookieUpdates;
   }
 
   updateAccountSessionId(accountKey, sessionId, hints = {}) {
