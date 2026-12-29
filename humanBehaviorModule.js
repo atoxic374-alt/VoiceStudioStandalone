@@ -11,8 +11,9 @@ const DEFAULT_PROFILE_STORE_PATH = path.join(__dirname, 'discord-client-profiles
 //  - Microsoft Edge stable 159.0.4402.78: Microsoft Edge Stable release notes (2026-12-21).
 //  - Firefox stable 162.0.2: Mozilla Firefox release notes (2026-12-21).
 //  - Safari 27.0 / macOS 27.3.1: Apple security releases & Safari release notes (2026-12).
-//  - Discord web build number 700817: BUILD_NUMBER in the discord.com/login page.
-// The web build number applies to every browser entry.
+// The Discord web build number is not typed in here. refreshWebBuildNumber() reads it from
+// the discord.com/login page at start-up, and every browser entry uses that value.
+// FALLBACK_WEB_BUILD_NUMBER is used only while Discord cannot be reached.
 // The legacy Discord desktop client entry (win10-discord-130: 1.0.9175 / Electron 33.2.0 /
 // build 348920) predates the March 2026 DAVE E2EE requirement and is kept only for backwards
 // compatibility with existing stored devices (selectable: false excludes it from random picks).
@@ -26,7 +27,6 @@ const PROFILE_CATALOG = [
     browserVersion: '160.0.8195.45',
     browserUserAgent:
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Safari/537.36',
-    clientBuildNumber: 700817,
     locale: 'en-US',
     timezone: 'America/New_York',
     releaseChannel: 'stable',
@@ -41,7 +41,6 @@ const PROFILE_CATALOG = [
     browserVersion: '159.0.4402.78',
     browserUserAgent:
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0',
-    clientBuildNumber: 700817,
     locale: 'en-GB',
     timezone: 'Europe/London',
     releaseChannel: 'stable',
@@ -78,7 +77,6 @@ const PROFILE_CATALOG = [
     browserVersion: '160.0.8195.45',
     browserUserAgent:
       'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Safari/537.36',
-    clientBuildNumber: 700817,
     locale: 'en-US',
     timezone: 'America/Los_Angeles',
     releaseChannel: 'stable',
@@ -93,7 +91,6 @@ const PROFILE_CATALOG = [
     browserVersion: '27.0',
     browserUserAgent:
       'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Safari/605.1.15',
-    clientBuildNumber: 700817,
     locale: 'en-US',
     timezone: 'America/New_York',
     releaseChannel: 'stable',
@@ -109,7 +106,6 @@ const PROFILE_CATALOG = [
     browserVersion: '162.0.2',
     browserUserAgent:
       'Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0',
-    clientBuildNumber: 700817,
     locale: 'en-US',
     timezone: 'Europe/Berlin',
     releaseChannel: 'stable',
@@ -125,6 +121,39 @@ const PROFILE_CATALOG = [
  * device id are never changed).
  */
 const CATALOG_REVISION = 4;
+
+const FALLBACK_WEB_BUILD_NUMBER = 700817;
+let liveWebBuildNumber = null;
+
+function parseDiscordWebBuildNumber(html) {
+  const text = String(html || '');
+  const match = /"BUILD_NUMBER"\s*:\s*"?(\d{5,9})"?/.exec(text)
+    || /BUILD_NUMBER["']?\s*[:=]\s*["']?(\d{5,9})/.exec(text);
+  return match ? Number(match[1]) : null;
+}
+
+/**
+ * Reads Discord's current web build number from the login page. It never throws:
+ * on any failure the last good value (or the fallback) stays in use.
+ */
+async function refreshWebBuildNumber(fetchImpl = fetch, timeoutMs = 12_000) {
+  try {
+    const response = await fetchImpl('https://discord.com/login', {
+      headers: { accept: 'text/html' },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response.ok) return liveWebBuildNumber;
+    const value = parseDiscordWebBuildNumber(await response.text());
+    if (Number.isInteger(value) && value >= 100000) liveWebBuildNumber = value;
+  } catch {
+    // Keep the value in use; the next refresh tries again.
+  }
+  return liveWebBuildNumber;
+}
+
+function currentWebBuildNumber() {
+  return liveWebBuildNumber || FALLBACK_WEB_BUILD_NUMBER;
+}
 
 function clamp(value, min, max) {
   if (!Number.isFinite(value)) return min;
@@ -341,7 +370,7 @@ function buildSuperPropertiesObject(profile) {
     referrer_current: '',
     referring_domain_current: '',
     release_channel: p.releaseChannel || 'stable',
-    client_build_number: Number(p.clientBuildNumber) || 348920,
+    client_build_number: isDiscordClient ? (Number(p.clientBuildNumber) || 348920) : currentWebBuildNumber(),
     client_event_source: null,
   };
   if (isDiscordClient) {
@@ -685,8 +714,8 @@ class ClientProfileStore {
       this.catalog.find((entry) => entry.id === profileId) ||
       pool[parseInt(digest.slice(0, 8), 16) % pool.length];
     const { selectable: _selectable, ...picked } = base;
-    // رقم البناء يُؤخذ من الكتالوج كما هو، دون إزاحة لكل حساب
-    picked.clientBuildNumber = Number(picked.clientBuildNumber) || 348920;
+    // Only the desktop client entry carries its own build number; web entries use the live one.
+    if (picked.clientBuildNumber !== undefined) picked.clientBuildNumber = Number(picked.clientBuildNumber) || 348920;
     return picked;
   }
 
@@ -1177,4 +1206,6 @@ module.exports = {
   buildAcceptLanguage,
   isReservedAccountName,
   loadCatalogOverride,
+  refreshWebBuildNumber,
+  currentWebBuildNumber,
 };

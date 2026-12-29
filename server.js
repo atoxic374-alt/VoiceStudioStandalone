@@ -102,7 +102,7 @@ const MEDIA_RETRY_STATE_FILE = path.join(DATA_DIR, 'media-retry-state.json');
 const PORTABLE_BACKUP_FILE = path.join(DATA_DIR, 'voice-studio-portable-backup.json');
 const PORTABLE_BACKUP_MARKER = path.join(DATA_DIR, '.voice-studio-portable-backup-applied');
 fs.mkdirSync(DATA_DIR, { recursive: true });
-const { createHumanBehaviorSuite, isReservedAccountName, loadCatalogOverride, PROFILE_CATALOG } = require('./humanBehaviorModule');
+const { createHumanBehaviorSuite, isReservedAccountName, loadCatalogOverride, PROFILE_CATALOG, refreshWebBuildNumber } = require('./humanBehaviorModule');
 const { loadStreamingLibrary, transportProblem, openGoLive, PictureSender } = require('./mediaTransport');
 const humanSuite = createHumanBehaviorSuite({
   dataDir: DATA_DIR,
@@ -6170,11 +6170,11 @@ async function connectOne(token, name) {
     reportGatewayHealth();
     try { await flushPendingVoiceLeavesForAccount(finalName); }
     catch (error) { logMediaEvent('warn', 'voice.leave_retry_failed', { account: finalName, error: error?.message || String(error) }); }
+    // A resumed session keeps its room; a new one starts outside every room and is put back once.
     if (!newSession || !isCurrentClient()) return;
     checkPlayingAfterConnect(finalName);
-    // A resumed session keeps its room; a new one starts outside every room.
     syncInitialGatewayVoiceState(finalName, entry);
-    await restoreSavedVoiceRoom(entry, 'new-gateway-session');
+    await restoreSavedVoiceRoom(entry, 'gateway-start');
   };
   const runGatewayReady = (newSession) => onGatewayReady(newSession).catch((error) => logMediaEvent('warn', 'voice.restore.failed', { account: finalName, error: error?.message || String(error) }));
   client.on?.('shardReady', () => runGatewayReady(true));
@@ -6189,7 +6189,6 @@ async function connectOne(token, name) {
   client.on?.('shardDisconnect', onShardDisconnect);
   for (const event of ['shardReconnecting', 'shardError']) client.on?.(event, reportGatewayHealth);
   watchGuildCatalogEvents(() => finalName, entry);
-  queueMicrotask(() => { if (isCurrentClient()) syncInitialGatewayVoiceState(finalName, entry); });
   if (!client.__voiceStudioHandlersInstalled) {
     client.__voiceStudioHandlersInstalled = true;
     client.on?.('messageCreate', (message) => { if (isCurrentClient()) wakePlaying(finalName, message); });
@@ -6212,11 +6211,9 @@ async function connectOne(token, name) {
   emitLive('account.connected', { account: accountHealth(finalName, entry), client: buildClientSnapshots().find((item) => item.name === finalName) || null });
   scheduleCatalogEvent(null, finalName);
 
-  // Back into its room, with the camera or Go Live it had on there.
-  setTimeout(() => {
-    restoreSavedVoiceRoom(entry, 'login').catch((error) => logMediaEvent('warn', 'voice.restore.failed', { account: finalName, error: error?.message || String(error) }));
-  }, 1200).unref?.();
-  checkPlayingAfterConnect(finalName);
+  // The first Gateway start of this login goes through the same steps as every later
+  // new session (Playing check, voice state sync, room restore), once, after a short settle.
+  setTimeout(() => runGatewayReady(true), 1200).unref?.();
 
   return {
     name: finalName,
@@ -8465,7 +8462,7 @@ if (require.main === module) {
   app.listen(PORT, '0.0.0.0', (error) => {
     // Going on would log every account in a second time, without a page to control it.
     if (error) { console.error(`Voice Studio cannot listen on port ${PORT}: ${error.message}`); process.exit(1); }
-    console.log(`Voice Studio listening on http://localhost:${PORT}`); logDeviceCatalogStatus(); console.log(`[storage] dataDir=${DATA_DIR}; accountFile=${resolveDataFile('accounts.enc')}; activeTokensFile=${ACTIVE_TOKENS_FILE}; failedTokensFile=${FAILED_TOKENS_FILE}`); persistAccountSnapshots(); setInterval(() => { try { reconcileVoiceSessions(); } catch (error) { console.warn('[voice] session reconciliation failed:', error.message); } }, VOICE_RECONCILE_INTERVAL_MS).unref?.(); startVoiceWatchdog(); startupRestorePromise = restoreStartupState(); startupRestorePromise.catch((error) => console.warn('[restore] restore failed:', redact(error?.message || error)));
+    console.log(`Voice Studio listening on http://localhost:${PORT}`); logDeviceCatalogStatus(); refreshWebBuildNumber().then((build) => console.log('[devices] Discord web build: ' + (build ?? 'not read, fallback in use'))); setInterval(() => refreshWebBuildNumber(), 6 * 60 * 60 * 1000).unref?.(); console.log(`[storage] dataDir=${DATA_DIR}; accountFile=${resolveDataFile('accounts.enc')}; activeTokensFile=${ACTIVE_TOKENS_FILE}; failedTokensFile=${FAILED_TOKENS_FILE}`); persistAccountSnapshots(); setInterval(() => { try { reconcileVoiceSessions(); } catch (error) { console.warn('[voice] session reconciliation failed:', error.message); } }, VOICE_RECONCILE_INTERVAL_MS).unref?.(); startVoiceWatchdog(); startupRestorePromise = restoreStartupState(); startupRestorePromise.catch((error) => console.warn('[restore] restore failed:', redact(error?.message || error)));
   });
   const persistBeforeExit = () => { try { humanSuite.flushRhythm(); humanSuite.profiles.flushAccountContextsSync(); persistConnectedAccounts(); persistAccountSnapshots(); persistSessions(); persistAutomationTasks(); persistPlayingSessions(); } catch (error) { console.warn('[storage] final persistence failed:', error.message); } };
   process.once('SIGTERM', () => { persistBeforeExit(); process.exit(0); });
