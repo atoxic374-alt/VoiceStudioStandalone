@@ -129,7 +129,7 @@ export const MESSAGES = {
   'dashboard.lastLogin': ['آخر دخول ناجح: {time}', 'Last successful login: {time}'],
   'dashboard.lastAttempt': ['آخر محاولة: {time}', 'Last attempt: {time}'],
   'dashboard.limitedUntil': ['يحد Discord من تسجيل الدخول حتى {time}، ثم يُعاد الاتصال تلقائيًا.', 'Discord limits the login until {time}; then it is tried again by itself.'],
-  'dashboard.requestsRefused': ['يرفض Discord توكن هذا الحساب. اتصاله مفتوح ورومه باقٍ، لكن التفاعلات والأزرار وتغيير الملف متوقفة حتى تلصق له توكنًا جديدًا.', 'Discord refuses the token of this account. Its connection and room stay, but reactions, buttons and profile changes are paused until you paste a new token.'],
+  'dashboard.requestsRefused': ['يرفض Discord توكن هذا الحساب. اتصاله مفتوح ورومه باقٍ، لكن Playing وتغيير الملف متوقفان حتى تلصق له توكنًا جديدًا.', 'Discord refuses the token of this account. Its connection and room stay, but Playing and profile changes are paused until you paste a new token.'],
   'dashboard.requiredAction': ['يطلب Discord إجراءً من صاحب الحساب ({action}). افتح الحساب في تطبيق Discord وأكمل المطلوب.', 'Discord requires something from the owner of this account ({action}). Open the account in the Discord app and complete it.'],
   'dashboard.noAccounts': ['لا توجد حسابات حتى الآن.', 'There are no accounts yet.'],
   'dashboard.connectFirst': ['اربط أول حساب', 'Connect the first account'],
