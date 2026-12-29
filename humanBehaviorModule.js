@@ -123,6 +123,7 @@ const PROFILE_CATALOG = [
 const CATALOG_REVISION = 4;
 
 const FALLBACK_WEB_BUILD_NUMBER = 700817;
+const FIXED_PROFILE_ID = 'win10-chrome-131';
 let liveWebBuildNumber = null;
 
 function parseDiscordWebBuildNumber(html) {
@@ -706,15 +707,10 @@ class ClientProfileStore {
     }
   }
 
-  // Every device sends the Chrome user agent: it is the most common browser, so it is the
-  // safest one to present. Only Chrome entries are chosen; OS and locale still vary per account.
-  _pickCatalogEntry(accountKey, profileId) {
-    const digest = hashKey(accountKey);
-    const chromeCatalog = this.catalog.filter((entry) => entry.selectable !== false && entry.browser === 'Chrome');
-    const pool = chromeCatalog.length > 0 ? chromeCatalog : this.catalog;
-    const base =
-      pool.find((entry) => entry.id === profileId) ||
-      pool[parseInt(digest.slice(0, 8), 16) % pool.length];
+  // Every device is the same: Chrome on Windows, the most common browser and system pair.
+  // The account key no longer changes the device; the parameters are kept for callers.
+  _pickCatalogEntry(_accountKey, _profileId) {
+    const base = this.catalog.find((entry) => entry.id === FIXED_PROFILE_ID) || this.catalog[0];
     const { selectable: _selectable, ...picked } = base;
     // Only the desktop client entry carries its own build number; web entries use the live one.
     if (picked.clientBuildNumber !== undefined) picked.clientBuildNumber = Number(picked.clientBuildNumber) || 348920;
@@ -723,14 +719,13 @@ class ClientProfileStore {
 
   _normalizeStoredProfile(profile, accountKey) {
     if (!profile || typeof profile !== 'object') return profile;
-    const browserName = String(profile.browser || '').toLowerCase();
-    if (browserName && browserName !== 'chrome') {
-      // A device saved with another browser (or the old desktop client) moves to the Chrome entry.
-      const chrome = this._pickCatalogEntry(String(accountKey || '').trim() || DEFAULT_ACCOUNT_KEY, profile.profileId);
-      profile.profileId = chrome.id;
-      profile.browser = chrome.browser;
-      profile.browserVersion = chrome.browserVersion;
-      profile.browserUserAgent = chrome.browserUserAgent;
+    if (profile.profileId !== FIXED_PROFILE_ID || String(profile.browser || '').toLowerCase() !== 'chrome') {
+      // A device saved with another entry (or browser) moves to the fixed Chrome-on-Windows entry.
+      // OS, locale and time zone come with it, because the user agent states the OS.
+      const fixed = this._pickCatalogEntry(accountKey, FIXED_PROFILE_ID);
+      for (const field of ['profileId', 'os', 'osVersion', 'browser', 'browserVersion', 'browserUserAgent', 'locale', 'timezone']) {
+        profile[field] = field === 'profileId' ? fixed.id : fixed[field];
+      }
       return profile;
     }
     if (String(profile.browser || '').toLowerCase() === 'discord client') {
