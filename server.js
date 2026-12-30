@@ -5620,12 +5620,18 @@ function watchGuildCatalogEvents(name, entry) {
     channelUpdate: () => eventInHand === 'VOICE_CHANNEL_STATUS_UPDATE',
     roleUpdate: (before, now) => before.permissions?.bitfield !== undefined && before.permissions.bitfield === now.permissions?.bitfield,
   };
-  for (const event of ['guildCreate', 'guildDelete', 'guildUpdate']) client.on(event, (...args) => changed((args[1] || args[0])?.id));
+  for (const event of ['guildCreate', 'guildDelete', 'guildUpdate', 'guildAvailable']) client.on(event, (...args) => changed((args[1] || args[0])?.id));
   // A room without a server is a private chat.
   for (const event of ['channelCreate', 'channelDelete', 'channelUpdate', 'roleCreate', 'roleDelete', 'roleUpdate']) {
     client.on(event, (before, now) => { if (!now || !sameRooms[event]?.(before, now)) changed((now || before)?.guild?.id || (now || before)?.guildId); });
   }
   const accountName = () => { const current = typeof name === 'function' ? name() : name; return clients.get(current) === entry ? current : null; };
+  // What changed while the account was disconnected comes with the new session, without an event of its own.
+  client.on('shardReady', () => {
+    if (!accountName()) return;
+    invalidateVoiceGuildCatalog(accountName());
+    scheduleCatalogEvent(null, accountName());
+  });
   const joined = (guild) => { if (accountName()) confirmWaitingJoin(accountName(), guild).catch((error) => console.warn('[join] late confirmation failed:', redact(error?.message || error))); };
   client.on('guildCreate', joined);
   // Servers joined while the account was offline arrive with the new session.
@@ -8387,7 +8393,8 @@ const TAG_RATE_LIMIT_BUDGET_MS = 30_000;
 async function setAccountGuildTag(name, guildId, enabled = true, identity = captureAccountIdentity(name)) {
   const base = { account: name, guildId, enabled };
   const progress = (status, details) => emitLive('profile.tag.progress', { ...base, status, ...details, at: Date.now() });
-  const present = enabled && identity ? certainGuildTag(name) : null;
+  const connectedAs = identity && currentIdentityName(identity);
+  const present = enabled && connectedAs ? certainGuildTag(connectedAs) : null;
   if (present && present.guildId === String(guildId)) {
     const result = { ok: true, already: true, ...base, primaryGuild: present, message: 'التاق موجود على الحساب بالفعل' };
     progress('done', result);

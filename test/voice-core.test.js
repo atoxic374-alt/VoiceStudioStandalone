@@ -2861,7 +2861,7 @@ test('an account keeps its identity when it is renamed or replaced mid-operation
   // Another Discord user takes the same name while a tag request waits its turn.
   let release;
   const blocker = withProfileWriteLock(preferred, () => new Promise((resolve) => { release = resolve; }));
-  const queued = setAccountGuildTag(preferred, '1', true, captureAccountIdentity(preferred));
+  const queued = setAccountGuildTag(preferred, '2', true, captureAccountIdentity(preferred));
   await new Promise((resolve) => setImmediate(resolve));
   clients.set(preferred, makeEntry('user-2', 'token-two'));
   release();

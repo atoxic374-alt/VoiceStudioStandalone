@@ -65,7 +65,7 @@ const loadRooms = loader(async () => {
   countsMeanwhile = [];
   const all = guildIds.includes('*');
   try {
-    const { guilds = [] } = await api(`/api/voice/guilds${all ? '' : `?guildIds=${guildIds.join()}`}`);
+    const { guilds = [] } = await api(all ? '/api/voice/guilds' : `/api/voice/guilds?guildIds=${guildIds.join()}`);
     store.catalog = all ? guilds : [...store.catalog.filter(({ guildId }) => !guildIds.includes(guildId)), ...guilds];
     countsMeanwhile.forEach(applyCounts);
   } catch (error) {
