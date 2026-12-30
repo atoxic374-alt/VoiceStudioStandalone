@@ -188,6 +188,26 @@ describe('workflows with a simulated Discord', { concurrency: 32 }, () => {
     assert.deepEqual(second.otherTags.map(({ tag, members }) => [tag, members]), [['OWL', ['tag-a']]], 'a failed lookup must not be remembered or replaced by a made-up tag');
   });
 
+  test('who left a room is forgotten, and the page gets the new numbers without the whole list', async () => {
+    const user = discord.addUser('counter', { guilds: [FRIENDS] });
+    const guest = discord.addUser('guest-of-counter', { guilds: [FRIENDS] });
+    assert.equal((await post('/api/discord/connect', { name: 'counter', token: user.token })).success, true);
+    const { voiceStates } = clients.get('counter').client.guilds.cache.get(FRIENDS);
+    const inList = async () => (await get(`/api/voice/guilds?account=counter&guildIds=${FRIENDS}`)).guilds[0].voiceChannels.find(({ id }) => id === MAJLIS).members;
+    const told = () => eventsOf('catalog.counts').filter(({ guilds }) => guilds[FRIENDS]?.[MAJLIS] !== undefined).length;
+    const before = await inList();
+    let events = told();
+    discord.setVoice(guest.id, { guild_id: FRIENDS, channel_id: MAJLIS, self_mute: false, self_deaf: false, self_video: false, session_id: 'guest' });
+    assert.ok(voiceStates.cache.has(guest.id));
+    await until(() => told() > events, 'the page to be told');
+    events = told();
+    discord.setVoice(guest.id, null);
+    assert.ok(!voiceStates.cache.has(guest.id));
+    await until(() => told() > events, 'the page to be told again');
+    assert.ok(Number.isInteger(before) && Number.isInteger(await inList()));
+    assert.deepEqual((await get(`/api/voice/guilds?account=counter&guildIds=${HUB}`)).guilds, [], 'only the servers that were asked for');
+  });
+
   test('a tag counts as set only when Discord shows it on the account', async () => {
     connect('tag-c');
     discord.addUser('tag-d', { guilds: [HUB] });
@@ -199,6 +219,9 @@ describe('workflows with a simulated Discord', { concurrency: 32 }, () => {
     assert.equal(waited.ok, true, 'a short wait asked for by Discord is not a failure');
     assert.equal(waited.primaryGuild.tag, 'FLCN');
     assert.equal(requestsOf('tag-c', 'PUT').length, 2);
+    const [present] = await apply({ accounts: ['tag-c'], guildId: HUB });
+    assert.deepEqual([present.ok, present.already, present.primaryGuild.tag], [true, true, 'FLCN']);
+    assert.equal(requestsOf('tag-c', 'PUT').length, 2, 'an account that shows the tag is left alone');
 
     const [outsider] = await apply({ accounts: ['tag-d'], guildId: OWLS });
     assert.equal(outsider.notMember, true);

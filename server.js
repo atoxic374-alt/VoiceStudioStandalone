@@ -231,13 +231,14 @@ function logEventProblemOnce(text) {
   console.warn(text);
 }
 const { handlePacket } = WebSocketManager.prototype;
+let eventInHand = null; // the name that Discord gives to the event that the library reports right now
 WebSocketManager.prototype.handlePacket = function handlePacketOrLeaveItOut(packet, shard) {
-  try { return handlePacket.call(this, packet, shard); }
+  try { eventInHand = packet?.t; return handlePacket.call(this, packet, shard); }
   catch (error) {
     logEventProblemOnce(`[discord] left out an event (${packet?.t}) that could not be handled: ${JSON.stringify(safeErrorSummary(error))}`);
     // This one holds the account with its servers and rooms; without it nothing works.
     if (packet?.t === 'READY') this.client.emit('sessionUnreadable');
-  }
+  } finally { eventInHand = null; }
   return true;
 };
 // Discord adds new types of message components, such as buttons. The library throws at one
@@ -755,9 +756,11 @@ liveEvents.setMaxListeners(0);
 let liveEventSequence = 0;
 const eventLoopHistogram = monitorEventLoopDelay({ resolution: 20 });
 eventLoopHistogram.enable();
-const voiceGuildCatalogCache = new Map();
+const voiceGuildCatalogCache = new Map(); // account -> server id -> { builtAt, group }
 const playingChannelCatalogCache = new Map();
 const pendingCatalogEvents = new Map();
+const pendingRoomCounts = new Map(); // server id -> its rooms that people entered or left, and the accounts that saw it
+let roomCountTimer = null;
 const pendingVoiceStateChecks = new Map();
 let sessionPersistTimer = null;
 const accountLocks = new Map();
@@ -931,7 +934,13 @@ function requireAuth(req, res, next) {
 function emitLive(type, payload = {}) { liveEvents.emit('event', { type, at: Date.now(), seq: ++liveEventSequence, ...payload }); }
 const VOICE_GUILD_CATALOG_TTL_MS = 10 * 60 * 1000;
 const VOICE_RECONCILE_INTERVAL_MS = Math.max(15000, Number(process.env.VOICE_RECONCILE_INTERVAL_MS || 30000));
-function invalidateVoiceGuildCatalog(name) {
+/** Without `guildId`, all servers of the account; without a name, everything. */
+function invalidateVoiceGuildCatalog(name, guildId) {
+  if (name && guildId) {
+    voiceGuildCatalogCache.get(name)?.delete(String(guildId));
+    for (const key of [String(guildId), '*']) playingChannelCatalogCache.delete(key);
+    return;
+  }
   if (name) voiceGuildCatalogCache.delete(name);
   else voiceGuildCatalogCache.clear();
   playingChannelCatalogCache.clear();
@@ -5325,34 +5334,57 @@ function confirmedVoiceState(client, guildId) {
   const known = typeof client?.guilds?.cache?.get?.(guildId)?.voiceStates?.cache?.get === 'function';
   return ready && known ? { guildId, channelId: null } : null;
 }
-function getVoiceGuildCatalog(name, entry) {
-  const cached = voiceGuildCatalogCache.get(name);
-  if (cached && Date.now() - cached.builtAt < VOICE_GUILD_CATALOG_TTL_MS) return cached.guilds;
-  const client = entry?.client;
-  const guilds = [];
-  if (client?.guilds?.cache) {
-    for (const guild of client.guilds.cache.values()) {
-      const me = guild.members?.me || client.user?.id;
-      const voiceChannels = [...(guild.channels?.cache?.values?.() || [])]
-        .filter((channel) => isVoiceChannel(channel) && canJoin(channel, me))
-        .map((channel) => ({
-          id: channel.id,
-          name: channel.name,
-          userLimit: Number(channel.userLimit || 0),
-          members: channel.members?.size || 0,
-          bitrate: Math.round(Number(channel.bitrate || 64000) / 1000),
-        }))
-        .sort((a, b) => a.name.localeCompare(b.name));
-      if (voiceChannels.length) guilds.push({ account: name, guildId: guild.id, guildName: guild.name, guildIcon: guild.iconURL?.({ size: 64 }) || null, voiceChannels });
-    }
+/** How many people are in each voice room of a server. `channel.members` goes through all of them for every single room. */
+function voiceRoomSizes(guild) {
+  const sizes = new Map();
+  for (const state of guild?.voiceStates?.cache?.values?.() || []) {
+    if (state.channelId && state.member) sizes.set(String(state.channelId), (sizes.get(String(state.channelId)) || 0) + 1);
   }
-  voiceGuildCatalogCache.set(name, { builtAt: Date.now(), guilds });
-  while (voiceGuildCatalogCache.size > 500) voiceGuildCatalogCache.delete(voiceGuildCatalogCache.keys().next().value);
-  return guilds;
+  return sizes;
 }
-function buildVoiceGuildCatalog(requested = '') {
+function enterableVoiceRooms(name, client, guild) {
+  const me = guild.members?.me || client.user?.id;
+  const voiceChannels = [...(guild.channels?.cache?.values?.() || [])]
+    .filter((channel) => isVoiceChannel(channel) && canJoin(channel, me))
+    .map((channel) => ({
+      id: channel.id,
+      name: channel.name,
+      userLimit: Number(channel.userLimit || 0),
+      members: 0,
+      bitrate: Math.round(Number(channel.bitrate || 64000) / 1000),
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  return { account: name, guildId: guild.id, guildName: guild.name, guildIcon: guild.iconURL?.({ size: 64 }) || null, voiceChannels };
+}
+// Which rooms an account may enter takes long to work out, so it is kept for each server
+// until Discord tells of a change there. The people inside are counted anew each time.
+function getVoiceGuildCatalog(name, entry, guildIds = null) {
+  const client = entry?.client;
+  if (!client?.guilds?.cache) return [];
+  if (!voiceGuildCatalogCache.has(name)) voiceGuildCatalogCache.set(name, new Map());
+  const kept = voiceGuildCatalogCache.get(name);
+  const groups = [];
+  for (const guild of client.guilds.cache.values()) {
+    const guildId = String(guild.id);
+    if (guildIds && !guildIds.has(guildId)) continue;
+    let known = kept.get(guildId);
+    if (!known || Date.now() - known.builtAt >= VOICE_GUILD_CATALOG_TTL_MS) {
+      known = { builtAt: Date.now(), group: enterableVoiceRooms(name, client, guild) };
+      kept.set(guildId, known);
+    }
+    const { voiceChannels } = known.group;
+    if (!voiceChannels.length) continue;
+    const sizes = voiceRoomSizes(guild);
+    for (const room of voiceChannels) room.members = sizes.get(String(room.id)) || 0;
+    groups.push(known.group);
+  }
+  while (voiceGuildCatalogCache.size > 500) voiceGuildCatalogCache.delete(voiceGuildCatalogCache.keys().next().value);
+  return groups;
+}
+/** With `guildIds`, a set, only these servers. */
+function buildVoiceGuildCatalog(requested = '', guildIds = null) {
   const entries = requested ? [[requested, clients.get(requested)]] : [...clients.entries()];
-  return entries.flatMap(([name, entry]) => getVoiceGuildCatalog(name, entry));
+  return entries.flatMap(([name, entry]) => getVoiceGuildCatalog(name, entry, guildIds));
 }
 function buildPlayingChannelCatalog(selectedGuild = '') {
   const key = selectedGuild || '*';
@@ -5576,15 +5608,22 @@ function watchGuildCatalogEvents(name, entry) {
   const client = entry?.client;
   if (!client?.on || client.__voiceStudioCatalogHandlersInstalled) return;
   client.__voiceStudioCatalogHandlersInstalled = true;
-  const changed = (guildOrChannel) => {
+  const changed = (guildId) => {
     const accountName = typeof name === 'function' ? name() : name;
-    if (clients.get(accountName) !== entry) return;
-    const guildId = guildOrChannel?.guild?.id || guildOrChannel?.guildId || guildOrChannel?.id || null;
-    invalidateVoiceGuildCatalog(accountName);
+    if (!guildId || clients.get(accountName) !== entry) return;
+    invalidateVoiceGuildCatalog(accountName, guildId);
     scheduleCatalogEvent(guildId, accountName);
   };
-  for (const event of ['guildCreate', 'guildDelete', 'guildUpdate', 'channelCreate', 'channelDelete', 'channelUpdate', 'roleCreate', 'roleDelete', 'roleUpdate']) {
-    client.on(event, (...args) => changed(args[1] || args[0]));
+  // In large servers rooms get a new status text and roles a new color all the time.
+  // Neither changes which rooms there are and who may enter them.
+  const sameRooms = {
+    channelUpdate: () => eventInHand === 'VOICE_CHANNEL_STATUS_UPDATE',
+    roleUpdate: (before, now) => before.permissions?.bitfield !== undefined && before.permissions.bitfield === now.permissions?.bitfield,
+  };
+  for (const event of ['guildCreate', 'guildDelete', 'guildUpdate']) client.on(event, (...args) => changed((args[1] || args[0])?.id));
+  // A room without a server is a private chat.
+  for (const event of ['channelCreate', 'channelDelete', 'channelUpdate', 'roleCreate', 'roleDelete', 'roleUpdate']) {
+    client.on(event, (before, now) => { if (!now || !sameRooms[event]?.(before, now)) changed((now || before)?.guild?.id || (now || before)?.guildId); });
   }
   const accountName = () => { const current = typeof name === 'function' ? name() : name; return clients.get(current) === entry ? current : null; };
   const joined = (guild) => { if (accountName()) confirmWaitingJoin(accountName(), guild).catch((error) => console.warn('[join] late confirmation failed:', redact(error?.message || error))); };
@@ -5593,26 +5632,42 @@ function watchGuildCatalogEvents(name, entry) {
   client.on('shardReady', () => joined(client.guilds?.cache?.get?.(joinOf(accountName())?.guild?.id)));
   client.on('guildMemberUpdate', (oldMember, newMember) => {
     if (String(newMember?.id || oldMember?.id || '') !== String(client.user?.id || '')) return;
-    changed(newMember || oldMember);
+    changed((newMember || oldMember).guild?.id);
     if (accountName()) updateMembershipNeeds(accountName(), (newMember || oldMember).guild);
   });
 }
-function refreshCachedVoiceRoomCounts(name, client, oldState, newState) {
-  const guildId = String(newState?.guild?.id || newState?.guildId || oldState?.guild?.id || oldState?.guildId || '');
-  const cached = voiceGuildCatalogCache.get(name);
-  const guild = guildId ? client?.guilds?.cache?.get?.(guildId) : null;
-  if (!guildId || !cached || !guild) return;
-  let changed = false;
-  const channelIds = new Set([oldState?.channelId, newState?.channelId].filter(Boolean).map(String));
-  for (const group of cached.guilds) {
-    if (String(group.guildId) !== guildId) continue;
-    for (const item of group.voiceChannels) {
-      if (!channelIds.has(String(item.id))) continue;
-      const count = guild.channels?.cache?.get?.(item.id)?.members?.size || 0;
-      if (item.members !== count) { item.members = count; changed = true; }
-    }
+// The library keeps the voice state of everybody who was ever in a room of a server, and goes
+// through all of them for every count. In large servers that are thousands more every hour,
+// so after some hours the server did nothing else. Only who is in a room now is of interest,
+// and the account itself: for it, "in no room" is an answer too.
+function forgetVoiceStateOfLeaver(client, state) {
+  if (!state || state.channelId || String(state.id) === String(client.user?.id)) return;
+  state.guild?.voiceStates?.cache?.delete?.(state.id);
+}
+// People come and go all the time, so the page gets only the new numbers, once a second.
+const ROOM_COUNT_EVENT_MS = 1000;
+function scheduleRoomCounts(name, oldState, newState) {
+  const guildId = String(newState?.guild?.id || oldState?.guild?.id || '');
+  if (!guildId || oldState?.channelId === newState?.channelId) return;
+  if (!pendingRoomCounts.has(guildId)) pendingRoomCounts.set(guildId, { accounts: new Set(), rooms: new Set() });
+  const { accounts, rooms } = pendingRoomCounts.get(guildId);
+  accounts.add(name);
+  for (const state of [oldState, newState]) if (state?.channelId) rooms.add(String(state.channelId));
+  if (roomCountTimer) return;
+  roomCountTimer = setTimeout(sendRoomCounts, ROOM_COUNT_EVENT_MS);
+  roomCountTimer.unref?.();
+}
+function sendRoomCounts() {
+  roomCountTimer = null;
+  const changes = [...pendingRoomCounts];
+  pendingRoomCounts.clear();
+  if (!liveEvents.listenerCount('event')) return; // No page is open.
+  const guilds = {};
+  for (const [guildId, { accounts, rooms }] of changes) {
+    const sizes = [...accounts].map((name) => clients.get(name)?.client?.guilds?.cache?.get?.(guildId)).filter(Boolean).map(voiceRoomSizes);
+    if (sizes.length) guilds[guildId] = Object.fromEntries([...rooms].map((id) => [id, Math.max(...sizes.map((size) => size.get(id) || 0))]));
   }
-  if (changed) scheduleCatalogEvent(guildId, name);
+  if (Object.keys(guilds).length) emitLive('catalog.counts', { guilds });
 }
 async function confirmLiveMediaTarget(client, guildId, channelId, delayMs = 120) {
   const read = () => {
@@ -6112,7 +6167,8 @@ async function connectOne(token, name) {
   client.on?.('voiceStateUpdate', (oldState, newState) => {
     if (!isCurrentClient()) return;
     handleGatewayVoiceState(finalName, entry, oldState, newState);
-    refreshCachedVoiceRoomCounts(finalName, client, oldState, newState);
+    forgetVoiceStateOfLeaver(client, newState);
+    scheduleRoomCounts(finalName, oldState, newState);
   });
   const reportGatewayHealth = () => { if (!isCurrentClient()) return; entry.lastSeenAt = Date.now(); emitLive('account.health.changed', { account: accountHealth(finalName, entry) }); };
   onRequiredAction = () => { entry.requiredAction = requiredAction; reportGatewayHealth(); };
@@ -6400,16 +6456,17 @@ app.get('/api/storage/status', (_req, res) => {
 // The backup holds every account, and an account that is removed does not come back. So
 // both ask each time for a password of their own, and so does the trial of a command. It
 // is only in the settings of the server, because others can read the code. The right one
-// opens what it was asked for during some minutes, in this browser only.
+// opens what it was asked for during some minutes, in this browser only. Control is open
+// only in the page that asked: its key is in no cookie, so it is gone when the page is
+// loaded again.
 const BACKUP_COOKIE = 'voice_studio_backup';
 const REMOVAL_COOKIE = 'voice_studio_removal';
-const TRIAL_COOKIE = 'voice_studio_trial';
 const PASSWORD_OPEN_MS = 10 * 60 * 1000;
-const openedByPassword = new Map(); // the cookie's name and the hash of its value -> until when
-const openingKey = (cookie, value) => `${cookie}:${hashSecret(value)}`;
-/** Says whether the password was right. If not, the answer is sent already. */
-function openByPassword(req, res, cookie) {
-  const refuse = (message, status) => { fail(res, new Error(message), status); return false; };
+const openedByPassword = new Map(); // what is open and the hash of its key -> until when
+const openingKey = (what, key) => `${what}:${hashSecret(key)}`;
+/** Returns the key if the password was right. If not, the answer is sent already. */
+function openByPassword(req, res, what) {
+  const refuse = (message, status) => { fail(res, new Error(message), status); return ''; };
   if (req.authRole !== 'owner') return refuse('Owner access required', 403);
   if (!process.env.BACKUP_PASSWORD) return refuse('BACKUP_PASSWORD is not set on this server', 503);
   const { attempt, refused } = passwordAttempt(backupAttempts, req);
@@ -6419,13 +6476,18 @@ function openByPassword(req, res, cookie) {
   const now = Date.now();
   for (const [key, endsAt] of openedByPassword) if (endsAt <= now) openedByPassword.delete(key);
   const opened = crypto.randomBytes(32).toString('base64url');
-  openedByPassword.set(openingKey(cookie, opened), now + PASSWORD_OPEN_MS);
-  res.setHeader('Set-Cookie', `${cookie}=${opened}; Max-Age=${PASSWORD_OPEN_MS / 1000}; ${authCookieFlags(req)}`);
-  return true;
+  openedByPassword.set(openingKey(what, opened), now + PASSWORD_OPEN_MS);
+  return opened;
 }
-const isOpenByPassword = (req, cookie) => (openedByPassword.get(openingKey(cookie, parseCookies(req)[cookie] || '')) || 0) > Date.now();
+/** The same, and this browser keeps the key in the cookie. */
+function openInBrowser(req, res, cookie) {
+  const key = openByPassword(req, res, cookie);
+  if (key) res.setHeader('Set-Cookie', `${cookie}=${key}; Max-Age=${PASSWORD_OPEN_MS / 1000}; ${authCookieFlags(req)}`);
+  return !!key;
+}
+const isOpenByPassword = (req, what, key = parseCookies(req)[what]) => (openedByPassword.get(openingKey(what, String(key || ''))) || 0) > Date.now();
 app.post('/api/storage/portable-backup/open', (req, res) => {
-  if (openByPassword(req, res, BACKUP_COOKIE)) ok(res, { ...portableBackupSummary(), openForMs: PASSWORD_OPEN_MS });
+  if (openInBrowser(req, res, BACKUP_COOKIE)) ok(res, { ...portableBackupSummary(), openForMs: PASSWORD_OPEN_MS });
 });
 app.get('/api/storage/portable-backup', (req, res) => {
   if (req.authRole !== 'owner') return fail(res, new Error('Owner access required'), 403);
@@ -6479,11 +6541,12 @@ app.get('/api/accounts/health', (_req, res) => ok(res, { accounts: [...clients.e
 app.get('/api/discord/clients', (_req, res) => ok(res, { clients: buildClientSnapshots() }));
 app.get('/api/discord/commands', (req, res) => ok(res, { settings: commandSettings(), timedRoom: timedRoomSnapshot(), recent: recentCommands, trial: req.authRole === 'owner' ? commandTrial : null }));
 app.post('/api/discord/commands/trial/open', (req, res) => {
-  if (openByPassword(req, res, TRIAL_COOKIE)) ok(res, { openForMs: PASSWORD_OPEN_MS });
+  const key = openByPassword(req, res, 'control');
+  if (key) ok(res, { key });
 });
 app.post('/api/discord/commands/trial', (req, res) => {
   if (req.authRole !== 'owner') return fail(res, new Error('Owner access required'), 403);
-  if (!isOpenByPassword(req, TRIAL_COOKIE)) return fail(res, new Error('Enter the password for Control first'), 403);
+  if (!isOpenByPassword(req, 'control', req.body?.key)) return fail(res, new Error('Enter the password for Control first'), 403);
   const account = String(req.body?.account || '').trim();
   const byHand = req.body?.byHand === true;
   const command = byHand ? null : String(req.body?.command || '').trim().slice(0, 500);
@@ -7301,7 +7364,7 @@ function removeAccountForGood(name, source) {
   } catch (error) { return { name, ok: false, error: redact(error?.message || error) }; }
 }
 app.post('/api/accounts/removal/open', (req, res) => {
-  if (openByPassword(req, res, REMOVAL_COOKIE)) ok(res, { openForMs: PASSWORD_OPEN_MS });
+  if (openInBrowser(req, res, REMOVAL_COOKIE)) ok(res, { openForMs: PASSWORD_OPEN_MS });
 });
 app.post('/api/accounts/removal', (req, res) => {
   if (req.authRole !== 'owner') return fail(res, new Error('Owner access required'), 403);
@@ -7322,7 +7385,8 @@ app.post('/api/discord/disconnect-all', rejectWebDisconnect);
 
 app.get('/api/voice/guilds', (req, res) => {
   const requested = String(req.query?.account || '').trim();
-  return ok(res, { guilds: buildVoiceGuildCatalog(requested) });
+  const guildIds = String(req.query?.guildIds || '').split(',').filter(Boolean);
+  return ok(res, { guilds: buildVoiceGuildCatalog(requested, guildIds.length ? new Set(guildIds) : null) });
 });
 app.get('/api/voice/sessions', (req, res) => {
   return ok(res, { sessions: buildVoiceSessionSnapshots() });
@@ -8306,10 +8370,29 @@ app.post('/api/profile/tags/shared', async (req, res) => {
   });
 });
 
+/**
+ * The tag that an account shows, if that is certain: its connection knows it (Discord tells
+ * it at the login and after every change), and the last check, if there was one, agrees.
+ */
+function certainGuildTag(name) {
+  const known = getClient(name)?.user?.primaryGuild;
+  const shown = known && formatPrimaryGuild({ identity_guild_id: known.identityGuildId, identity_enabled: known.identityEnabled, tag: known.tag, badge: known.badge });
+  if (!shown?.enabled) return null;
+  const checked = profileNitroCache.get(String(name).toLocaleLowerCase());
+  return checked && !(checked.primaryGuild?.enabled && checked.primaryGuild.guildId === shown.guildId) ? null : shown;
+}
+
 const TAG_RATE_LIMIT_BUDGET_MS = 30_000;
+/** An account that shows this tag already is left alone: `already` in the result, and no request. */
 async function setAccountGuildTag(name, guildId, enabled = true, identity = captureAccountIdentity(name)) {
   const base = { account: name, guildId, enabled };
   const progress = (status, details) => emitLive('profile.tag.progress', { ...base, status, ...details, at: Date.now() });
+  const present = enabled && identity ? certainGuildTag(name) : null;
+  if (present && present.guildId === String(guildId)) {
+    const result = { ok: true, already: true, ...base, primaryGuild: present, message: 'التاق موجود على الحساب بالفعل' };
+    progress('done', result);
+    return result;
+  }
   progress('running', { message: enabled ? 'جاري وضع التاق...' : 'جاري إزالة التاق...' });
   try {
     if (!identity) throw new Error(`Account is not connected: ${name}`);
@@ -8329,8 +8412,10 @@ async function setAccountGuildTag(name, guildId, enabled = true, identity = capt
       throw new Error(enabled ? 'استلم Discord الطلب لكنه لم يفعّل تاق هذا السيرفر على الحساب' : 'استلم Discord الطلب لكن التاق ما زال ظاهرًا');
     }
     const cacheKey = name.toLocaleLowerCase();
-    if (profileNitroCache.has(cacheKey) && currentIdentityName(identity)) {
-      profileNitroCache.set(cacheKey, { ...profileNitroCache.get(cacheKey), primaryGuild: pg });
+    if (currentIdentityName(identity)) {
+      if (profileNitroCache.has(cacheKey)) profileNitroCache.set(cacheKey, { ...profileNitroCache.get(cacheKey), primaryGuild: pg });
+      const user = getClient(name)?.user;
+      if (user) user.primaryGuild = pg && { identityGuildId: pg.guildId, identityEnabled: pg.enabled, tag: pg.tag, badge: pg.badge };
     }
     const result = { ok: true, ...base, primaryGuild: pg, message: enabled ? 'تم وضع التاق بنجاح' : 'تمت إزالة التاق' };
     progress('done', result);
@@ -8399,7 +8484,7 @@ app.post('/api/profile/tags/apply', async (req, res) => {
       continue;
     }
     results.push(await setAccountGuildTag(name, guildId, enabled, identities[i]));
-    if (i < accounts.length - 1) {
+    if (i < accounts.length - 1 && !results.at(-1).already) {
       await applyStepPause(name, 'profileStep', 550);
     }
   }

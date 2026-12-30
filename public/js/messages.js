@@ -920,6 +920,7 @@ export const SERVER_MESSAGES = {
     [/^جاري وضع التاق/, 'Setting the tag…'],
     [/^جاري إزالة التاق/, 'Removing the tag…'],
     [/^تم وضع التاق بنجاح$/, 'The tag was set'],
+    [/^التاق موجود على الحساب بالفعل$/, 'The account has this tag already'],
     [/^تمت إزالة التاق$/, 'The tag was removed'],
     [/^طلب Discord الانتظار (\d+) ثانية، ثم نكمل تلقائيًا$/, 'Discord asked for a pause of $1 seconds; it continues by itself'],
     [/^استلم Discord الطلب لكنه لم يفعّل تاق هذا السيرفر على الحساب$/, 'Discord took the request but did not set the tag of this server'],

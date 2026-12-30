@@ -49,7 +49,31 @@ export const loadTasks = loader(async () => {
   store.rotations = rotations.rotations || [];
   store.cycles = cycles.cycles || [];
 });
-export const loadCatalog = loader(async () => { store.catalog = (await api('/api/voice/guilds')).guilds || []; });
+// The list of rooms is long, so after a change only that server is loaded again.
+const changedGuilds = new Set(); // '*' stands for all of them
+let countsMeanwhile = null; // while the list is loading: these may be newer than it
+function applyCounts({ guilds }) {
+  for (const { guildId, voiceChannels } of store.catalog) {
+    const counts = guilds[guildId];
+    if (counts) for (const room of voiceChannels) room.members = counts[room.id] ?? room.members;
+  }
+}
+const loadRooms = loader(async () => {
+  const guildIds = [...changedGuilds];
+  if (!guildIds.length) return;
+  changedGuilds.clear();
+  countsMeanwhile = [];
+  const all = guildIds.includes('*');
+  try {
+    const { guilds = [] } = await api(`/api/voice/guilds${all ? '' : `?guildIds=${guildIds.join()}`}`);
+    store.catalog = all ? guilds : [...store.catalog.filter(({ guildId }) => !guildIds.includes(guildId)), ...guilds];
+    countsMeanwhile.forEach(applyCounts);
+  } catch (error) {
+    guildIds.forEach((id) => changedGuilds.add(id));
+    throw error;
+  } finally { countsMeanwhile = null; }
+});
+export const loadCatalog = () => { changedGuilds.add('*'); return loadRooms(); };
 export const loadPlaying = loader(async () => {
   store.playing = (await api('/api/playing/sessions')).sessions || [];
   store.playingLoaded = true;
@@ -72,7 +96,8 @@ export const loadMediaLog = loader(async () => { store.mediaLog = (await api('/a
 
 const snapshotSoon = soon(loadSnapshot, 250);
 const tasksSoon = soon(loadTasks, 400);
-const catalogSoon = soon(loadCatalog, 800);
+const roomsSoon = soon(loadRooms, 1500);
+const catalogSoon = (guildId = '*') => { changedGuilds.add(guildId); roomsSoon(); };
 const playingSoon = soon(loadPlaying, 400);
 const commandsSoon = soon(loadCommands, 100);
 const joinsSoon = soon(loadJoins, 100);
@@ -116,7 +141,8 @@ const handlers = {
     logActivity({ title: t('event.restoreFailed'), detail: error, tone: 'error', account: event.name });
     toast(t('event.restoreFailedToast', { account: titleOf(event.name), error }), 'error');
   },
-  'catalog.changed': () => { catalogSoon(); emit('catalog'); },
+  'catalog.changed': ({ guildId }) => { catalogSoon(guildId || '*'); emit('catalog'); },
+  'catalog.counts': (event) => { applyCounts(event); countsMeanwhile?.push(event); refresh(); },
   'operation.account.updated': (event) => emit('state-progress', event),
   // A manual action also marks the tasks of the account until their next step.
   'operation.completed': (event) => { if (event.operationId) emit('state-completed', event); snapshotSoon(); tasksSoon(); },

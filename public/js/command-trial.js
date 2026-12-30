@@ -1,5 +1,6 @@
 // TEMPORARY: an account writes a command, and the card shows whether it stays connected.
-// The card is behind a button, and opens with the password of the backup.
+// The card is behind a button, and opens with the password of the backup. The key that
+// the server gives for it is only here, so loading the page again closes the card.
 // How to take this out again is said in server.js, above `runCommandTrial`.
 import { accountTitle, api, guildList, onlineClients, post, refresh, store, titleOf } from './core.js';
 import { alphabetical, formatDateTime, formatInterval, isolate, serverText, t } from './i18n.js';
@@ -9,7 +10,7 @@ import { byId, errorText, feedback, h, icon, openDialog, renderList, setDisabled
 const TONES = { fine: 'success', left: 'error', leftEarlier: 'error', refusedEarlier: 'warn', refusedNow: 'warn', open: '' };
 const chosen = { account: '', guildId: '', channelId: '' };
 let texts = { guildId: '', list: [] }; // the text rooms of the chosen server
-let opened = false;
+let key = ''; // while the card is open
 
 function askPassword(problem = '') {
   byId('trialPassword').value = '';
@@ -19,9 +20,8 @@ function askPassword(problem = '') {
 async function unlock() {
   const field = byId('trialPassword');
   try {
-    await post('/api/discord/commands/trial/open', { password: field.value });
+    ({ key } = await post('/api/discord/commands/trial/open', { password: field.value }));
     field.value = '';
-    opened = true;
     drawTrial();
     byId('trialDialog').close();
     byId('trialAccount').focus();
@@ -58,9 +58,9 @@ function statusOf(trial) {
 }
 
 export function drawTrial() {
-  byId('trialLocked').hidden = opened || store.login.role === 'client'; // Only the owner may do it.
-  byId('trialForm').hidden = !opened;
-  if (!opened) return;
+  byId('trialLocked').hidden = !!key || store.login.role === 'client'; // Only the owner may do it.
+  byId('trialForm').hidden = !key;
+  if (!key) return;
   const { trial } = store.commands;
   const byHand = byId('trialByHand').checked;
   for (const part of document.querySelectorAll('[data-trial-tool]')) part.hidden = byHand;
@@ -81,7 +81,7 @@ export function drawTrial() {
 export function initTrial() {
   byId('trialOpen').addEventListener('click', () => askPassword());
   byId('trialLock').addEventListener('submit', (event) => { event.preventDefault(); withBusy(byId('trialUnlock'), unlock); });
-  byId('trialClose').addEventListener('click', () => { opened = false; drawTrial(); byId('trialOpen').focus(); });
+  byId('trialClose').addEventListener('click', () => { key = ''; drawTrial(); byId('trialOpen').focus(); });
   // 'input' on a field itself comes before the form's own listener below.
   byId('trialAccount').addEventListener('input', ({ target }) => { chosen.account = target.value; });
   byId('trialGuild').addEventListener('input', ({ target }) => { chosen.guildId = target.value; chosen.channelId = ''; loadTextRooms(); });
@@ -92,7 +92,7 @@ export function initTrial() {
     withBusy(byId('trialStart'), async () => {
       try {
         const request = byId('trialByHand').checked ? { byHand: true } : { channelId: chosen.channelId, command: byId('trialCommand').value };
-        store.commands.trial = (await post('/api/discord/commands/trial', { account: chosen.account, ...request })).trial;
+        store.commands.trial = (await post('/api/discord/commands/trial', { key, account: chosen.account, ...request })).trial;
       } catch (error) {
         if (error.status === 403) askPassword(t('backup.expired'));
         else feedback(byId('trialFeedback'), errorText(error), 'error');

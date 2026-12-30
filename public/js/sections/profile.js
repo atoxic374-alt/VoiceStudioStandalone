@@ -63,7 +63,7 @@ async function findTags() {
 
 const describeTag = (result) => {
   if (result.status === 'running') return { tone: 'pending', text: serverText(result.message) };
-  return { tone: result.ok ? 'success' : 'error', text: serverText(result.error || result.message) };
+  return { tone: result.already ? 'info' : result.ok ? 'success' : 'error', text: serverText(result.error || result.message) };
 };
 async function changeTag(tag, accounts) {
   await runOperation({
